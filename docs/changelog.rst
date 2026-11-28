@@ -1,6 +1,25 @@
 Changelog
 =========
 
+Unreleased
+----------
+
+Fixed
+~~~~~
+
+* :class:`~litestar_security.providers.oauth.GitHubOAuthProvider` accepts
+  GitHub's documented token response. A missing ``expires_in`` now yields
+  ``expires_at=None`` on
+  :class:`~litestar_security.providers.oauth.ProviderTokenSet`,
+  :class:`~litestar_security.providers.oauth.ProviderGrant`, and
+  :class:`~litestar_security.providers.oauth.ProviderTokenReference` instead of
+  failing the callback, and the new
+  ``OAuthEndpointConfig.response_scope_separator`` (``","`` for GitHub, ``" "``
+  by default) parses comma-separated granted scopes. Custom
+  :class:`~litestar_security.providers.oauth.OAuthAccountStore` implementations
+  must persist an absent expiry
+  (`#100 <https://github.com/cofin/litestar-security/issues/100>`__).
+
 0.8.0
 -----
 

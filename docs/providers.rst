@@ -68,6 +68,17 @@ exact identity linking, grants, retained tokens, refresh compare-and-swap, and
 revocation retry staging. Implement each operation as one database transaction;
 the library ships no ORM or database-specific adapter.
 
+Token responses that omit ``expires_in`` produce credentials that do not
+expire: ``ProviderTokenSet.expires_at``, ``ProviderGrant.expires_at``, and
+``ProviderTokenReference.expires_at`` are ``None``, so a store must persist an
+absent expiry. GitHub OAuth app tokens take this form. A present ``expires_in``
+must still be a positive integer.
+
+``OAuthEndpointConfig.response_scope_separator`` controls how the ``scope``
+member of a token response is split. It defaults to the RFC 6749 space;
+``GitHubOAuthProvider`` sets it to a comma to match GitHub's responses.
+Authorization requests always send space-separated scopes.
+
 Provider confirmation
 ~~~~~~~~~~~~~~~~~~~~~
 

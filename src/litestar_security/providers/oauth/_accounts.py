@@ -112,7 +112,7 @@ class ProviderTokenReference:
     provider_account_id: str
     version: int
     scopes: frozenset[str]
-    expires_at: datetime
+    expires_at: datetime | None
 
     def __post_init__(self) -> None:
         """Require a positive version and immutable expiry metadata."""
@@ -121,7 +121,7 @@ class ProviderTokenReference:
             or self.version.__class__ is not int
             or self.version < 1
             or self.scopes.__class__ is not frozenset
-            or not _aware(self.expires_at)
+            or (self.expires_at is not None and not _aware(self.expires_at))
         ):
             message = "Provider token reference is invalid"
             raise ValueError(message)
@@ -636,11 +636,12 @@ class _MemoryTokenVault:
         scope_values = cast("list[object]", scopes)
         if not isinstance(scopes, list) or any(not _strict_text(scope) for scope in scope_values):
             raise ValueError
+        expires_at = values["expires_at"]
         return ProviderTokenSet(
             access_token=SecretStr(cast("str", values["access_token"])),
             token_type=cast("str", values["token_type"]),
             scopes=frozenset(cast("list[str]", scopes)),
-            expires_at=datetime.fromisoformat(cast("str", values["expires_at"])),
+            expires_at=datetime.fromisoformat(cast("str", expires_at)) if expires_at is not None else None,
             refresh_token=(
                 SecretStr(cast("str", values["refresh_token"])) if values.get("refresh_token") is not None else None
             ),
@@ -895,7 +896,7 @@ def _encode_tokens(tokens: ProviderTokenSet) -> bytes:
         "access_token": tokens.access_token.get_secret_value(),
         "token_type": tokens.token_type,
         "scopes": sorted(tokens.scopes),
-        "expires_at": tokens.expires_at.isoformat(),
+        "expires_at": tokens.expires_at.isoformat() if tokens.expires_at is not None else None,
         "refresh_token": tokens.refresh_token.get_secret_value() if tokens.refresh_token is not None else None,
         "id_token": tokens.id_token.get_secret_value() if tokens.id_token is not None else None,
     }

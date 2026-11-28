@@ -89,12 +89,14 @@ def grant(*scopes: str) -> ProviderGrant:
     return ProviderGrant(scopes=frozenset(scopes or {"profile"}), expires_at=NOW + timedelta(hours=1))
 
 
-def tokens(*, access: str = "access", refresh: str | None = "refresh") -> ProviderTokenSet:
+def tokens(
+    *, access: str = "access", refresh: str | None = "refresh", expires_at: datetime | None = NOW + timedelta(hours=1)
+) -> ProviderTokenSet:
     return ProviderTokenSet(
         access_token=SecretStr(access),
         token_type="Bearer",  # noqa: S106 - standardized OAuth token type, not a credential
         scopes=frozenset({"profile"}),
-        expires_at=NOW + timedelta(hours=1),
+        expires_at=expires_at,
         refresh_token=SecretStr(refresh) if refresh is not None else None,
     )
 
@@ -251,7 +253,7 @@ async def test_aggregate_link_scope_upgrade_and_unlink_apply_token_policy() -> N
         linked.provider_account_id,
         identity(),
         grant("email"),
-        tokens(access="upgraded"),
+        tokens(access="upgraded", expires_at=None),
         required_scopes=frozenset({"email"}),
         retain_tokens=True,
         now=NOW,
@@ -260,6 +262,8 @@ async def test_aggregate_link_scope_upgrade_and_unlink_apply_token_policy() -> N
     assert upgraded.grant.scopes == frozenset({"email"})
     assert stored is not None
     assert stored.tokens.access_token.get_secret_value() == "upgraded"
+    assert stored.tokens.expires_at is None
+    assert stored.reference.expires_at is None
 
     discarded = await service.login(identity(), grant(), tokens(), retain_tokens=False, now=NOW)
     assert discarded.linked.provider_account_id == upgraded.provider_account_id
