@@ -19,6 +19,15 @@ Fixed
   :class:`~litestar_security.providers.oauth.OAuthAccountStore` implementations
   must persist an absent expiry
   (`#100 <https://github.com/cofin/litestar-security/issues/100>`__).
+* :func:`~litestar_security.providers.oauth.encode_provider_tokens` and
+  :func:`~litestar_security.providers.oauth.decode_provider_tokens` expose the
+  canonical retained-token plaintext so stores no longer hand-write a format
+  that can drop fields, and
+  :func:`~litestar_security.testing.assert_oauth_account_store_conformance`
+  now checks retained-token round-trips (including an absent expiry) and
+  version-checked ``replace_tokens`` and ``discard_tokens`` for stores that
+  retain tokens
+  (`#100 <https://github.com/cofin/litestar-security/issues/100>`__).
 
 0.8.0
 -----

@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
@@ -29,6 +29,8 @@ from litestar_security.providers.oauth import (
     SecretStr,
     UnlinkOutcome,
     UnlinkStatus,
+    decode_provider_tokens,
+    encode_provider_tokens,
 )
 from litestar_security.testing import FakeOAuthHTTPTransport, FakeOAuthProvider
 
@@ -284,6 +286,41 @@ async def test_link_rejects_stale_or_wrong_step_up(invalid_proof: OAuthLinkProof
 
     with pytest.raises(OAuthAccountError):
         await service.link(invalid_proof, identity(), grant(), tokens(), now=NOW)
+
+
+@pytest.mark.parametrize("expires_at", [NOW + timedelta(hours=1), None], ids=["expiring", "non-expiring"])
+def test_provider_token_codec_round_trips(expires_at: datetime | None) -> None:
+    original = replace(tokens(expires_at=expires_at), id_token=SecretStr("id"))
+
+    decoded = decode_provider_tokens(encode_provider_tokens(original))
+
+    assert decoded.access_token.get_secret_value() == "access"
+    assert decoded.refresh_token is not None
+    assert decoded.refresh_token.get_secret_value() == "refresh"
+    assert decoded.id_token is not None
+    assert decoded.id_token.get_secret_value() == "id"
+    assert (decoded.token_type, decoded.scopes, decoded.expires_at) == (
+        original.token_type,
+        original.scopes,
+        expires_at,
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"",
+        b"[]",
+        b'{"access_token":"a","token_type":"Bearer","scopes":["profile"]}',
+        b'{"access_token":"a","token_type":"Bearer","scopes":"profile","expires_at":null}',
+        b'{"access_token":"a","access_token":"b","token_type":"Bearer","scopes":[],"expires_at":null}',
+        b'{"access_token":"a","token_type":"Bearer","scopes":[],"expires_at":"2026-07-28T00:00:00"}',
+    ],
+    ids=["empty", "not-object", "missing-expiry-key", "scope-type", "duplicate-key", "naive-expiry"],
+)
+def test_provider_token_codec_rejects_malformed_payloads(payload: bytes) -> None:
+    with pytest.raises(ValueError, match="payload"):
+        decode_provider_tokens(payload)
 
 
 def test_scope_upgrade_requests_only_allowlisted_missing_scopes() -> None:

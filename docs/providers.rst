@@ -74,6 +74,24 @@ expire: ``ProviderTokenSet.expires_at``, ``ProviderGrant.expires_at``, and
 absent expiry. GitHub OAuth app tokens take this form. A present ``expires_in``
 must still be a positive integer.
 
+A store that retains tokens should encrypt the output of
+``encode_provider_tokens()`` and restore it with ``decode_provider_tokens()``
+rather than define its own format; the pair preserves every field, including
+an absent expiry, and rejects malformed plaintext with ``ValueError``:
+
+.. code-block:: python
+
+   from litestar_security.providers.oauth import decode_provider_tokens, encode_provider_tokens
+
+
+   protected = await protector.protect(encode_provider_tokens(tokens), associated_data=aad)
+   restored = decode_provider_tokens(await protector.unprotect(protected, associated_data=aad))
+
+:func:`~litestar_security.testing.assert_oauth_account_store_conformance`
+checks retained tokens whenever a store accepts ``retain_tokens=True``: they
+must round-trip with an absent expiry, and ``replace_tokens`` and
+``discard_tokens`` must act only at the observed version.
+
 ``OAuthEndpointConfig.response_scope_separator`` controls how the ``scope``
 member of a token response is split. It defaults to the RFC 6749 space;
 ``GitHubOAuthProvider`` sets it to a comma to match GitHub's responses.

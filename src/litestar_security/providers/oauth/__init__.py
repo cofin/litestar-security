@@ -14,6 +14,8 @@ from litestar_security.providers.oauth._accounts import (
     StoredProviderTokens,
     UnlinkOutcome,
     UnlinkStatus,
+    decode_provider_tokens,
+    encode_provider_tokens,
 )
 from litestar_security.providers.oauth._local import OAuthLocalAuthTransport
 from litestar_security.providers.oauth._provider import (
@@ -154,6 +156,8 @@ __all__ = (
     "UnlinkStatus",
     "build_oauth_routes",
     "build_protected_resource_handler",
+    "decode_provider_tokens",
+    "encode_provider_tokens",
     "oauth_binding_cookie",
     "pkce_s256",
 )
