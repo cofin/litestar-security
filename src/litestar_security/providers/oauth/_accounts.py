@@ -37,6 +37,8 @@ __all__ = (
     "StoredProviderTokens",
     "UnlinkOutcome",
     "UnlinkStatus",
+    "decode_provider_tokens",
+    "encode_provider_tokens",
 )
 
 
@@ -112,7 +114,7 @@ class ProviderTokenReference:
     provider_account_id: str
     version: int
     scopes: frozenset[str]
-    expires_at: datetime
+    expires_at: datetime | None
 
     def __post_init__(self) -> None:
         """Require a positive version and immutable expiry metadata."""
@@ -121,7 +123,7 @@ class ProviderTokenReference:
             or self.version.__class__ is not int
             or self.version < 1
             or self.scopes.__class__ is not frozenset
-            or not _aware(self.expires_at)
+            or (self.expires_at is not None and not _aware(self.expires_at))
         ):
             message = "Provider token reference is invalid"
             raise ValueError(message)
@@ -577,7 +579,7 @@ class _MemoryTokenVault:
                 record.protected,
                 associated_data=self._associated_data(provider_account_id, record.protected.key_version),
             )
-            tokens = self._decode_tokens(body)
+            tokens = decode_provider_tokens(body)
         except Exception as exc:
             raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
         return StoredProviderTokens(reference=record.reference, tokens=tokens)
@@ -608,7 +610,7 @@ class _MemoryTokenVault:
         key_version = self._protector.active_key_version
         try:
             protected = await self._protector.protect(
-                _encode_tokens(tokens), associated_data=self._associated_data(provider_account_id, key_version)
+                encode_provider_tokens(tokens), associated_data=self._associated_data(provider_account_id, key_version)
             )
         except Exception as exc:
             raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
@@ -624,28 +626,6 @@ class _MemoryTokenVault:
     def _validate_vault_input(provider_account_id: str, tokens: ProviderTokenSet, now: datetime) -> None:
         if not _strict_text(provider_account_id) or tokens.__class__ is not ProviderTokenSet or not _aware(now):
             raise OAuthAccountError
-
-    @staticmethod
-    def _decode_tokens(body: bytes) -> ProviderTokenSet:
-        document = json.loads(body, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
-        validate_depth(document, maximum=_MAXIMUM_VAULT_DOCUMENT_DEPTH)
-        if not isinstance(document, dict):
-            raise TypeError
-        values = cast("dict[str, object]", document)
-        scopes = values.get("scopes")
-        scope_values = cast("list[object]", scopes)
-        if not isinstance(scopes, list) or any(not _strict_text(scope) for scope in scope_values):
-            raise ValueError
-        return ProviderTokenSet(
-            access_token=SecretStr(cast("str", values["access_token"])),
-            token_type=cast("str", values["token_type"]),
-            scopes=frozenset(cast("list[str]", scopes)),
-            expires_at=datetime.fromisoformat(cast("str", values["expires_at"])),
-            refresh_token=(
-                SecretStr(cast("str", values["refresh_token"])) if values.get("refresh_token") is not None else None
-            ),
-            id_token=SecretStr(cast("str", values["id_token"])) if values.get("id_token") is not None else None,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,7 +684,7 @@ class _MemoryOAuthRevocationRetryStore:
         key_version = self._protector.active_key_version
         try:
             protected = await self._protector.protect(
-                _encode_tokens(tokens), associated_data=self._associated_data(provider_account_id, key_version)
+                encode_provider_tokens(tokens), associated_data=self._associated_data(provider_account_id, key_version)
             )
         except Exception as exc:
             raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
@@ -890,16 +870,68 @@ class OAuthAccountService:
                 del self._refresh_locks[provider_account_id]
 
 
-def _encode_tokens(tokens: ProviderTokenSet) -> bytes:
+def encode_provider_tokens(tokens: ProviderTokenSet) -> bytes:
+    """Serialize a provider token set into the canonical plaintext that a store encrypts.
+
+    Pair it with :func:`decode_provider_tokens` instead of hand-writing a format, so
+    stored tokens keep every field, including an absent expiry.
+
+    Args:
+        tokens: Validated provider credentials.
+
+    Returns:
+        Compact, key-sorted UTF-8 JSON containing the secret values.
+    """
     document = {
         "access_token": tokens.access_token.get_secret_value(),
         "token_type": tokens.token_type,
         "scopes": sorted(tokens.scopes),
-        "expires_at": tokens.expires_at.isoformat(),
+        "expires_at": tokens.expires_at.isoformat() if tokens.expires_at is not None else None,
         "refresh_token": tokens.refresh_token.get_secret_value() if tokens.refresh_token is not None else None,
         "id_token": tokens.id_token.get_secret_value() if tokens.id_token is not None else None,
     }
     return json.dumps(document, separators=(",", ":"), sort_keys=True).encode()
+
+
+def decode_provider_tokens(payload: bytes) -> ProviderTokenSet:
+    """Parse plaintext produced by :func:`encode_provider_tokens`.
+
+    Args:
+        payload: Decrypted token plaintext.
+
+    Returns:
+        The validated provider token set.
+
+    Raises:
+        ValueError: If the payload is not a complete, well-formed token document.
+    """
+    try:
+        document = json.loads(payload, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
+        validate_depth(document, maximum=_MAXIMUM_VAULT_DOCUMENT_DEPTH)
+        if not isinstance(document, dict):
+            raise TypeError  # noqa: TRY301 - every malformed shape collapses to one ValueError below
+        values = cast("dict[str, object]", document)
+        scopes = values["scopes"]
+        expires_at = values["expires_at"]
+        if (
+            not isinstance(scopes, list)
+            or any(not _strict_text(scope) for scope in cast("list[object]", scopes))
+            or (expires_at is not None and not isinstance(expires_at, str))
+        ):
+            raise TypeError  # noqa: TRY301 - every malformed shape collapses to one ValueError below
+        refresh_token = values.get("refresh_token")
+        id_token = values.get("id_token")
+        return ProviderTokenSet(
+            access_token=SecretStr(cast("str", values["access_token"])),
+            token_type=cast("str", values["token_type"]),
+            scopes=frozenset(cast("list[str]", scopes)),
+            expires_at=datetime.fromisoformat(expires_at) if isinstance(expires_at, str) else None,
+            refresh_token=SecretStr(cast("str", refresh_token)) if refresh_token is not None else None,
+            id_token=SecretStr(cast("str", id_token)) if id_token is not None else None,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        message = "Provider token payload is invalid"
+        raise ValueError(message) from exc
 
 
 def _strict_text(value: object) -> bool:

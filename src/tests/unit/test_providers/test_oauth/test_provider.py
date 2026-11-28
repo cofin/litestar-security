@@ -243,6 +243,24 @@ async def test_exchange_accepts_form_response_and_omitted_unchanged_scope() -> N
     assert tokens.scopes == frozenset({"openid", "profile"})
 
 
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/json", b'{"access_token":"access-token","token_type":"Bearer","scope":"openid"}'),
+        ("application/x-www-form-urlencoded", b"access_token=access-token&token_type=bearer&scope=openid"),
+    ],
+)
+async def test_exchange_without_expires_in_yields_non_expiring_tokens(content_type: str, body: bytes) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": content_type}, content=body, request=request)
+
+    async with _client(handler) as client:
+        tokens = await client.exchange_code(code=SecretStr("authorization-code"), transaction=_transaction(), now=_NOW)
+
+    assert tokens.expires_at is None
+    assert ProviderGrant(scopes=tokens.scopes, expires_at=tokens.expires_at).expires_at is None
+
+
 async def test_post_client_auth_and_refresh_rotation() -> None:
     seen: list[dict[str, list[str]]] = []
 
@@ -395,7 +413,9 @@ async def test_revoke_rejects_unsupported_or_malformed_input(
         "token-type",
         "expiry",
         "expiry-type",
+        "expiry-null",
         "scope",
+        "scope-comma",
         "scope-type",
         "scope-duplicate",
         "missing-access",
@@ -435,10 +455,14 @@ async def test_exchange_maps_malformed_or_rejected_responses_to_one_secret_free_
         payload: dict[str, object] = {
             "access_token": "access",
             "token_type": "mac" if case == "token-type" else "Bearer",
-            "expires_in": "invalid" if case == "expiry-type" else 0 if case == "expiry" else 60,
+            "expires_in": (
+                "invalid" if case == "expiry-type" else 0 if case == "expiry" else None if case == "expiry-null" else 60
+            ),
             "scope": (
                 1
                 if case == "scope-type"
+                else "openid,profile"
+                if case == "scope-comma"
                 else "openid openid"
                 if case == "scope-duplicate"
                 else "profile"
@@ -683,6 +707,9 @@ async def test_refresh_rejects_malformed_token_and_naive_time() -> None:
         {"token_endpoint": " https://issuer.example/token"},
         {"token_endpoint": "https://*.example/token"},
         {"token_endpoint": "https://issuer.example\\token"},
+        {"response_scope_separator": ""},
+        {"response_scope_separator": ";"},
+        {"response_scope_separator": ", "},
     ],
 )
 def test_endpoint_configuration_fails_closed(overrides: dict[str, Any]) -> None:

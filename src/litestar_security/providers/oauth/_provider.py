@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from types import MappingProxyType
-from typing import NoReturn, Protocol, cast, runtime_checkable
+from typing import Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
@@ -52,6 +52,7 @@ _DEFAULT_RESPONSE_BYTES = 65_536
 _MAXIMUM_CONNECTIONS = 1_000
 _MAXIMUM_RESPONSE_BYTES = 1_048_576
 _MAXIMUM_EXPIRES_SECONDS = 315_360_000
+_SCOPE_SEPARATORS = frozenset({" ", ","})
 _MAXIMUM_JSON_DEPTH = 16
 _MAXIMUM_TCP_PORT = 65_535
 _SCOPE_ASCII_MINIMUM = 0x21
@@ -118,7 +119,11 @@ class OAuthHTTPPolicy:
 
 @dataclass(frozen=True, slots=True)
 class OAuthEndpointConfig:
-    """Normalized operator-controlled endpoints and provider client policy."""
+    """Normalized operator-controlled endpoints and provider client policy.
+
+    ``response_scope_separator`` splits the ``scope`` member of token
+    responses. RFC 6749 uses a space; GitHub uses a comma.
+    """
 
     name: str
     client_id: str
@@ -130,6 +135,7 @@ class OAuthEndpointConfig:
     allowed_scopes: frozenset[str]
     required_scopes: frozenset[str]
     extra_authorization_parameters: Mapping[str, str] = field(default_factory=dict[str, str])
+    response_scope_separator: Literal[" ", ","] = " "
 
     def __post_init__(self) -> None:
         """Validate provider identity, fixed endpoints, scopes, and client auth."""
@@ -155,6 +161,8 @@ class OAuthEndpointConfig:
             or not self.required_scopes.issubset(self.allowed_scopes)
         ):
             raise_config("OAuth provider scopes must be immutable, valid, and allowlisted")
+        if self.response_scope_separator not in _SCOPE_SEPARATORS:
+            raise_config("OAuth response scope separator must be a space or a comma")
         parameters = cast("object", self.extra_authorization_parameters)
         if not isinstance(parameters, Mapping):
             raise_config("OAuth authorization parameters must be a mapping")
@@ -199,18 +207,18 @@ class ProviderTokenSet:
     access_token: SecretStr = field(repr=False)
     token_type: str
     scopes: frozenset[str]
-    expires_at: datetime
+    expires_at: datetime | None
     refresh_token: SecretStr | None = field(default=None, repr=False)
     id_token: SecretStr | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        """Require bearer credentials, immutable scopes, and aware expiry."""
+        """Require bearer credentials, immutable scopes, and an aware or absent expiry."""
         if (
             self.access_token.__class__ is not SecretStr
             or self.token_type != _BEARER_TOKEN_TYPE
             or self.scopes.__class__ is not frozenset
             or any(not _valid_scope(scope) for scope in self.scopes)
-            or not _aware_time(self.expires_at)
+            or (self.expires_at is not None and not _aware_time(self.expires_at))
             or (self.refresh_token is not None and self.refresh_token.__class__ is not SecretStr)
             or (self.id_token is not None and self.id_token.__class__ is not SecretStr)
         ):
@@ -223,14 +231,14 @@ class ProviderGrant:
     """Secret-free provider scope grant projection."""
 
     scopes: frozenset[str]
-    expires_at: datetime
+    expires_at: datetime | None
 
     def __post_init__(self) -> None:
-        """Require immutable valid scopes and an aware expiry."""
+        """Require immutable valid scopes and an aware or absent expiry."""
         if (
             self.scopes.__class__ is not frozenset
             or any(not _valid_scope(scope) for scope in self.scopes)
-            or not _aware_time(self.expires_at)
+            or (self.expires_at is not None and not _aware_time(self.expires_at))
         ):
             message = "Provider grant is invalid"
             raise ValueError(message)
@@ -737,8 +745,12 @@ class OAuthProviderClient:
         token_type = self._required_text(document, "token_type")
         if token_type.lower() != _BEARER_TOKEN_TYPE.lower():
             _raise_provider()
-        expires_seconds = self._expires_seconds(document.get("expires_in"))
-        scopes = self._response_scopes(document.get("scope"), fallback=fallback_scopes)
+        expires_at = (
+            now + timedelta(seconds=self._expires_seconds(document["expires_in"])) if "expires_in" in document else None
+        )
+        scopes = self._response_scopes(
+            document.get("scope"), separator=self.config.response_scope_separator, fallback=fallback_scopes
+        )
         if not self.config.required_scopes.issubset(scopes) or not scopes.issubset(self.config.allowed_scopes):
             _raise_provider()
         refresh_token = self._optional_secret(document, "refresh_token") or fallback_refresh_token
@@ -747,7 +759,7 @@ class OAuthProviderClient:
             access_token=SecretStr(access_token),
             token_type=_BEARER_TOKEN_TYPE,
             scopes=scopes,
-            expires_at=now + timedelta(seconds=expires_seconds),
+            expires_at=expires_at,
             refresh_token=refresh_token,
             id_token=id_token,
         )
@@ -777,12 +789,12 @@ class OAuthProviderClient:
         return value
 
     @staticmethod
-    def _response_scopes(value: object, *, fallback: frozenset[str]) -> frozenset[str]:
+    def _response_scopes(value: object, *, separator: str, fallback: frozenset[str]) -> frozenset[str]:
         if value is None:
             return fallback
         if not _strict_text(value):
             _raise_provider()
-        parts = cast("str", value).split(" ")
+        parts = cast("str", value).split(separator)
         if any(not _valid_scope(part) for part in parts) or len(parts) != len(set(parts)):
             _raise_provider()
         return frozenset(parts)
@@ -824,6 +836,7 @@ class GitHubOAuthProvider:
                 revocation_endpoint=None,
                 allowed_scopes=frozenset(scopes),
                 required_scopes=_GITHUB_REQUIRED_SCOPES,
+                response_scope_separator=",",
             ),
             policy=policy,
             transport=transport,

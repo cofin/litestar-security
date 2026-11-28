@@ -235,7 +235,7 @@ async def test_github_delegates_code_exchange_refresh_and_close() -> None:
                 "refresh_token": "new-refresh",
                 "token_type": "Bearer",
                 "expires_in": 3600,
-                "scope": "read:user user:email",
+                "scope": "read:user,user:email",
             },
             request=request,
         )
@@ -249,6 +249,22 @@ async def test_github_delegates_code_exchange_refresh_and_close() -> None:
     assert exchanged.access_token.get_secret_value() == "new-access"
     assert refreshed.refresh_token is not None
     assert github.oauth.closed
+
+
+@pytest.mark.parametrize(
+    ("extra", "expires_at"),
+    [({}, None), ({"expires_in": 28800}, NOW + timedelta(hours=8))],
+    ids=["oauth-app", "expiring-user-token"],
+)
+async def test_github_accepts_documented_token_response(extra: dict[str, object], expires_at: datetime | None) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = {"access_token": "gho_access", "token_type": "bearer", "scope": "read:user,user:email", **extra}
+        return httpx.Response(200, json=payload, request=request)
+
+    exchanged = await provider(handler).exchange_code(code=SecretStr("code"), transaction=transaction(), now=NOW)
+
+    assert exchanged.scopes == frozenset({"read:user", "user:email"})
+    assert exchanged.expires_at == expires_at
 
 
 async def test_github_rejects_invalid_or_failed_revocation() -> None:

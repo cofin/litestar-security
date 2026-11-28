@@ -80,6 +80,7 @@ from litestar_security.providers.api_key import APIKeyState, APIKeyStore
 from litestar_security.providers.oauth import (
     MemoryOAuthAccountStore,
     MemoryOAuthTransactionStore,
+    OAuthAccountError,
     OAuthAccountStore,
     OAuthOperation,
     OAuthTransaction,
@@ -2970,7 +2971,12 @@ async def assert_step_up_store_conformance(
 async def assert_oauth_account_store_conformance(
     factory: Callable[[], OAuthAccountStore], *, identifiers: "Callable[[str, int], str] | None" = None
 ) -> None:
-    """Assert final-method protection and atomic OAuth identity unlinking.
+    """Assert final-method protection, atomic unlinking, and retained-token persistence.
+
+    Retained-token invariants run when the store accepts a
+    ``retain_tokens=True`` link. A store without token retention skips them by
+    refusing that link with the ``oauth_vault_unavailable`` code or by returning
+    no tokens.
 
     Args:
         factory: Isolated zero-argument OAuth account-store factory.
@@ -2983,7 +2989,8 @@ async def assert_oauth_account_store_conformance(
         None when every OAuth account-store invariant holds.
 
     Raises:
-        AssertionError: If a final method can be removed or concurrent unlinking has two winners.
+        AssertionError: If a final method can be removed, concurrent unlinking has two winners, or retained
+            tokens do not round-trip and compare-and-swap by version.
     """
     ids = _ConformanceAccountIds.resolve(identifiers)
     store = factory()
@@ -3034,6 +3041,77 @@ async def assert_oauth_account_store_conformance(
         raise AssertionError(
             "OAuthAccountStore.unlink atomicity invariant: contenders must return UNLINKED and NOT_FOUND"
         )
+    await _assert_retained_provider_tokens(store, ids.account)
+
+
+async def _assert_retained_provider_tokens(store: OAuthAccountStore, account_id: str) -> None:  # noqa: C901 - one branch per named invariant
+    """Assert retained tokens round-trip, then replace and discard only at the observed version."""
+    identity = replace(_conformance_provider_identity("retained"), provider="retained-provider")
+    retained = _conformance_provider_tokens("retained", expires_at=None)
+    try:
+        linked = await store.link(
+            account_id,
+            identity,
+            replace(_conformance_provider_grant(), expires_at=None),
+            retained,
+            retain_tokens=True,
+            now=_DEFAULT_NOW,
+        )
+    except OAuthAccountError as exc:
+        if exc.code == "oauth_vault_unavailable":
+            return
+        raise
+    provider_account_id = linked.provider_account_id
+    stored = await store.get_tokens(provider_account_id, now=_DEFAULT_NOW)
+    if stored is None:
+        return
+    if not _same_provider_tokens(stored.tokens, retained) or stored.reference.expires_at is not None:
+        raise AssertionError(
+            "OAuthAccountStore retained token round-trip invariant: get_tokens must return the linked tokens, "
+            "including an absent expiry"
+        )
+    observed = stored.reference.version
+    rotated = _conformance_provider_tokens("rotated")
+    if await store.replace_tokens(provider_account_id, expected_version=observed + 1, tokens=rotated, now=_DEFAULT_NOW):
+        raise AssertionError(
+            "OAuthAccountStore.replace_tokens compare-and-swap invariant: an unissued version must be refused"
+        )
+    if not await store.replace_tokens(provider_account_id, expected_version=observed, tokens=rotated, now=_DEFAULT_NOW):
+        raise AssertionError(
+            "OAuthAccountStore.replace_tokens compare-and-swap invariant: the observed version must be replaced"
+        )
+    current = await store.get_tokens(provider_account_id, now=_DEFAULT_NOW)
+    if current is None or not _same_provider_tokens(current.tokens, rotated) or current.reference.version == observed:
+        raise AssertionError(
+            "OAuthAccountStore retained token round-trip invariant: a replacement must be returned under a new version"
+        )
+    if await store.replace_tokens(provider_account_id, expected_version=observed, tokens=retained, now=_DEFAULT_NOW):
+        raise AssertionError(
+            "OAuthAccountStore.replace_tokens compare-and-swap invariant: a superseded version must be refused"
+        )
+    if await store.discard_tokens(provider_account_id, expected_version=observed):
+        raise AssertionError(
+            "OAuthAccountStore.discard_tokens version invariant: a superseded version must not discard"
+        )
+    if (
+        not await store.discard_tokens(provider_account_id, expected_version=current.reference.version)
+        or await store.get_tokens(provider_account_id, now=_DEFAULT_NOW) is not None
+    ):
+        raise AssertionError("OAuthAccountStore.discard_tokens version invariant: the current version must discard")
+
+
+def _same_provider_tokens(left: ProviderTokenSet, right: ProviderTokenSet) -> bool:
+    """Compare two token sets by value, including their secrets."""
+
+    def secret(value: SecretStr | None) -> str | None:
+        return value.get_secret_value() if value is not None else None
+
+    return (
+        left.access_token.get_secret_value() == right.access_token.get_secret_value()
+        and secret(left.refresh_token) == secret(right.refresh_token)
+        and secret(left.id_token) == secret(right.id_token)
+        and (left.token_type, left.scopes, left.expires_at) == (right.token_type, right.scopes, right.expires_at)
+    )
 
 
 async def assert_rate_limiter_conformance(
@@ -3422,13 +3500,15 @@ def _conformance_provider_grant() -> ProviderGrant:
     return ProviderGrant(scopes=frozenset({"profile"}), expires_at=_DEFAULT_NOW + timedelta(hours=1))
 
 
-def _conformance_provider_tokens(marker: str) -> ProviderTokenSet:
+def _conformance_provider_tokens(
+    marker: str, *, expires_at: datetime | None = _DEFAULT_NOW + timedelta(hours=1)
+) -> ProviderTokenSet:
     """Build one exact OAuth token set without exposing it from a conformance helper."""
     return ProviderTokenSet(
         access_token=SecretStr(f"conformance-access-{marker}"),
         token_type="Bearer",  # noqa: S106 - standardized OAuth token type, not a credential
         scopes=frozenset({"profile"}),
-        expires_at=_DEFAULT_NOW + timedelta(hours=1),
+        expires_at=expires_at,
         refresh_token=SecretStr(f"conformance-refresh-{marker}"),
         id_token=SecretStr(f"conformance-id-{marker}"),
     )

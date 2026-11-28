@@ -19,6 +19,8 @@ from litestar_security.providers.oauth import (
     OAuthTransactionProtectorKey,
     OIDCLogoutIdentity,
     ProtectedOAuthSecret,
+    ProviderTokenSet,
+    StoredProviderTokens,
     UnlinkOutcome,
     UnlinkStatus,
 )
@@ -307,6 +309,39 @@ class _BrokenOAuthAtomicUnlinkStore(MemoryOAuthAccountStore):
         return result
 
 
+class _ExpiryInventingOAuthStore(MemoryOAuthAccountStore):
+    """Replace an absent retained-token expiry with the read time."""
+
+    async def get_tokens(self, provider_account_id: str, *, now: datetime) -> StoredProviderTokens | None:
+        stored = await super().get_tokens(provider_account_id, now=now)
+        if stored is None or stored.tokens.expires_at is not None:
+            return stored
+        return replace(stored, tokens=replace(stored.tokens, expires_at=now))
+
+
+class _VersionIgnoringReplaceOAuthStore(MemoryOAuthAccountStore):
+    """Replace retained tokens whatever version the caller observed."""
+
+    async def replace_tokens(
+        self, provider_account_id: str, *, expected_version: int, tokens: ProviderTokenSet, now: datetime
+    ) -> bool:
+        del expected_version
+        stored = await super().get_tokens(provider_account_id, now=now)
+        if stored is None:
+            return False
+        return await super().replace_tokens(
+            provider_account_id, expected_version=stored.reference.version, tokens=tokens, now=now
+        )
+
+
+class _VersionIgnoringDiscardOAuthStore(MemoryOAuthAccountStore):
+    """Discard retained tokens whatever version the caller observed."""
+
+    async def discard_tokens(self, provider_account_id: str, *, expected_version: int | None = None) -> bool:
+        del expected_version
+        return await super().discard_tokens(provider_account_id)
+
+
 @dataclass
 class _ControlledStore:
     records: dict[str, APIKeyState]
@@ -468,6 +503,27 @@ async def test_oauth_account_conformance_names_each_remaining_invariant(
 ) -> None:
     with pytest.raises(AssertionError, match=invariant):
         await assert_oauth_account_store_conformance(store)
+
+
+async def test_oauth_account_conformance_checks_retained_tokens() -> None:
+    await assert_oauth_account_store_conformance(
+        lambda: MemoryOAuthAccountStore(protector=_ConformanceTransactionProtector())
+    )
+
+
+@pytest.mark.parametrize(
+    ("store", "invariant"),
+    [
+        (_ExpiryInventingOAuthStore, r"retained token round-trip invariant"),
+        (_VersionIgnoringReplaceOAuthStore, r"replace_tokens compare-and-swap invariant"),
+        (_VersionIgnoringDiscardOAuthStore, r"discard_tokens version invariant"),
+    ],
+)
+async def test_oauth_account_conformance_names_each_retained_token_invariant(
+    store: type[MemoryOAuthAccountStore], invariant: str
+) -> None:
+    with pytest.raises(AssertionError, match=invariant):
+        await assert_oauth_account_store_conformance(lambda: store(protector=_ConformanceTransactionProtector()))
 
 
 def _oidc_logout_store(
