@@ -81,10 +81,6 @@ _RAISED_DENIALS = (
         _Denial("POST", "/auth/mfa/totp/enroll", "/auth/mfa/totp/enroll", {}, HTTP_401_UNAUTHORIZED), id="mfa-401"
     ),
     pytest.param(
-        _Denial("GET", "/auth/oauth/example/callback", "/auth/oauth/{provider}/callback", None, HTTP_400_BAD_REQUEST),
-        id="oauth-callback-400",
-    ),
-    pytest.param(
         _Denial(
             "POST",
             "/auth/oauth/example/link",

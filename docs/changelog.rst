@@ -1,6 +1,19 @@
 Changelog
 =========
 
+0.9.3
+-----
+
+Fixed
+~~~~~
+
+* A generated OAuth callback with no ``state`` parameter no longer fails
+  parameter validation with a JSON ``400``. It is treated like a forged or
+  replayed ``state``: the browser goes to ``failure_redirect`` with
+  ``?error=invalid_callback``, or receives the classified JSON error when
+  ``failure_redirect`` is not set
+  (`#105 <https://github.com/cofin/litestar-security/issues/105>`__).
+
 0.9.2
 -----
 
