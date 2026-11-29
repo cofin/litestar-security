@@ -130,7 +130,11 @@ class RouteService:
         self, *, provider: str, code: str, state: str, request: Request[Any, Any, Any]
     ) -> object:
         del code, state, request
-        return SimpleNamespace(operation=OAuthOperation.LOGIN, provider=provider)
+        return SimpleNamespace(operation=OAuthOperation.LOGIN, provider=provider, return_to="/")
+
+    async def cancel_callback(self, *, provider: str, state: str, request: Request[Any, Any, Any]) -> str:
+        del provider, state, request
+        return "/"
 
     async def establish_login(self, outcome: object, *, request: Request[Any, Any, Any]) -> OAuthOperationSummary:
         del request
@@ -373,7 +377,8 @@ def lifecycle_service(  # noqa: PLR0913 - test builder mirrors explicit lifecycl
     provider: FakeOAuthProvider,
     store: MemoryOAuthAccountStore | None = None,
     step_up: StepUpAuthorizer | None = None,
-    local: LocalTransport | None = None,
+    local: LocalTransport | OAuthLocalAuthTransport | None = None,
+    return_to: frozenset[str] = frozenset({"/"}),
     rp_logout: bool = True,
     retain_tokens: bool = False,
     reauthentication: Mapping[str, OIDCReauthenticationPolicy] | None = None,
@@ -396,7 +401,8 @@ def lifecycle_service(  # noqa: PLR0913 - test builder mirrors explicit lifecycl
             store=MemoryOAuthTransactionStore(protector=Protector()),
             pepper=b"p" * 32,
             redirects=OAuthRedirectPolicy(
-                callback_uris={"example": frozenset({"https://app.example/auth/oauth/example/callback"})}
+                callback_uris={"example": frozenset({"https://app.example/auth/oauth/example/callback"})},
+                return_to=return_to,
             ),
         ),
         accounts=OAuthAccountService(store=store or MemoryOAuthAccountStore(), provision_unknown=True),
@@ -455,7 +461,7 @@ async def test_step_up_oauth_authorizer_rechecks_epoch_for_callback_proof() -> N
     epochs: dict[str, int | None] = {"account-1": 2}
     authorizer, step_up = step_up_oauth_authorizer(epochs=epochs)
     service = lifecycle_service(provider=oauth_fake_provider(), step_up=cast("Any", authorizer))
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     grant = await issue_step_up_grant(step_up, epoch=2, purpose="oauth-link")
 
     start = await service.begin(
@@ -615,7 +621,7 @@ async def test_step_up_oauth_authorizer_sanitizes_consume_failure() -> None:
 def test_oauth_config_caches_routes_and_plugin_registers_once() -> None:
     config = oauth_config()
     assert config.build_route_handlers() is config.build_route_handlers()
-    assert set(config.build_route_handlers()[0].dependencies) == {"oauth_service"}
+    assert set(config.build_route_handlers()[0].dependencies) == {"oauth_service", "oauth_callback_redirects"}
 
     plugin: SecurityPlugin[object] = SecurityPlugin(SecurityConfig(oauth=config))
     app_config = plugin.on_app_init(AppConfig())
@@ -683,9 +689,12 @@ async def test_concrete_lifecycle_composes_login_transaction_provider_account_an
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
         login = await client.get("/auth/oauth/example/login", follow_redirects=False)
         state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
-        callback = await client.get("/auth/oauth/example/callback", params={"code": "code", "state": state})
+        callback = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
 
-    assert callback.json() == {"detail": "Authenticated.", "account_id": "account-1"}
+    assert callback.status_code == 303
+    assert callback.headers["location"] == "/"
     assert local_services.established == ["account-1"]
     assert provider.calls == ["authorize", "exchange", "identity"]
 
@@ -694,7 +703,7 @@ async def test_custom_callback_completion_is_presentation_neutral_until_login_is
     provider = oauth_fake_provider()
     local = LocalTransport()
     service = lifecycle_service(provider=provider, local=local)
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     start = await service.begin(
         provider="example",
         operation=OAuthOperation.LOGIN,
@@ -742,7 +751,7 @@ async def test_concrete_lifecycle_composes_link_scope_revoke_unlink_and_logout()
     step_up = StepUpAuthorizer()
     local = LocalTransport()
     service = lifecycle_service(provider=provider, store=store, step_up=step_up, local=local, retain_tokens=True)
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
 
     link_start = await service.begin(
         provider="example",
@@ -853,7 +862,7 @@ async def test_revalidation_never_issues_freshness_but_oidc_reauthentication_iss
             )
         },
     )
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     link = await service.begin(
         provider="example",
         operation=OAuthOperation.LINK,
@@ -910,7 +919,7 @@ async def test_lifecycle_and_local_transport_reject_invalid_or_unavailable_paths
             raw_claims={},
         ),
     )
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     service = lifecycle_service(provider=provider)
 
     with pytest.raises(NotAuthorizedException):
@@ -997,7 +1006,7 @@ async def test_local_transport_rejects_failed_or_unexpected_session_login_result
     result: object, exception: type[Exception]
 ) -> None:
     provider = oauth_fake_provider()
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     transport = OAuthLocalAuthTransport(
         local_auth_service=cast("Any", ConfigurableLocalServices(result, session_auth=SessionLogout())),
         transport="session",
@@ -1029,7 +1038,7 @@ async def test_lifecycle_rejects_scope_upgrade_without_an_owned_unsatisfied_targ
     )
     step_up = StepUpAuthorizer()
     service = lifecycle_service(provider=provider, step_up=step_up)
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     with pytest.raises(OAuthAccountError):
         await service.begin(
             provider="example",
@@ -1055,7 +1064,7 @@ async def test_lifecycle_rejects_scope_upgrade_without_an_owned_unsatisfied_targ
 async def test_lifecycle_callback_requires_original_step_up_context() -> None:
     provider = oauth_fake_provider()
     service = lifecycle_service(provider=provider)
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     start = await service.transactions.start(
         operation=OAuthOperation.LINK,
         provider="example",
@@ -1228,7 +1237,7 @@ async def test_oidc_front_and_backchannel_logout_routes_delegate_verified_lifecy
     )
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     router = build_oauth_routes(config)
-    assert set(router.dependencies) == {"oauth_service", "oidc_service"}
+    assert set(router.dependencies) == {"oauth_service", "oauth_callback_redirects", "oidc_service"}
     app = Litestar(
         route_handlers=[router],
         dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
@@ -1368,7 +1377,7 @@ async def test_frontchannel_logout_degrades_to_subject_limiting_when_client_key_
         client_key=lambda _request: 1 / 0,
         clock=lambda: NOW,
     )
-    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
 
     with pytest.raises(NotAuthorizedException, match="request"):
         await oidc_logout.frontchannel("example", "https://issuer.example", "sid-front", request=request)
@@ -1408,7 +1417,7 @@ async def test_oidc_logout_lifecycle_rejects_mismatches_unknown_provider_and_nai
         "Request[Any, Any, Any]",
         type("BrowserRequest", (), {"cookies": {"__Host-litestar-security-oauth": "front-binding"}})(),
     )
-    unbound_request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}})())
+    unbound_request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
 
     class MismatchedConsumer(LogoutConsumer):
         async def consume(self, provider: str, logout_token: str, *, now: datetime) -> OIDCLogoutIdentity:
@@ -1492,7 +1501,21 @@ async def test_plugin_reports_oauth_provider_shutdown_failure() -> None:
             pass
 
 
-@pytest.mark.parametrize("kwargs", [{"oauth_service": object()}, {"route_prefix": "auth"}, {"register_routes": 1}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"oauth_service": object()},
+        {"route_prefix": "auth"},
+        {"register_routes": 1},
+        {"callback_redirect": 1},
+        {"failure_redirect": 1},
+        {"failure_redirect": "login"},
+        {"failure_redirect": "//evil.example/login"},
+        {"failure_redirect": "https://evil.example/login"},
+        {"failure_redirect": "/login#fragment"},
+        {"failure_redirect": "/login\\evil"},
+    ],
+)
 def test_oauth_config_rejects_invalid_startup(kwargs: dict[str, object]) -> None:
     values: dict[str, object] = {"oauth_service": RouteService()}
     values.update(kwargs)
@@ -1517,7 +1540,7 @@ async def test_public_login_and_callback_have_binding_and_no_store_headers() -> 
 
     async with AsyncTestClient(app=app) as client:
         login = await client.get("/auth/oauth/example/login", follow_redirects=False)
-        callback = await client.get("/auth/oauth/example/callback?code=code&state=state")
+        callback = await client.get("/auth/oauth/example/callback?code=code&state=state", follow_redirects=False)
 
     assert login.status_code == 302
     assert login.headers["location"] == "https://issuer.example/authorize?provider=example"
@@ -1525,8 +1548,8 @@ async def test_public_login_and_callback_have_binding_and_no_store_headers() -> 
     assert "HttpOnly" in login.headers["set-cookie"]
     assert "Secure" in login.headers["set-cookie"]
     assert login.headers["cache-control"] == "no-store"
-    assert callback.status_code == 200
-    assert callback.json() == {"detail": "Authenticated.", "provider_account_id": "example-account"}
+    assert callback.status_code == 303
+    assert callback.headers["location"] == "/"
     assert callback.headers["cache-control"] == "no-store"
 
 
@@ -1651,18 +1674,22 @@ class RaisingRouteService(RouteService):
         raise self.exception
 
 
-def raising_oauth_app(exception: Exception, *, exception_handlers: Mapping[Any, Any] | None = None) -> Litestar:
+def raising_oauth_app(
+    exception: Exception, *, exception_handlers: Mapping[Any, Any] | None = None, failure_redirect: str | None = None
+) -> Litestar:
     """Build one OAuth application whose callback raises the given domain failure.
 
     Args:
         exception: The failure the callback route raises.
         exception_handlers: Application-level handlers, when a test needs to
             observe whether its own error format reaches the OAuth routes.
+        failure_redirect: Where the callback redirects a failure it cannot
+            attribute to a transaction.
 
     Returns:
         One application exposing only the generated OAuth route tree.
     """
-    config = OAuthConfig(oauth_service=RaisingRouteService(exception))
+    config = OAuthConfig(oauth_service=RaisingRouteService(exception), failure_redirect=failure_redirect)
     return Litestar(
         route_handlers=[build_oauth_routes(config)],
         dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
@@ -1696,6 +1723,31 @@ async def test_oauth_routes_classify_domain_exceptions_without_tracebacks(
     assert response.headers.get("retry-after") == retry_after
     assert "Traceback" not in response.text
     assert type(exception).__name__ not in response.text
+
+
+@pytest.mark.parametrize(
+    ("exception", "reason"),
+    [
+        (InvalidOAuthCallback(), "invalid_callback"),
+        (NotAuthorizedException(), "invalid_callback"),
+        (OAuthTransactionUnavailable(), "unavailable"),
+        (ServiceUnavailableException(), "unavailable"),
+        (OAuthProviderError(), "provider_error"),
+        (InvalidProviderGrantError(), "provider_error"),
+        (AccountLinkError(), "account_conflict"),
+        (OAuthAccountError(), "account_error"),
+    ],
+)
+async def test_callback_failures_redirect_with_a_fixed_reason(exception: Exception, reason: str) -> None:
+    app = raising_oauth_app(exception, failure_redirect="/login")
+
+    async with AsyncTestClient(app=app) as client:
+        response = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": "state"}, follow_redirects=False
+        )
+
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == f"/login?error={reason}"
 
 
 @pytest.mark.parametrize("empty", ["code", "state"])
@@ -1750,12 +1802,195 @@ async def test_replayed_callback_state_classifies_as_unauthorized() -> None:
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
         login = await client.get("/auth/oauth/example/login", follow_redirects=False)
         state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
-        first = await client.get("/auth/oauth/example/callback", params={"code": "code", "state": state})
+        first = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
         replayed = await client.get("/auth/oauth/example/callback", params={"code": "code", "state": state})
 
-    assert first.status_code == 200
+    assert first.status_code == 303
     assert replayed.status_code == 401, replayed.text
     assert "Traceback" not in replayed.text
+
+
+RETURN_TO = "/dashboard?tab=1"
+
+
+class FailingExchangeProvider(FakeOAuthProvider):
+    async def exchange_code(self, **kwargs: object) -> ProviderTokenSet:
+        del kwargs
+        raise OAuthProviderError
+
+
+def redirecting_callback_app(
+    provider: FakeOAuthProvider,
+    *,
+    principal: Principal[object] | None = None,
+    service: OAuthLifecycleService | None = None,
+    **config: Any,
+) -> Litestar:
+    lifecycle = service or lifecycle_service(provider=provider, return_to=frozenset({"/", RETURN_TO}))
+    resolved = principal or Principal[object].anonymous()
+    return Litestar(
+        route_handlers=[build_oauth_routes(OAuthConfig(oauth_service=lifecycle, **config))],
+        dependencies={"principal": Provide(lambda: resolved, sync_to_thread=False)},
+        openapi_config=None,
+    )
+
+
+async def begin_login(client: AsyncTestClient[Litestar], *, return_to: str = RETURN_TO) -> str:
+    login = await client.get("/auth/oauth/example/login", params={"return_to": return_to}, follow_redirects=False)
+    return parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+
+
+async def test_callback_redirects_the_browser_to_the_transaction_return_to() -> None:
+    app = redirecting_callback_app(oauth_fake_provider())
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        state = await begin_login(client)
+        callback = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
+
+    assert callback.status_code == 303
+    assert callback.headers["location"] == RETURN_TO
+    assert callback.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("params", "provider_factory", "location"),
+    [
+        pytest.param(
+            {"error": "access_denied"}, FakeOAuthProvider, f"{RETURN_TO}&error=access_denied", id="consent-denied"
+        ),
+        pytest.param(
+            {"error": "server_error", "error_description": "<script>"},
+            FakeOAuthProvider,
+            f"{RETURN_TO}&error=provider_error",
+            id="provider-error",
+        ),
+        pytest.param({"code": "code"}, FailingExchangeProvider, f"{RETURN_TO}&error=provider_error", id="exchange"),
+    ],
+)
+async def test_callback_failure_redirects_to_return_to_and_consumes_the_transaction(
+    params: dict[str, str], provider_factory: type[FakeOAuthProvider], location: str
+) -> None:
+    base = oauth_fake_provider()
+    app = redirecting_callback_app(provider_factory(name="example", tokens=base.tokens, identity=base.identity))
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        state = await begin_login(client)
+        callback = await client.get(
+            "/auth/oauth/example/callback", params={**params, "state": state}, follow_redirects=False
+        )
+        replayed = await client.get("/auth/oauth/example/callback", params={"code": "code", "state": state})
+
+    assert callback.status_code == 303
+    assert callback.headers["location"] == location
+    assert replayed.status_code == 401, replayed.text
+
+
+@pytest.mark.parametrize("params", [{"error": "access_denied"}, {"code": "code"}], ids=["provider-error", "code"])
+@pytest.mark.parametrize(
+    ("failure_redirect", "status", "location"),
+    [("/login?next=%2F", 303, "/login?next=%2F&error=invalid_callback"), (None, 401, None)],
+    ids=["fallback", "classified"],
+)
+async def test_unresolved_callback_uses_failure_redirect_or_the_classified_error(
+    params: dict[str, str], failure_redirect: str | None, status: int, location: str | None
+) -> None:
+    app = redirecting_callback_app(oauth_fake_provider(), failure_redirect=failure_redirect)
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        await begin_login(client)
+        callback = await client.get(
+            "/auth/oauth/example/callback", params={**params, "state": "forged"}, follow_redirects=False
+        )
+
+    assert callback.status_code == status, callback.text
+    assert callback.headers.get("location") == location
+
+
+async def test_callback_without_redirects_consumes_a_refused_transaction_and_answers_401() -> None:
+    app = redirecting_callback_app(oauth_fake_provider(), callback_redirect=False, failure_redirect="/login")
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        state = await begin_login(client)
+        refused = await client.get("/auth/oauth/example/callback", params={"error": "access_denied", "state": state})
+        replayed = await client.get("/auth/oauth/example/callback", params={"code": "code", "state": state})
+
+    assert refused.status_code == 401, refused.text
+    assert replayed.status_code == 401, replayed.text
+
+
+async def test_token_login_callback_keeps_the_token_pair_in_the_body() -> None:
+    tokens = TokenPair(
+        access_token="e30.e30.YQ",  # noqa: S106 - compact JWT fixture
+        refresh_token="rt_aWlpaWlpaWlpaWlpaWlpaQ.c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M",  # noqa: S106
+        expires_in=600,
+    )
+
+    async def token_logout(_account_id: str) -> None:
+        return None
+
+    local = OAuthLocalAuthTransport(
+        local_auth_service=cast("Any", ConfigurableLocalServices(tokens, refresh_tokens=object())),
+        transport="tokens",
+        token_logout=token_logout,
+    )
+    provider = oauth_fake_provider()
+    service = lifecycle_service(provider=provider, local=local, return_to=frozenset({"/", RETURN_TO}))
+    app = redirecting_callback_app(provider, service=service)
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        state = await begin_login(client)
+        callback = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
+
+    assert callback.status_code == 200
+    assert callback.json()["access_token"] == tokens.access_token
+    assert "location" not in callback.headers
+
+
+async def test_confirmation_callbacks_redirect_except_reauthentication_credentials() -> None:
+    base = oauth_fake_provider()
+    provider = ReauthenticationProvider(
+        name="example",
+        tokens=base.tokens,
+        identity=replace(base.identity, acr="gold", amr=("pwd", "mfa"), authenticated_at=NOW),
+    )
+    service = lifecycle_service(
+        provider=provider,
+        store=MemoryOAuthAccountStore(login_method_counts={"account-1": 1}),
+        step_up=StepUpAuthorizer(),
+        return_to=frozenset({"/", RETURN_TO}),
+        reauthentication={
+            "disable-mfa": OIDCReauthenticationPolicy(
+                max_age=0, acr_values=frozenset({"gold"}), amr_values=frozenset({"mfa"})
+            )
+        },
+    )
+    app = redirecting_callback_app(provider, service=service, principal=Principal(id="account-1"))
+
+    async def complete(client: AsyncTestClient[Litestar], start_path: str, body: dict[str, str]) -> Any:
+        start = await client.post(start_path, json=body, follow_redirects=False)
+        assert start.status_code == 302, start.text
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        return await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        linked = await complete(client, "/auth/oauth/example/link", {"step_up_grant": "grant", "return_to": RETURN_TO})
+        revalidated = await complete(client, "/auth/oauth/example/revalidate", {"return_to": RETURN_TO})
+        reauthenticated = await complete(
+            client, "/auth/oauth/example/reauthenticate/disable-mfa", {"return_to": RETURN_TO}
+        )
+
+    assert (linked.status_code, linked.headers["location"]) == (303, RETURN_TO)
+    assert (revalidated.status_code, revalidated.headers["location"]) == (303, RETURN_TO)
+    assert reauthenticated.status_code == 200, reauthenticated.text
+    assert reauthenticated.json()["credential"]["purpose"] == "disable-mfa"
 
 
 @pytest.fixture(scope="module")
@@ -1804,7 +2039,7 @@ def _step_up_oauth_bridge_app(
     mfa_router = build_mfa_routes(
         step_up=step_up_service, epochs=epochs, mfa=cast("Any", object()), local_auth=cast("Any", local_auth)
     )
-    oauth_router = build_oauth_routes(OAuthConfig(oauth_service=oauth_service))
+    oauth_router = build_oauth_routes(OAuthConfig(oauth_service=oauth_service, callback_redirect=False))
 
     def provide_principal() -> Principal[object]:
         return Principal(id="account-1")

@@ -1,6 +1,48 @@
 Changelog
 =========
 
+0.9.2
+-----
+
+Fixed
+~~~~~
+
+* The generated ``GET {route_prefix}/oauth/{provider}/callback`` route now
+  sends the browser back to the application. Session logins, links, scope
+  upgrades, and revalidations answer with ``303 See Other`` to the
+  transaction's validated ``return_to`` instead of a JSON body. Token logins
+  and OIDC reauthentication still answer with JSON because their bodies carry
+  credentials that must not travel in a URL
+  (`#103 <https://github.com/cofin/litestar-security/issues/103>`__).
+* A provider callback carrying ``?error=`` (for example, the user cancelling
+  on the consent screen) no longer fails parameter validation. The callback
+  consumes the transaction and redirects to its ``return_to`` with
+  ``?error=access_denied`` or ``?error=provider_error``. Failures after the
+  transaction is consumed redirect the same way with ``provider_error``,
+  ``account_conflict``, ``account_error``, ``unavailable``, or
+  ``invalid_callback``
+  (`#103 <https://github.com/cofin/litestar-security/issues/103>`__).
+
+Added
+~~~~~
+
+* :class:`~litestar_security.providers.oauth.OAuthConfig` accepts
+  ``callback_redirect`` (default ``True``; ``False`` restores JSON callback
+  responses) and ``failure_redirect``, a same-site path used when a failing
+  callback's transaction cannot be resolved. Without ``failure_redirect`` such
+  failures keep their classified JSON error
+  (`#103 <https://github.com/cofin/litestar-security/issues/103>`__).
+
+Changed
+~~~~~~~
+
+* :class:`~litestar_security.providers.oauth.OAuthLifecycle` gains
+  ``cancel_callback(provider=, state=, request=)``, which consumes a callback
+  the provider answered with an error and returns its ``return_to``. Custom
+  ``OAuthLifecycle`` implementations must add it;
+  :class:`~litestar_security.providers.oauth.OAuthLifecycleService` provides
+  it. ``complete_callback()`` is unchanged.
+
 0.9.1
 -----
 

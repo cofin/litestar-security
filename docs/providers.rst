@@ -97,6 +97,48 @@ member of a token response is split. It defaults to the RFC 6749 space;
 ``GitHubOAuthProvider`` sets it to a comma to match GitHub's responses.
 Authorization requests always send space-separated scopes.
 
+Callback redirects
+~~~~~~~~~~~~~~~~~~
+
+The provider sends the browser to ``GET /auth/oauth/{provider}/callback``, so
+the generated route answers with ``303 See Other`` to the ``return_to`` the
+flow began with. That value was checked against
+``OAuthRedirectPolicy.return_to`` when the flow started:
+
+.. code-block:: python
+
+   from litestar_security.providers.oauth import OAuthConfig
+
+
+   oauth = OAuthConfig(
+       oauth_service=oauth_service,
+       failure_redirect="/login",
+   )
+
+``GET /auth/oauth/github/login?return_to=/dashboard`` ends at ``/dashboard``
+once the session is established. Links, scope upgrades, and revalidations
+redirect the same way. Token logins and OIDC reauthentication answer with JSON
+because their bodies carry credentials that must not appear in a URL.
+
+A failure redirects to ``return_to`` with an ``error`` query parameter:
+
+* ``access_denied``: the user declined on the provider's consent screen.
+* ``provider_error``: the provider returned another error or could not be
+  reached.
+* ``account_conflict``: the provider identity is linked to another account.
+* ``account_error``: the account operation was refused.
+* ``unavailable``: transaction or local-session storage is unavailable.
+* ``invalid_callback``: the callback did not match a pending transaction.
+
+When the failing callback's transaction cannot be resolved, for example a
+forged or replayed ``state``, the browser goes to ``failure_redirect`` instead.
+Without ``failure_redirect`` those failures answer with the classified JSON
+error. Pass ``callback_redirect=False`` to answer every callback with JSON.
+
+Custom controllers that call ``OAuthLifecycleService.complete_callback()``
+directly are unaffected: it still returns the presentation-neutral outcome and
+raises the same exceptions.
+
 Provider confirmation
 ~~~~~~~~~~~~~~~~~~~~~
 
