@@ -1382,7 +1382,7 @@
     "/auth/oauth/{provider}/callback": {
       "get": {
         "deprecated": false,
-        "description": "Consume one transaction-bound callback and establish the configured local transport. The stored transaction, its browser binding, and the parameters the provider returned must all agree.",
+        "description": "Consume one transaction-bound callback and establish the configured local transport. The stored transaction, its browser binding, and the parameters the provider returned must all agree. The browser is redirected to the transaction's return destination, with an error reason on failure; token logins and OIDC reauthentication answer with JSON instead.",
         "operationId": "OAuthCallback",
         "parameters": [
           {
@@ -1400,9 +1400,34 @@
             "deprecated": false,
             "in": "query",
             "name": "code",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": "string"
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           }
         ],
@@ -1426,7 +1451,7 @@
                 }
               }
             },
-            "description": "The authenticated local account, or the issued token pair.",
+            "description": "The issued token pair, the reauthentication credential, or a JSON operation summary.",
             "headers": {
               "Pragma": {
                 "deprecated": false,
@@ -1443,6 +1468,9 @@
                 }
               }
             }
+          },
+          "303": {
+            "description": "A redirect to the transaction's return destination."
           },
           "400": {
             "content": {

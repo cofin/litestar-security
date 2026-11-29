@@ -115,7 +115,13 @@ class _ExampleOAuthService:
         self, *, provider: str, code: str, state: str, request: "Request[Any, Any, Any]"
     ) -> OAuthCallbackOutcome:
         del code, state, request
-        return cast("OAuthCallbackOutcome", SimpleNamespace(operation=OAuthOperation.LOGIN, provider=provider))
+        return cast(
+            "OAuthCallbackOutcome", SimpleNamespace(operation=OAuthOperation.LOGIN, provider=provider, return_to="/")
+        )
+
+    async def cancel_callback(self, *, provider: str, state: str, request: "Request[Any, Any, Any]") -> str:
+        del provider, state, request
+        return "/"
 
     async def establish_login(self, outcome: object, *, request: "Request[Any, Any, Any]") -> OAuthOperationSummary:
         del request

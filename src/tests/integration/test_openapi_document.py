@@ -104,7 +104,11 @@ class _OAuthLifecycle:
 
     async def complete_callback(self, **kwargs: object) -> object:
         del kwargs
-        return SimpleNamespace(operation=OAuthOperation.LOGIN)
+        return SimpleNamespace(operation=OAuthOperation.LOGIN, return_to="/")
+
+    async def cancel_callback(self, **kwargs: object) -> str:
+        del kwargs
+        return "/"
 
     async def establish_login(self, outcome: object, **kwargs: object) -> OAuthOperationSummary:
         del outcome, kwargs

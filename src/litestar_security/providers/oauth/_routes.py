@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Protocol, cast, runtime_checkable
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import msgspec
 from litestar import Controller, Request, Response, Router, get, post
@@ -23,11 +23,13 @@ from litestar.exceptions import (
 )
 from litestar.exceptions.responses import create_exception_response  # pyright: ignore[reportUnknownVariableType] - Litestar returns an unparameterized Response
 from litestar.middleware._internal.exceptions.middleware import get_exception_handler  # pyright: ignore[reportUnknownVariableType] - Litestar types the resolved handler unparameterized
+from litestar.openapi.datastructures import ResponseSpec
 from litestar.params import Body, FromPath, FromQuery, JSONBody, QueryParameter, SkipValidation
 from litestar.response import Redirect
 from litestar.status_codes import (
     HTTP_200_OK,
     HTTP_302_FOUND,
+    HTTP_303_SEE_OTHER,
     HTTP_400_BAD_REQUEST,
     HTTP_401_UNAUTHORIZED,
     HTTP_409_CONFLICT,
@@ -118,6 +120,7 @@ _OIDC_LOGOUT_TAG = ROUTE_TAGS["oidc.logout"].name
 _MAXIMUM_TCP_PORT = 65_535
 _MAXIMUM_SECURITY_EPOCH = 9_223_372_036_854_775_807
 _MAXIMUM_REAUTHENTICATION_AGE = 600
+_CALLBACK_RETURN_TO_STATE_KEY = "litestar_security.oauth.callback_return_to"
 
 
 class OAuthOperationSummary(WireStruct, frozen=True, kw_only=True, omit_defaults=True):
@@ -702,6 +705,10 @@ class OAuthLifecycle(Protocol):
         """Consume a callback and commit provider-account state without presentation adaptation."""
         ...  # pragma: no cover
 
+    async def cancel_callback(self, *, provider: str, state: str, request: Request[Any, Any, Any]) -> str:
+        """Consume a callback the provider answered with an error and return its stored ``return_to``."""
+        ...  # pragma: no cover
+
     async def establish_login(
         self, outcome: OAuthCallbackOutcome, *, request: Request[Any, Any, Any]
     ) -> OAuthOperationSummary | OAuthReauthenticationOutcome | OAuthRevalidationOutcome | Response[Any]:
@@ -847,7 +854,7 @@ class OAuthLifecycleService:
     async def callback(
         self, *, provider: str, code: str, state: str, request: Request[Any, Any, Any]
     ) -> OAuthOperationSummary | OAuthReauthenticationOutcome | OAuthRevalidationOutcome | Response[Any]:
-        """Adapt a neutral callback outcome to the generated route response."""
+        """Adapt a neutral callback outcome to its JSON response."""
         outcome = await self.complete_callback(provider=provider, code=code, state=state, request=request)
         if isinstance(outcome, (OAuthRevalidationOutcome, OAuthReauthenticationOutcome)):
             return outcome
@@ -860,17 +867,10 @@ class OAuthLifecycleService:
         self, *, provider: str, code: str, state: str, request: Request[Any, Any, Any]
     ) -> OAuthCallbackOutcome | OAuthReauthenticationOutcome | OAuthRevalidationOutcome:
         """Consume a callback and commit account state without presenting HTTP or establishing a session."""
-        if not code or not state:
+        if not code:
             raise InvalidOAuthCallback
         registration = self._registration(provider)
-        transaction = await self.transactions.consume(
-            state=state,
-            browser_binding=request.cookies.get(OAUTH_BINDING_COOKIE_NAME, ""),
-            provider=provider,
-            operation=None,
-            session_binding=self._session_binding(request),
-            now=self._now(),
-        )
+        transaction = await self._consume(provider, state, request)
         now = self._now()
         tokens = await registration.provider.exchange_code(code=SecretStr(code), transaction=transaction, now=now)
         identity = await registration.provider.resolve_identity(tokens, transaction=transaction, now=now)
@@ -913,6 +913,25 @@ class OAuthLifecycleService:
             authenticated_at=now,
             provisioned=provisioned,
         )
+
+    async def cancel_callback(self, *, provider: str, state: str, request: Request[Any, Any, Any]) -> str:
+        """Consume a callback the provider answered with an error.
+
+        The transaction is single-use and browser-bound, so a refused
+        authorization cannot be replayed and only the browser that began it
+        learns where it was headed.
+
+        Args:
+            provider: The configured provider name from the callback path.
+            state: The ``state`` parameter the provider returned.
+            request: The callback request carrying the browser binding.
+
+        Returns:
+            The transaction's validated ``return_to``.
+        """
+        self._registration(provider)
+        transaction = await self._consume(provider, state, request)
+        return transaction.return_to
 
     async def revalidate(
         self, *, provider: str, account_id: str, return_to: str, request: Request[Any, Any, Any]
@@ -1129,6 +1148,21 @@ class OAuthLifecycleService:
             credential=credential,
         )
 
+    async def _consume(self, provider: str, state: str, request: Request[Any, Any, Any]) -> OAuthTransaction:
+        """Consume one transaction and record its destination for the generated callback."""
+        if not state:
+            raise InvalidOAuthCallback
+        transaction = await self.transactions.consume(
+            state=state,
+            browser_binding=request.cookies.get(OAUTH_BINDING_COOKIE_NAME, ""),
+            provider=provider,
+            operation=None,
+            session_binding=self._session_binding(request),
+            now=self._now(),
+        )
+        _record_callback_return_to(request, transaction.return_to)
+        return transaction
+
     def _registration(self, provider: str) -> OAuthProviderRegistration:
         registration = self._registrations.get(provider)
         if registration is None:
@@ -1302,15 +1336,26 @@ class OIDCLogoutLifecycleService:
 class OAuthConfig:
     """Interactive provider route configuration and service graph."""
 
-    __slots__ = ("_route_handlers", "docs", "oauth_service", "oidc_service", "register_routes", "route_prefix")
+    __slots__ = (
+        "_route_handlers",
+        "callback_redirect",
+        "docs",
+        "failure_redirect",
+        "oauth_service",
+        "oidc_service",
+        "register_routes",
+        "route_prefix",
+    )
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - each generated-route setting is independently optional
         self,
         *,
         oauth_service: OAuthLifecycle,
         oidc_service: OIDCLogoutLifecycleService | None = None,
         route_prefix: str = "/auth",
         register_routes: bool = True,
+        callback_redirect: bool = True,
+        failure_redirect: str | None = None,
         docs: "RouteDocs | None" = None,
     ) -> None:
         """Validate provider uniqueness and generated-route ownership.
@@ -1320,6 +1365,16 @@ class OAuthConfig:
             oidc_service: Optional verified OIDC logout workflow.
             route_prefix: Absolute non-root mount path.
             register_routes: Whether the plugin installs generated routes.
+            callback_redirect: Whether the generated callback answers the
+                browser with a ``303`` redirect to the transaction's
+                ``return_to``, adding ``?error=<reason>`` on failure. Token
+                logins and OIDC reauthentication still answer with JSON
+                because their bodies carry credentials that must not travel
+                in a URL.
+            failure_redirect: Same-site path the callback redirects to, with
+                ``?error=<reason>``, when a failure happens before the
+                transaction is resolved. Without it such failures answer with
+                the classified JSON error.
             docs: Application-owned OpenAPI documentation for the generated
                 routes: tag renames, tag descriptions, and optional operation-id
                 and route-name transforms.
@@ -1352,10 +1407,19 @@ class OAuthConfig:
         if register_routes_value.__class__ is not bool:
             message = "OAuth route registration flag is invalid"
             raise ImproperlyConfiguredException(detail=message)
+        callback_redirect_value = cast("object", callback_redirect)
+        if callback_redirect_value.__class__ is not bool:
+            message = "OAuth callback redirect flag is invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        if failure_redirect is not None and not _same_site_path(failure_redirect):
+            message = "OAuth failure redirect must be a same-site absolute path"
+            raise ImproperlyConfiguredException(detail=message)
         if docs is not None and docs.__class__ is not RouteDocs:
             message = "OAuth documentation metadata must be RouteDocs"
             raise ImproperlyConfiguredException(detail=message)
         self.docs = RouteDocs() if docs is None else docs
+        self.callback_redirect = callback_redirect
+        self.failure_redirect = failure_redirect
         self.oauth_service = oauth_service
         self.oidc_service = oidc_service
         self.route_prefix = normalized_prefix
@@ -1403,6 +1467,11 @@ def build_oauth_routes(config: OAuthConfig, wire: "WirePolicy | None" = None) ->
     def provide_oauth_service() -> OAuthLifecycle:
         return config.oauth_service
 
+    callback_redirects = _CallbackRedirects(enabled=config.callback_redirect, failure_redirect=config.failure_redirect)
+
+    def provide_callback_redirects() -> _CallbackRedirects:
+        return callback_redirects
+
     oidc_dependencies: dict[str, Provide] = {}
     if config.oidc_service is not None:
 
@@ -1425,6 +1494,9 @@ def build_oauth_routes(config: OAuthConfig, wire: "WirePolicy | None" = None) ->
                 exception_handlers=_oauth_exception_handlers(),
                 dependencies={
                     "oauth_service": Provide(provide_oauth_service, sync_to_thread=False, use_cache=False),
+                    "oauth_callback_redirects": Provide(
+                        provide_callback_redirects, sync_to_thread=False, use_cache=False
+                    ),
                     **oidc_dependencies,
                 },
             ),
@@ -1504,6 +1576,68 @@ def _oauth_exception_handlers() -> (
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _CallbackRedirects:
+    """Where the generated callback sends the browser."""
+
+    enabled: bool
+    failure_redirect: str | None
+
+
+_CALLBACK_FAILURES = (
+    InvalidOAuthCallback,
+    OAuthProviderError,
+    OAuthTransactionUnavailable,
+    OAuthAccountError,
+    HTTPException,
+)
+"""Failures the generated callback turns into an ``?error=`` redirect."""
+
+
+def _callback_failure_reason(exc: Exception) -> str:
+    """Name a callback failure with a fixed, secret-free reason code."""
+    if isinstance(exc, AccountLinkError):
+        return "account_conflict"
+    if isinstance(exc, OAuthAccountError):
+        return "account_error"
+    if isinstance(exc, OAuthProviderError):
+        return "provider_error"
+    if isinstance(exc, (OAuthTransactionUnavailable, ServiceUnavailableException)):
+        return "unavailable"
+    return "invalid_callback"
+
+
+def _callback_redirect(destination: str, error: str | None = None) -> Redirect:
+    """Redirect the browser with ``303 See Other``, replacing any ``error`` parameter."""
+    if error is not None:
+        split = urlsplit(destination)
+        query = [(key, value) for key, value in parse_qsl(split.query, keep_blank_values=True) if key != "error"]
+        query.append(("error", error))
+        destination = urlunsplit(split._replace(query=urlencode(query)))
+    return Redirect(destination, status_code=HTTP_303_SEE_OTHER)
+
+
+def _record_callback_return_to(request: Request[Any, Any, Any], return_to: str) -> None:
+    scope = cast("dict[str, Any]", request.scope)
+    scope.setdefault("state", {})[_CALLBACK_RETURN_TO_STATE_KEY] = return_to
+
+
+def _recorded_callback_return_to(request: Request[Any, Any, Any]) -> str | None:
+    state = cast("dict[str, Any] | None", cast("dict[str, Any]", request.scope).get("state"))
+    return None if state is None else cast("str | None", state.get(_CALLBACK_RETURN_TO_STATE_KEY))
+
+
+def _same_site_path(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    return (
+        value.startswith("/")
+        and not value.startswith("//")
+        and value == value.strip()
+        and not any(character in value for character in "\\#\r\n\t")
+    )
+
+
 class _OAuthController(Controller):
     path = "/oauth/{provider:str}"
     tags = (_OAUTH_PROVIDERS_TAG,)
@@ -1549,29 +1683,70 @@ class _OAuthController(Controller):
         summary="Complete a provider transaction",
         description=(
             "Consume one transaction-bound callback and establish the configured local transport. The "
-            "stored transaction, its browser binding, and the parameters the provider returned must all agree."
+            "stored transaction, its browser binding, and the parameters the provider returned must all agree. "
+            "The browser is redirected to the transaction's return destination, with an error reason on failure; "
+            "token logins and OIDC reauthentication answer with JSON instead."
         ),
-        response_description="The authenticated local account, or the issued token pair.",
+        response_description="The issued token pair, the reauthentication credential, or a JSON operation summary.",
         status_code=HTTP_200_OK,
-        responses=_OAUTH_PUBLIC_RESPONSES,
+        responses={
+            **_OAUTH_PUBLIC_RESPONSES,
+            HTTP_303_SEE_OTHER: ResponseSpec(
+                data_container=None, description="A redirect to the transaction's return destination."
+            ),
+        },
         auth=public(),
     )
-    async def callback(
+    async def callback(  # noqa: PLR0913,PLR0917 - Litestar injects each callback parameter explicitly
         self,
         provider: FromPath[str],
-        code: FromQuery[str],
         oauth_state: Annotated[str, QueryParameter(name="state", include_in_schema=False)],
         request: Request[Any, Any, Any],
         oauth_service: NamedDependency[SkipValidation[OAuthLifecycle]],
+        oauth_callback_redirects: NamedDependency[SkipValidation[_CallbackRedirects]],
+        code: FromQuery[str | None] = None,
+        error: FromQuery[str | None] = None,
     ) -> OAuthOperationSummary | OAuthReauthenticationOutcome | OAuthRevalidationOutcome | Response[Any]:
         """Consume a transaction-bound callback and issue local authentication."""
-        outcome = await oauth_service.complete_callback(
-            provider=provider, code=code, state=oauth_state, request=request
-        )
-        if isinstance(outcome, (OAuthRevalidationOutcome, OAuthReauthenticationOutcome)):
+        redirects = oauth_callback_redirects
+        try:
+            if error:
+                return_to = await oauth_service.cancel_callback(provider=provider, state=oauth_state, request=request)
+                if not redirects.enabled:
+                    raise InvalidOAuthCallback
+                return _callback_redirect(return_to, "access_denied" if error == "access_denied" else "provider_error")
+            return await self._complete_callback(
+                provider, code or "", oauth_state, request, oauth_service, redirect=redirects.enabled
+            )
+        except _CALLBACK_FAILURES as exc:
+            destination = _recorded_callback_return_to(request) or redirects.failure_redirect
+            if not redirects.enabled or destination is None:
+                raise
+            return _callback_redirect(destination, _callback_failure_reason(exc))
+
+    @staticmethod
+    async def _complete_callback(  # noqa: PLR0913 - each trust binding stays explicit
+        provider: str,
+        code: str,
+        state: str,
+        request: Request[Any, Any, Any],
+        oauth_service: OAuthLifecycle,
+        *,
+        redirect: bool,
+    ) -> OAuthOperationSummary | OAuthReauthenticationOutcome | OAuthRevalidationOutcome | Response[Any]:
+        outcome = await oauth_service.complete_callback(provider=provider, code=code, state=state, request=request)
+        if isinstance(outcome, OAuthReauthenticationOutcome):
             return outcome
+        if isinstance(outcome, OAuthRevalidationOutcome):
+            destination = _recorded_callback_return_to(request)
+            return _callback_redirect(destination) if redirect and destination is not None else outcome
         if outcome.operation is OAuthOperation.LOGIN:
-            return await oauth_service.establish_login(outcome, request=request)
+            established = await oauth_service.establish_login(outcome, request=request)
+            if redirect and isinstance(established, OAuthOperationSummary):
+                return _callback_redirect(outcome.return_to)
+            return established
+        if redirect:
+            return _callback_redirect(outcome.return_to)
         detail = "Linked." if outcome.operation is OAuthOperation.LINK else "Scopes updated."
         return OAuthOperationSummary(detail=detail, provider_account_id=outcome.linked.provider_account_id)
 
