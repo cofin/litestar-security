@@ -6,13 +6,13 @@ snapshot, which is what keeps a malformed refresh from evicting good keys.
 
 import json
 from collections.abc import Mapping
-from types import MappingProxyType
 from typing import TypeAlias, cast
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from jwt import PyJWK
 
+from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import JSONValue, reject_non_finite, unique_object, validate_depth
 from litestar_security.providers.jwks._cache import JWKSCachePolicy, JWKSSource
 from litestar_security.providers.jwks._internal import valid_selection_value
@@ -56,7 +56,7 @@ def parse_document(body: bytes, entry: JWKSSource, policy: JWKSCachePolicy) -> M
         if selection in keys:
             raise ValueError
         keys[selection] = key
-    return MappingProxyType(keys)
+    return FrozenDict(keys)
 
 
 def _parse_key(value: Mapping[str, JSONValue], entry: JWKSSource) -> VerificationKey:

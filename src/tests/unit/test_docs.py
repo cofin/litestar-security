@@ -65,7 +65,8 @@ def test_display_names_are_unique() -> None:
 
 def test_the_registry_is_read_only() -> None:
     """The registry is a shared default, so no caller may mutate it in place."""
-    assert not hasattr(ROUTE_TAGS, "__setitem__")
+    with pytest.raises(TypeError):
+        cast("Any", ROUTE_TAGS)["local.sessions"] = None
 
 
 def test_the_controllers_file_their_routes_under_registered_display_names() -> None:
@@ -112,8 +113,10 @@ def test_route_docs_freezes_the_mappings_it_is_given() -> None:
     supplied["mfa"] = "changed"
 
     assert docs.tags == {"mfa": "Two-factor"}
-    assert not hasattr(docs.tags, "__setitem__")
-    assert not hasattr(docs.tag_descriptions, "__setitem__")
+    with pytest.raises(TypeError):
+        cast("Any", docs.tags)["mfa"] = "changed"
+    with pytest.raises(TypeError):
+        cast("Any", docs.tag_descriptions)["mfa"] = "changed"
 
 
 def test_an_unknown_tag_override_key_raises() -> None:

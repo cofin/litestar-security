@@ -10,11 +10,11 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from secrets import token_bytes
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast, runtime_checkable
 
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import FrozenDict
 from litestar_security.accounts._access_tokens import LocalAccessToken
 from litestar_security.accounts._internal import (
     DIGEST_BYTES,
@@ -76,7 +76,7 @@ _DEFAULT_REFRESH_IDLE_LIFETIME = timedelta(days=7)
 _DEFAULT_REFRESH_ABSOLUTE_LIFETIME = timedelta(days=30)
 _DEFAULT_REFRESH_RECEIPT_WINDOW = timedelta(seconds=30)
 _MAXIMUM_REFRESH_RECEIPT_WINDOW = timedelta(seconds=30)
-REFRESH_RESPONSE_HEADERS: "Mapping[str, str]" = MappingProxyType({"Cache-Control": "no-store", "Pragma": "no-cache"})
+REFRESH_RESPONSE_HEADERS: "Mapping[str, str]" = FrozenDict({"Cache-Control": "no-store", "Pragma": "no-cache"})
 
 
 @dataclass(frozen=True, slots=True)

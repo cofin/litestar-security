@@ -13,7 +13,6 @@ from hmac import compare_digest
 from hmac import digest as hmac_digest
 from logging import getLogger
 from secrets import token_bytes
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from litestar.connection import ASGIConnection
@@ -21,6 +20,7 @@ from litestar.datastructures import Cookie
 from litestar.enums import ScopeType
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import FrozenDict
 from litestar_security.accounts._internal import (
     ASCII_CONTROL_LIMIT,
     DIGEST_BYTES,
@@ -78,7 +78,7 @@ __all__ = (
 UserT = TypeVar("UserT")
 
 
-_EMPTY_DISPLAY_METADATA: "Mapping[str, str]" = MappingProxyType({})
+_EMPTY_DISPLAY_METADATA: "Mapping[str, str]" = FrozenDict({})
 
 
 _SESSION_AUTHENTICATION_KEY = "_litestar_security"
@@ -97,7 +97,7 @@ _SESSION_PAYLOAD_BASE_KEYS = frozenset({
     "expires_at",
 })
 _SESSION_PAYLOAD_ASSURANCE_KEYS = _SESSION_PAYLOAD_BASE_KEYS | frozenset({"methods", "traits", "amr"})
-_SESSION_PAYLOAD_KEYS: "Mapping[int, frozenset[str]]" = MappingProxyType({
+_SESSION_PAYLOAD_KEYS: "Mapping[int, frozenset[str]]" = FrozenDict({
     1: _SESSION_PAYLOAD_BASE_KEYS,
     _SESSION_PAYLOAD_ASSURANCE_VERSION: _SESSION_PAYLOAD_ASSURANCE_KEYS,
     _SESSION_PAYLOAD_VERSION: _SESSION_PAYLOAD_ASSURANCE_KEYS | frozenset({"assurance_expires_at"}),
@@ -1283,7 +1283,7 @@ def _freeze_display_metadata(value: Mapping[str, str]) -> "Mapping[str, str]":
         if item_bytes > _MAXIMUM_DISPLAY_METADATA_ITEM_BYTES or total_bytes > _MAXIMUM_DISPLAY_METADATA_BYTES:
             msg = "Session display metadata must contain bounded non-blank text"
             raise ValueError(msg)
-    return MappingProxyType(dict(value))
+    return FrozenDict(dict(value))
 
 
 @dataclass(frozen=True, slots=True)

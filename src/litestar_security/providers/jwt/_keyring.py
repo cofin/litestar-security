@@ -9,7 +9,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from math import isfinite
-from types import MappingProxyType
 from typing import Any, cast
 
 import jwt
@@ -22,6 +21,7 @@ from litestar.openapi.datastructures import ResponseSpec
 from litestar.response import Response
 from litestar.status_codes import HTTP_304_NOT_MODIFIED
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import AuthenticationOutcome, InvalidCredentials, VerificationUnavailable, public
 from litestar_security.providers._internal import (
     JSONValue,
@@ -139,7 +139,7 @@ class VerificationKeySet:
             )
         if not verifiers:
             raise_config("Verification key set has no key accepted by JWT validation config")
-        return _LocalKeyRingVerifier(config=config, verifiers=MappingProxyType(verifiers))
+        return _LocalKeyRingVerifier(config=config, verifiers=FrozenDict(verifiers))
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,7 +350,7 @@ class LocalJWKSConfig:
         public_keys = tuple(
             sorted(
                 (
-                    MappingProxyType({
+                    FrozenDict({
                         name: key.public_jwk[name]
                         for name in _PUBLIC_JWK_FIELDS[key.algorithm]
                         if name in key.public_jwk
@@ -367,7 +367,7 @@ class LocalJWKSConfig:
         canonical_bytes, etag = canonical_json_etag(encoded_document)
 
         object.__setattr__(self, "route_prefix", route_prefix)
-        object.__setattr__(self, "document", MappingProxyType({"keys": public_keys}))
+        object.__setattr__(self, "document", FrozenDict({"keys": public_keys}))
         object.__setattr__(self, "canonical_bytes", canonical_bytes)
         object.__setattr__(self, "etag", etag)
         object.__setattr__(self, "path", f"{route_prefix}/.well-known/jwks.json")

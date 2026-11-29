@@ -8,11 +8,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from inspect import iscoroutinefunction
-from types import MappingProxyType
 from typing import Protocol, cast, runtime_checkable
 
 from anyio import CapacityLimiter, fail_after, to_thread
 
+from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import (
     positive_finite,
     raise_config,
@@ -70,7 +70,7 @@ class JWKSFetchOutcome:
                 headers[name.lower()] = value
         except (AttributeError, TypeError):
             raise_config("Invalid JWKS fetch response headers")
-        object.__setattr__(self, "headers", MappingProxyType(headers))
+        object.__setattr__(self, "headers", FrozenDict(headers))
 
 
 @runtime_checkable

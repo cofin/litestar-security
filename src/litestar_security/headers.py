@@ -5,13 +5,14 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from secrets import token_urlsafe
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from litestar.datastructures import ResponseHeader
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.types import Message, Scope
+
+from litestar_security._internal import FrozenDict
 
 if TYPE_CHECKING:
     from litestar.config.app import AppConfig
@@ -74,7 +75,7 @@ class ContentSecurityPolicy:
             if name not in normalized:
                 message = f"CSP nonce directive {name!r} must also be configured"
                 raise ImproperlyConfiguredException(detail=message)
-        object.__setattr__(self, "directives", MappingProxyType(dict(sorted(normalized.items()))))
+        object.__setattr__(self, "directives", FrozenDict(dict(sorted(normalized.items()))))
         object.__setattr__(self, "nonce_directives", nonce_directives)
 
     @property
@@ -188,7 +189,7 @@ class SecurityHeadersConfig:
                     message = f"Static response header conflicts with configured {self.csp.header_name}"
                     raise ImproperlyConfiguredException(detail=message)
                 normalized.pop(existing_name)
-        object.__setattr__(self, "static", MappingProxyType(normalized))
+        object.__setattr__(self, "static", FrozenDict(normalized))
 
     @staticmethod
     def _validate_header(name: object, value: object) -> None:

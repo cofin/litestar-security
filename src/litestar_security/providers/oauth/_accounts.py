@@ -6,12 +6,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from hashlib import sha256
-from types import MappingProxyType
 from typing import Protocol, cast, runtime_checkable
 
 from anyio import Lock
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import reject_non_finite, unique_object, validate_depth
 from litestar_security.providers.oauth._provider import (
     InvalidProviderGrantError,
@@ -664,7 +664,7 @@ class _MemoryOAuthRevocationRetryStore:
         Returns:
             A copy of the current metadata indexed by provider account id.
         """
-        return MappingProxyType({
+        return FrozenDict({
             provider_account_id: record.failure for provider_account_id, record in self._records.items()
         })
 

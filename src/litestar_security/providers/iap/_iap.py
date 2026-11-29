@@ -3,13 +3,13 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from types import MappingProxyType
 from typing import Any, Generic, Literal, TypeVar, cast
 
 from litestar.connection import ASGIConnection
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.openapi.spec import SecurityScheme
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -62,7 +62,7 @@ class GoogleIAPExternalIdentity:
     email_verified: bool | None = None
     sign_in_provider: str | None = None
     tenant: str | None = None
-    sign_in_attributes: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    sign_in_attributes: Mapping[str, str] = field(default_factory=lambda: FrozenDict({}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,7 +386,7 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
             email_verified=typed_email_verified,
             sign_in_provider=cast("str | None", provider),
             tenant=cast("str | None", tenant),
-            sign_in_attributes=MappingProxyType(dict(cast("Mapping[str, str]", attributes))),
+            sign_in_attributes=FrozenDict(dict(cast("Mapping[str, str]", attributes))),
         )
 
     @staticmethod

@@ -12,6 +12,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.serialization import encode_json
 
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
 from litestar_security.providers.jwt import (
@@ -460,6 +461,8 @@ async def test_verified_claims_are_recursively_immutable_and_secret_safe(
     with pytest.raises(TypeError):
         metadata["groups"] = []  # type: ignore[index]
     assert tuple(metadata["groups"]) == ("finance", "operations")  # type: ignore[arg-type]
+    assert json.loads(encode_json(claims.raw))["metadata"]["groups"] == ["finance", "operations"]
+    assert json.loads(json.dumps(claims.raw)) == json.loads(encode_json(claims.raw))
     assert token not in repr(claims)
     assert token not in repr(verifier)
     assert verification_key.decode() not in repr(verifier)

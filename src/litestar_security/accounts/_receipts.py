@@ -11,13 +11,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from secrets import token_bytes
-from types import MappingProxyType
 from typing import cast
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import FrozenDict
 from litestar_security.accounts._internal import (
     AES_256_KEY_BYTES,
     DIGEST_BYTES,
@@ -116,7 +116,7 @@ class RefreshReceiptSealer:
             msg = "Refresh receipt entropy source must be callable"
             raise ImproperlyConfiguredException(detail=msg)
         object.__setattr__(self, "retained_keys", tuple(self.retained_keys))
-        object.__setattr__(self, "_keys", MappingProxyType({key.key_id: key for key in keys}))
+        object.__setattr__(self, "_keys", FrozenDict({key.key_id: key for key in keys}))
 
     def seal(self, response: TokenPair, context: RefreshReceiptContext, *, expires_at: datetime) -> bytes:
         """Seal one exact response and authenticate all replay decision fields.

@@ -12,13 +12,13 @@ from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from hmac import compare_digest
-from types import MappingProxyType
 from typing import ClassVar, Generic, Protocol, TypeVar, cast
 from urllib.parse import parse_qsl
 
 import httpx
 from anyio import Event, Lock, create_task_group
 
+from litestar_security._internal import FrozenDict
 from litestar_security.accounts import (
     CreateRefreshFamilyCommand,
     CreateSessionCommand,
@@ -449,7 +449,7 @@ class BackendEvent:
 
     def __post_init__(self) -> None:
         """Freeze copied diagnostic details."""
-        object.__setattr__(self, "details", MappingProxyType(dict(self.details)))
+        object.__setattr__(self, "details", FrozenDict(dict(self.details)))
 
 
 @dataclass(slots=True)
@@ -547,13 +547,13 @@ class _InMemoryRefreshState:
 class InMemoryLocalAccountStore:
     """Atomic in-memory local-account, session, and refresh reference store."""
 
-    _VERIFICATION_STATUSES: ClassVar[Mapping[str, VerificationStatus]] = MappingProxyType({
+    _VERIFICATION_STATUSES: ClassVar[Mapping[str, VerificationStatus]] = FrozenDict({
         "used": VerificationStatus.USED,
         "invalid": VerificationStatus.INVALID,
         "expired": VerificationStatus.EXPIRED,
         "conflict": VerificationStatus.INVALID,
     })
-    _RESET_STATUSES: ClassVar[Mapping[str, PasswordResetStatus]] = MappingProxyType({
+    _RESET_STATUSES: ClassVar[Mapping[str, PasswordResetStatus]] = FrozenDict({
         "used": PasswordResetStatus.USED,
         "invalid": PasswordResetStatus.INVALID,
         "expired": PasswordResetStatus.EXPIRED,
@@ -1177,7 +1177,7 @@ class InMemorySecurityBackend:
     @property
     def call_counts(self) -> Mapping[str, int]:
         """Return an immutable copy of operation counts."""
-        return MappingProxyType(dict(self._call_counts))
+        return FrozenDict(dict(self._call_counts))
 
     @property
     def events(self) -> tuple[BackendEvent, ...]:

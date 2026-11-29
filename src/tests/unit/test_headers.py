@@ -1,6 +1,5 @@
 """Unit tests for browser response security headers."""
 
-from types import MappingProxyType
 from typing import cast
 
 import pytest
@@ -69,7 +68,7 @@ def test_security_headers_freeze_input_and_reject_csp_collisions() -> None:
     headers = SecurityHeadersConfig(static=configured)
     configured["X-Content-Type-Options"] = "unsafe"
 
-    assert headers.static == MappingProxyType({"X-Content-Type-Options": "nosniff"})
+    assert headers.static == {"X-Content-Type-Options": "nosniff"}
 
     policy = ContentSecurityPolicy(directives={"default-src": ("'self'",)})
     with pytest.raises(ImproperlyConfiguredException):

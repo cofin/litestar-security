@@ -13,6 +13,7 @@ from typing import ClassVar, get_type_hints
 import pytest
 from litestar import Controller
 from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException
+from litestar.serialization import encode_json
 
 import litestar_security
 import litestar_security._lazy as lazy_module
@@ -318,6 +319,10 @@ def test_authorization_snapshot_defensively_freezes_input() -> None:
         snapshot.tenant_roles["tenant-2"] = frozenset({"member"})  # type: ignore[index]
     with pytest.raises(TypeError):
         snapshot.attributes["region"] = "eu"  # type: ignore[index]
+    assert loads(encode_json({"tenant_roles": snapshot.tenant_roles, "attributes": snapshot.attributes})) == {
+        "tenant_roles": {"tenant-1": ["member"]},
+        "attributes": {"region": "us"},
+    }
 
 
 @pytest.mark.parametrize(
