@@ -14,17 +14,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from math import isfinite
-from types import MappingProxyType
 from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 from anyio import CapacityLimiter, to_thread
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import FrozenDict
+
 __all__ = ("BlockingCallRunner", "BlockingIntegration", "NoOpSecurityMetrics", "SecurityMetrics", "WorkerLimits")
 
 SyncT = TypeVar("SyncT")
 ResultT = TypeVar("ResultT")
-_EMPTY_METRIC_ATTRIBUTES: Mapping[str, str] = MappingProxyType({})
+_EMPTY_METRIC_ATTRIBUTES: Mapping[str, str] = FrozenDict({})
 _MAXIMUM_WORKER_TOKENS = 1_024
 
 

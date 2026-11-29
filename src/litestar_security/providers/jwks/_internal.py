@@ -6,8 +6,8 @@ without constructing a provider.
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from types import MappingProxyType
 
+from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import raise_config
 
 __all__ = ("aware_utc", "empty_headers", "etag", "strict_value", "valid_selection_value")
@@ -16,7 +16,7 @@ __all__ = ("aware_utc", "empty_headers", "etag", "strict_value", "valid_selectio
 _MAXIMUM_ETAG_LENGTH = 1_024
 _ASCII_CONTROL_LIMIT = 32
 _ASCII_DELETE = 127
-_EMPTY_HEADERS: Mapping[str, str] = MappingProxyType({})
+_EMPTY_HEADERS: Mapping[str, str] = FrozenDict({})
 
 
 def empty_headers() -> Mapping[str, str]:

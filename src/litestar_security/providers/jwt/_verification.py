@@ -11,13 +11,13 @@ from datetime import datetime, timezone
 from functools import partial
 from inspect import iscoroutinefunction
 from math import isfinite
-from types import MappingProxyType
 from typing import Generic, Protocol, TypeVar, cast, runtime_checkable
 
 import jwt
 from anyio import CapacityLimiter
 from jwt.exceptions import PyJWTError
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationOutcome,
@@ -207,7 +207,7 @@ class PyJWTVerifier:
         object.__setattr__(self, "limiter", limiter)
         object.__setattr__(self, "worker_timeout", float(self.worker_timeout))
         object.__setattr__(self, "metrics", metrics)
-        object.__setattr__(self, "_prepared_keys", MappingProxyType(prepared))
+        object.__setattr__(self, "_prepared_keys", FrozenDict(prepared))
 
     async def verify(self, token: str, *, now: datetime) -> AuthenticationOutcome[JWTClaims]:  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
         """Verify signature and claims, returning only sanitized outcomes."""

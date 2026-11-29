@@ -1,13 +1,16 @@
 """GitHub OAuth provider unit tests."""
 
+import json
 from collections.abc import Callable, Coroutine
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 from anyio import Event
+from litestar.serialization import encode_json
 
 from litestar_security.providers.oauth import (
     GitHubOAuthProvider,
@@ -373,10 +376,21 @@ def test_provider_identity_deep_freezes_raw_github_values() -> None:
         display_name="user",
         email=None,
         email_verified=False,
-        raw_claims={"nested": {"items": [1, 2]}},
+        raw_claims={"login": "user", "plan": {"name": "free", "collaborators": 0}, "items": [1, 2]},
     )
+    nested = identity.raw_claims["plan"]
 
-    assert identity.raw_claims["nested"] == {"items": (1, 2)}
+    assert identity.raw_claims["items"] == (1, 2)
+    with pytest.raises(TypeError):
+        cast("Any", identity.raw_claims)["login"] = "changed"
+    with pytest.raises(TypeError):
+        cast("Any", nested).clear()
+
+    expected = {"login": "user", "plan": {"name": "free", "collaborators": 0}, "items": [1, 2]}
+    assert json.loads(encode_json(identity.raw_claims)) == expected
+    assert json.loads(encode_json(dict(identity.raw_claims))) == expected
+    assert json.loads(json.dumps(identity.raw_claims)) == expected
+    assert deepcopy(identity) == identity
 
     with pytest.raises(ValueError, match="Provider identity is invalid"):
         ProviderIdentity(

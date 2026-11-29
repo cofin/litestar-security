@@ -10,9 +10,9 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
-from types import MappingProxyType
 from typing import Literal, TypeAlias, cast
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import InvalidCredentials
 from litestar_security.providers._internal import JSONValue, raise_config
 from litestar_security.providers.jwt._internal import (
@@ -314,7 +314,7 @@ def build_access_token_claims(  # noqa: C901, PLR0913 - explicit validated claim
         claims["auth_time"] = int(authenticated_at.timestamp())
     if not_before is not None:
         claims["nbf"] = int(not_before.timestamp())
-    return cast("Mapping[str, JSONValue]", MappingProxyType(claims))
+    return cast("Mapping[str, JSONValue]", FrozenDict(claims))
 
 
 def validate_local_access_claims(

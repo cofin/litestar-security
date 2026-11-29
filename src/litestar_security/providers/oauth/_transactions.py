@@ -9,7 +9,6 @@ from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
 from secrets import token_bytes
-from types import MappingProxyType
 from typing import NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -17,6 +16,8 @@ from anyio import Lock
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.datastructures import Cookie
 from litestar.exceptions import ImproperlyConfiguredException
+
+from litestar_security._internal import FrozenDict
 
 __all__ = (
     "OAUTH_BINDING_COOKIE_NAME",
@@ -501,7 +502,7 @@ class OAuthRedirectPolicy:
             raise ImproperlyConfiguredException(detail=message)
         for destination in self.return_to:
             self._configured_return_to(destination, callback_origins=callback_origins)
-        object.__setattr__(self, "callback_uris", MappingProxyType(normalized))
+        object.__setattr__(self, "callback_uris", FrozenDict(normalized))
 
     def validate(self, *, provider: str, redirect_uri: str, return_to: str) -> None:
         """Require exact configured callback and return destinations.

@@ -4,7 +4,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, is_dataclass, replace
 from secrets import token_urlsafe
-from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 from litestar.connection import ASGIConnection
@@ -23,7 +22,7 @@ from litestar.routes import HTTPRoute
 from litestar.types import ASGIApp, HTTPScope, Message, Receive, Scope, Send
 from typing_extensions import Self
 
-from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
+from litestar_security._internal import RUNTIME_PLAN_OPT_KEY, FrozenDict
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -472,7 +471,7 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
     scheme_name: str | None = None
     security_scheme: SecurityScheme | None = field(default=None, hash=False)
     additional_security_schemes: Mapping[str, SecurityScheme] = field(
-        default_factory=lambda: MappingProxyType({}), hash=False
+        default_factory=lambda: FrozenDict({}), hash=False
     )
     session_capable: bool = False
 
@@ -495,7 +494,7 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
                 message = f"OpenAPI security scheme {normalized_extra} must be a SecurityScheme"
                 raise ImproperlyConfiguredException(detail=message)
             additional[normalized_extra] = extra_scheme
-        object.__setattr__(self, "additional_security_schemes", MappingProxyType(additional))
+        object.__setattr__(self, "additional_security_schemes", FrozenDict(additional))
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,9 +564,9 @@ class AuthenticationRegistry(Generic[UserT]):
 
         object.__setattr__(self, "slots", slots)
         object.__setattr__(self, "mechanisms", mechanisms)
-        object.__setattr__(self, "_slots_by_name", MappingProxyType(slots_by_name))
-        object.__setattr__(self, "_mechanisms_by_name", MappingProxyType(mechanisms_by_name))
-        object.__setattr__(self, "_mechanisms_by_slot", MappingProxyType(mechanisms_by_slot))
+        object.__setattr__(self, "_slots_by_name", FrozenDict(slots_by_name))
+        object.__setattr__(self, "_mechanisms_by_name", FrozenDict(mechanisms_by_name))
+        object.__setattr__(self, "_mechanisms_by_slot", FrozenDict(mechanisms_by_slot))
         object.__setattr__(self, "_slot_names", tuple(slot_names))
         object.__setattr__(self, "_mechanism_names", tuple(mechanism_names))
         object.__setattr__(self, "_default_mechanism_names", tuple(default_names))

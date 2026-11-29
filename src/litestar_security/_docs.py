@@ -9,7 +9,6 @@ flows before account-repair and recovery flows.
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar.enums import MediaType
@@ -17,6 +16,7 @@ from litestar.exceptions import ImproperlyConfiguredException
 from litestar.openapi.datastructures import ResponseSpec
 from litestar.openapi.spec import Tag
 
+from litestar_security._internal import FrozenDict
 from litestar_security.schema import ProblemDetail, RouteError
 
 if TYPE_CHECKING:
@@ -106,7 +106,7 @@ def describes_raised_denial(spec: ResponseSpec) -> bool:
     return container is RouteError
 
 
-ROUTE_TAGS: Mapping[str, Tag] = MappingProxyType({
+ROUTE_TAGS: Mapping[str, Tag] = FrozenDict({
     "local.sessions": Tag(
         name="Local sessions",
         description=(
@@ -227,7 +227,7 @@ class RouteDocs:
         if blank:
             message = f"Generated-route tag {subject} must be a non-blank string: {', '.join(blank)}"
             raise ImproperlyConfiguredException(detail=message)
-        return MappingProxyType(dict(values))
+        return FrozenDict(dict(values))
 
 
 LOCAL_TAG_KEYS: frozenset[str] = frozenset(key for key in ROUTE_TAGS if key.startswith("local."))

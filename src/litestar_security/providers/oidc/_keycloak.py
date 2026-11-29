@@ -2,9 +2,9 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import cast
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import InvalidCredentials
 from litestar_security.context import ResourcePermission
 from litestar_security.providers.jwt import JSONValue, JWTClaims
@@ -18,7 +18,7 @@ class KeycloakClaims:
 
     realm_roles: frozenset[str] = frozenset()
     client_roles: Mapping[str, frozenset[str]] = field(
-        default_factory=lambda: cast("Mapping[str, frozenset[str]]", MappingProxyType({}))
+        default_factory=lambda: cast("Mapping[str, frozenset[str]]", FrozenDict({}))
     )
     scopes: frozenset[str] = frozenset()
     permissions: frozenset[ResourcePermission] = frozenset()
@@ -29,7 +29,7 @@ class KeycloakClaims:
         object.__setattr__(
             self,
             "client_roles",
-            MappingProxyType({client_id: frozenset(roles) for client_id, roles in self.client_roles.items()}),
+            FrozenDict({client_id: frozenset(roles) for client_id, roles in self.client_roles.items()}),
         )
         object.__setattr__(self, "scopes", frozenset(self.scopes))
         object.__setattr__(self, "permissions", frozenset(self.permissions))
@@ -69,7 +69,7 @@ def _realm_roles(value: JSONValue | None) -> frozenset[str] | None:
 
 def _client_roles(value: JSONValue | None) -> Mapping[str, frozenset[str]] | None:
     if value is None:
-        return MappingProxyType({})
+        return FrozenDict({})
     if not isinstance(value, Mapping):
         return None
     result: dict[str, frozenset[str]] = {}
@@ -80,7 +80,7 @@ def _client_roles(value: JSONValue | None) -> Mapping[str, frozenset[str]] | Non
         if roles is None:
             return None
         result[client_id] = roles
-    return MappingProxyType(result)
+    return FrozenDict(result)
 
 
 def _scopes(raw: Mapping[str, JSONValue]) -> frozenset[str] | None:

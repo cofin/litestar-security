@@ -10,11 +10,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from time import perf_counter
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, runtime_checkable
 
 from litestar.status_codes import HTTP_200_OK, HTTP_304_NOT_MODIFIED
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.providers._internal import raise_config, safe_increment, safe_observe, validate_metrics
 from litestar_security.providers.jwks._cache import (
@@ -149,7 +149,7 @@ class CachedJWKSProvider:
         self._fetcher_owned = fetcher_owned
         self._fetcher_closed = False
         self._metrics = metric_sink
-        self._entries = MappingProxyType(states)
+        self._entries = FrozenDict(states)
         self._closed = False
 
     async def select_key(self, issuer: str, jwks_uri: str, kid: str, algorithm: str, *, now: datetime) -> JWKSSelection:

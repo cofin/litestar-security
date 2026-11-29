@@ -4,12 +4,13 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from types import MappingProxyType
 from typing import Generic, Protocol, TypeVar, cast, runtime_checkable
 
 from litestar.enums import ScopeType
 from litestar.exceptions import NotAuthorizedException
 from litestar.types import Scope
+
+from litestar_security._internal import FrozenDict
 
 __all__ = (
     "AuthenticationEvidence",
@@ -333,11 +334,11 @@ class AuthorizationSnapshot:
     roles: frozenset[str] = frozenset()
     capabilities: frozenset[str] = frozenset()
     tenant_roles: Mapping[str, frozenset[str]] = field(
-        default_factory=lambda: cast("Mapping[str, frozenset[str]]", MappingProxyType({}))
+        default_factory=lambda: cast("Mapping[str, frozenset[str]]", FrozenDict({}))
     )
     tenant_ids: frozenset[str] = frozenset()
     resources: frozenset[ResourcePermission] = frozenset()
-    attributes: Mapping[str, object] = field(default_factory=lambda: cast("Mapping[str, object]", MappingProxyType({})))
+    attributes: Mapping[str, object] = field(default_factory=lambda: cast("Mapping[str, object]", FrozenDict({})))
 
     def __post_init__(self) -> None:
         """Defensively normalize and freeze authorization inputs."""
@@ -347,14 +348,14 @@ class AuthorizationSnapshot:
         object.__setattr__(
             self,
             "tenant_roles",
-            MappingProxyType({
+            FrozenDict({
                 _normalize_text(tenant_id, "Tenant id"): _normalize_values(roles, "Tenant role")
                 for tenant_id, roles in self.tenant_roles.items()
             }),
         )
         object.__setattr__(self, "tenant_ids", _normalize_values(self.tenant_ids, "Tenant id"))
         object.__setattr__(self, "resources", frozenset(self.resources))
-        object.__setattr__(self, "attributes", MappingProxyType(dict(self.attributes)))
+        object.__setattr__(self, "attributes", FrozenDict(dict(self.attributes)))
 
 
 @dataclass(frozen=True, slots=True)

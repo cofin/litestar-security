@@ -11,9 +11,9 @@ import json
 import re
 import unicodedata
 from datetime import datetime, timezone
-from types import MappingProxyType
 from typing import NoReturn, cast
 
+from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import (
     JSONValue,
     raise_config,
@@ -80,7 +80,7 @@ def decode_base64url(segment: str) -> bytes:
 
 def freeze_json(value: JSONValue) -> JSONValue:
     if isinstance(value, dict):
-        return cast("JSONValue", MappingProxyType({key: freeze_json(item) for key, item in value.items()}))
+        return cast("JSONValue", FrozenDict({key: freeze_json(item) for key, item in value.items()}))
     if isinstance(value, list):
         return cast("JSONValue", tuple(freeze_json(item) for item in value))
     return value

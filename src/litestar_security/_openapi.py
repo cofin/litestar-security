@@ -10,7 +10,6 @@ from itertools import combinations, product
 from math import comb
 from re import Pattern
 from re import compile as recompile
-from types import MappingProxyType
 from typing import Generic, NoReturn, TypeVar, cast
 from warnings import catch_warnings, simplefilter, warn
 
@@ -28,7 +27,7 @@ from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.types import Empty
 
 from litestar_security._docs import converted_denial, describes_raised_denial, restated_denial
-from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, RUNTIME_PLAN_OPT_KEY
+from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, RUNTIME_PLAN_OPT_KEY, FrozenDict
 from litestar_security.authentication import (
     AUTH_POLICY_OPT_KEY,
     CSRF_REQUIRED_OPT_KEY,
@@ -172,7 +171,7 @@ class OpenAPISchemeSet:
     by_mechanism: Mapping[str, tuple[str, SecurityScheme]]
     unique_schemes: Mapping[str, SecurityScheme]
     additional_by_mechanism: Mapping[str, tuple[tuple[str, SecurityScheme], ...]] = field(
-        default_factory=lambda: MappingProxyType({})
+        default_factory=lambda: FrozenDict({})
     )
 
     @classmethod
@@ -207,9 +206,9 @@ class OpenAPISchemeSet:
             if additional_items:
                 additional_by_mechanism[mechanism_name] = additional_items
         return cls(
-            by_mechanism=MappingProxyType(by_mechanism),
-            unique_schemes=MappingProxyType(unique_schemes),
-            additional_by_mechanism=MappingProxyType(additional_by_mechanism),
+            by_mechanism=FrozenDict(by_mechanism),
+            unique_schemes=FrozenDict(unique_schemes),
+            additional_by_mechanism=FrozenDict(additional_by_mechanism),
         )
 
     def project(self, plan: SecurityRuntimePlan) -> list[SecurityRequirement]:

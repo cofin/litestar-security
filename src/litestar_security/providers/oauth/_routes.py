@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Protocol, cast, runtime_checkable
 from urllib.parse import urlencode, urlsplit
 
@@ -40,7 +39,7 @@ from litestar.utils.scope.state import ScopeState
 
 from litestar_security._docs import ROUTE_TAGS, RouteDocs, apply_route_docs, raised_denial
 from litestar_security._dto import apply_wire_dtos
-from litestar_security._internal import GENERATED_ROUTE_OPT_KEY
+from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, FrozenDict
 from litestar_security.accounts import (
     RateLimited,
     RateLimitGuard,
@@ -323,7 +322,7 @@ class OAuthProviderRegistration:
         ):
             message = "OAuth provider reauthentication policy is invalid"
             raise ImproperlyConfiguredException(detail=message)
-        object.__setattr__(self, "reauthentication", MappingProxyType(policies))
+        object.__setattr__(self, "reauthentication", FrozenDict(policies))
 
     @classmethod
     def oidc(

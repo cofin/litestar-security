@@ -9,13 +9,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from types import MappingProxyType
 from typing import Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
 from typing_extensions import Self
 
+from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import (
     AddressResolver,
     public_address,
@@ -176,7 +176,7 @@ class OAuthEndpointConfig:
             ):
                 raise_config("OAuth authorization parameters cannot override protocol bindings")
             normalized_parameters[key] = value
-        object.__setattr__(self, "extra_authorization_parameters", MappingProxyType(normalized_parameters))
+        object.__setattr__(self, "extra_authorization_parameters", FrozenDict(normalized_parameters))
 
     @staticmethod
     def _validate_endpoint(value: str) -> None:
@@ -283,7 +283,7 @@ class ProviderIdentity:
 
     @classmethod
     def _freeze_mapping(cls, value: Mapping[str, object]) -> Mapping[str, object]:
-        return MappingProxyType({key: cls._freeze_value(item) for key, item in value.items()})
+        return FrozenDict({key: cls._freeze_value(item) for key, item in value.items()})
 
     @classmethod
     def _freeze_value(cls, value: object) -> object:
@@ -292,7 +292,7 @@ class ProviderIdentity:
             if any(not _strict_text(key) for key in mapping):
                 message = "Provider identity is invalid"
                 raise ValueError(message)
-            return MappingProxyType({cast("str", key): cls._freeze_value(item) for key, item in mapping.items()})
+            return FrozenDict({cast("str", key): cls._freeze_value(item) for key, item in mapping.items()})
         if isinstance(value, (list, tuple)):
             items = cast("list[object] | tuple[object, ...]", value)
             return tuple(cls._freeze_value(item) for item in items)

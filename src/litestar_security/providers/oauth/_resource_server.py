@@ -7,7 +7,6 @@ exactly as RFC 9728 spells them and are never derived from a casing policy.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Any, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 
@@ -18,6 +17,7 @@ from litestar.handlers.http_handlers import HTTPRouteHandler, get
 from litestar.openapi.datastructures import ResponseSpec
 from litestar.status_codes import HTTP_304_NOT_MODIFIED
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import public
 from litestar_security.providers._internal import (
     JSONValue,
@@ -172,7 +172,7 @@ class ProtectedResourceConfig:
             document["resource_documentation"] = documentation
         canonical_bytes, etag = canonical_json_etag(document)
 
-        object.__setattr__(self, "document", MappingProxyType(document))
+        object.__setattr__(self, "document", FrozenDict(document))
         object.__setattr__(self, "canonical_bytes", canonical_bytes)
         object.__setattr__(self, "etag", etag)
         path = f"{route_prefix}{WELL_KNOWN_SEGMENT}{self._resource_path(resource)}"

@@ -31,13 +31,13 @@ from hmac import digest as hmac_digest
 from logging import getLogger
 from math import ceil
 from threading import Lock
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from anyio import sleep
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.stores.base import Store
 
+from litestar_security._internal import FrozenDict
 from litestar_security.accounts._internal import (
     MINIMUM_PEPPER_BYTES,
     aware_utc_time,
@@ -146,7 +146,7 @@ class RateLimitPolicy:
             raise ImproperlyConfiguredException(detail=msg)
 
 
-DEFAULT_RATE_LIMIT_POLICIES: "Mapping[str, RateLimitPolicy]" = MappingProxyType({
+DEFAULT_RATE_LIMIT_POLICIES: "Mapping[str, RateLimitPolicy]" = FrozenDict({
     LOGIN: RateLimitPolicy(limit=10, window=timedelta(minutes=5)),
     LOGIN_MFA: RateLimitPolicy(limit=10, window=timedelta(minutes=5)),
     MFA_RECOVERY_CONSUME: RateLimitPolicy(limit=10, window=timedelta(minutes=5)),
@@ -336,7 +336,7 @@ class StoreRateLimiter:
         if any(not strict_text(name) or policy.__class__ is not RateLimitPolicy for name, policy in policies.items()):
             msg = "Rate limit policies must map operation names to RateLimitPolicy values"
             raise ImproperlyConfiguredException(detail=msg)
-        self.policies = MappingProxyType(policies)
+        self.policies = FrozenDict(policies)
 
     def bind(self, store: Store) -> None:
         """Attach the store resolved from the application registry at startup.

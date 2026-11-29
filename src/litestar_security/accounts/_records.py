@@ -5,9 +5,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from logging import getLogger
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
 from unicodedata import normalize
+
+from litestar_security._internal import FrozenDict
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,7 +48,7 @@ __all__ = (
 
 UserT = TypeVar("UserT")
 DEFAULT_REAUTHENTICATION_TTL = timedelta(minutes=5)
-_EMPTY_CORRELATION: "Mapping[str, str]" = MappingProxyType({})
+_EMPTY_CORRELATION: "Mapping[str, str]" = FrozenDict({})
 _LOGGER = getLogger(__name__)
 
 
@@ -242,7 +243,7 @@ class SecurityEvent:
 
     def __post_init__(self) -> None:
         """Freeze caller-supplied correlation fields."""
-        object.__setattr__(self, "correlation", MappingProxyType(dict(self.correlation)))
+        object.__setattr__(self, "correlation", FrozenDict(dict(self.correlation)))
 
 
 @runtime_checkable
