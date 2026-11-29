@@ -131,7 +131,8 @@ A failure redirects to ``return_to`` with an ``error`` query parameter:
 * ``invalid_callback``: the callback did not match a pending transaction.
 
 When the failing callback's transaction cannot be resolved, for example a
-forged or replayed ``state``, the browser goes to ``failure_redirect`` instead.
+missing, forged, or replayed ``state``, the browser goes to
+``failure_redirect`` instead.
 Without ``failure_redirect`` those failures answer with the classified JSON
 error. Pass ``callback_redirect=False`` to answer every callback with JSON.
 

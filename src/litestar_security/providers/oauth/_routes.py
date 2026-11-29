@@ -1700,23 +1700,24 @@ class _OAuthController(Controller):
     async def callback(  # noqa: PLR0913,PLR0917 - Litestar injects each callback parameter explicitly
         self,
         provider: FromPath[str],
-        oauth_state: Annotated[str, QueryParameter(name="state", include_in_schema=False)],
         request: Request[Any, Any, Any],
         oauth_service: NamedDependency[SkipValidation[OAuthLifecycle]],
         oauth_callback_redirects: NamedDependency[SkipValidation[_CallbackRedirects]],
+        oauth_state: Annotated[str | None, QueryParameter(name="state", include_in_schema=False)] = None,
         code: FromQuery[str | None] = None,
         error: FromQuery[str | None] = None,
     ) -> OAuthOperationSummary | OAuthReauthenticationOutcome | OAuthRevalidationOutcome | Response[Any]:
         """Consume a transaction-bound callback and issue local authentication."""
         redirects = oauth_callback_redirects
+        state = oauth_state or ""
         try:
             if error:
-                return_to = await oauth_service.cancel_callback(provider=provider, state=oauth_state, request=request)
+                return_to = await oauth_service.cancel_callback(provider=provider, state=state, request=request)
                 if not redirects.enabled:
                     raise InvalidOAuthCallback
                 return _callback_redirect(return_to, "access_denied" if error == "access_denied" else "provider_error")
             return await self._complete_callback(
-                provider, code or "", oauth_state, request, oauth_service, redirect=redirects.enabled
+                provider, code or "", state, request, oauth_service, redirect=redirects.enabled
             )
         except _CALLBACK_FAILURES as exc:
             destination = _recorded_callback_return_to(request) or redirects.failure_redirect

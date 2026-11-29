@@ -1890,21 +1890,20 @@ async def test_callback_failure_redirects_to_return_to_and_consumes_the_transact
 
 
 @pytest.mark.parametrize("params", [{"error": "access_denied"}, {"code": "code"}], ids=["provider-error", "code"])
+@pytest.mark.parametrize("state", [{"state": "forged"}, {}], ids=["forged-state", "missing-state"])
 @pytest.mark.parametrize(
     ("failure_redirect", "status", "location"),
     [("/login?next=%2F", 303, "/login?next=%2F&error=invalid_callback"), (None, 401, None)],
     ids=["fallback", "classified"],
 )
 async def test_unresolved_callback_uses_failure_redirect_or_the_classified_error(
-    params: dict[str, str], failure_redirect: str | None, status: int, location: str | None
+    params: dict[str, str], state: dict[str, str], failure_redirect: str | None, status: int, location: str | None
 ) -> None:
     app = redirecting_callback_app(oauth_fake_provider(), failure_redirect=failure_redirect)
 
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
         await begin_login(client)
-        callback = await client.get(
-            "/auth/oauth/example/callback", params={**params, "state": "forged"}, follow_redirects=False
-        )
+        callback = await client.get("/auth/oauth/example/callback", params={**params, **state}, follow_redirects=False)
 
     assert callback.status_code == status, callback.text
     assert callback.headers.get("location") == location
