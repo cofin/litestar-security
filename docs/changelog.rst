@@ -1,6 +1,19 @@
 Changelog
 =========
 
+0.9.1
+-----
+
+Fixed
+~~~~~
+
+* :attr:`ProviderIdentity.raw_claims <litestar_security.providers.oauth.ProviderIdentity.raw_claims>`
+  and its nested objects are now read-only ``dict`` subclasses instead of
+  ``MappingProxyType``, so ``json``, ``msgspec``, and Litestar's serializers
+  encode them directly. Persisting GitHub profile claims (which include a
+  nested ``plan`` object) to a JSON column no longer fails with
+  ``Unsupported type: <class 'mappingproxy'>``.
+
 0.9.0
 -----
 
