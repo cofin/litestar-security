@@ -314,8 +314,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             slots.append(api_key_slot)
             mechanisms.append(api_key_mechanism)
             self._api_key_service = api_key_service
-        if self.config.iap is not None:
-            iap_slot, iap_mechanism = self.config.iap.build()
+        for iap_config in self.config.iap_configs:
+            iap_slot, iap_mechanism = iap_config.build()
             slots.append(iap_slot)
             mechanisms.append(iap_mechanism)
         if self.config.service_token is not None:

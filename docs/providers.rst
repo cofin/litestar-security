@@ -223,7 +223,8 @@ Vertex AI Agent Engine reasoning engines, or GKE Workload Identity workloads),
 prefixes or ``email`` suffixes manually:
 
 * ``claims.normalized_subject`` strips the leading ``accounts.google.com:``
-  prefix added to Google-issued IAP assertions.
+  prefix added to Google-issued IAP assertions. It is ``None`` only when the
+  mechanism sets ``subject_required=False`` and the assertion has no ``sub``.
 * ``claims.is_service_account`` is ``True`` only for Google-issued assertions
   (no ``external_identity`` or ``hosted_domain``) whose ``email`` ends with
   ``gserviceaccount.com`` or ``.gserviceaccount.com``.
@@ -231,9 +232,16 @@ prefixes or ``email`` suffixes manually:
   ``principalSet://agents.global....``, ``principal://agents-nonprod.global....``,
   ``principalSet://agents-nonprod.global....``, or ``spiffe://...`` URI when
   present (and ``None`` for human users, service accounts, or GCIP external
-  identities).
+  identities). It reads ``claims.iam_principal`` first and the subject second.
 * ``claims.is_agent_identity`` and ``claims.is_machine_principal`` classify
   SPIFFE / Agent Identity workloads and combined non-human principals.
+* ``claims.identity_source``, ``claims.workforce_identity`` (``iam_principal``
+  and ``workforce_pool_name``), and ``claims.iam_principal`` carry the
+  federated identity claims of a Workforce Identity Federation or workload
+  assertion. A malformed value rejects the assertion.
+* ``claims.additional_claims`` holds the verified top-level claims named in
+  ``GoogleIAPConfig(additional_claim_names=...)``, as a read-only mapping.
+  Claims outside that allowlist are not exposed.
 
 .. code-block:: python
 
@@ -254,16 +262,94 @@ prefixes or ``email`` suffixes manually:
            self._allowed_spiffe_ids = allowed_spiffe_ids
 
        async def resolve(self, claims: GoogleIAPClaims) -> IdentityResolution[dict[str, str]]:
-           if claims.hosted_domain in self._allowed_domains and claims.email:
-               user = {"id": claims.normalized_subject, "email": claims.email, "kind": "human"}
-               return Principal(id=claims.normalized_subject, display_name=claims.email, user=user)
-           if claims.is_service_account and claims.email in self._allowed_service_accounts:
-               user = {"id": claims.normalized_subject, "email": claims.email, "kind": "service_account"}
-               return Principal(id=claims.normalized_subject, display_name=claims.email, user=user)
            if claims.spiffe_id in self._allowed_spiffe_ids and claims.spiffe_id is not None:
                user = {"id": claims.spiffe_id, "kind": "agent"}
                return Principal(id=claims.spiffe_id, display_name=claims.spiffe_id, user=user)
+           subject = claims.normalized_subject
+           if subject is None:
+               return InvalidCredentials()
+           if claims.hosted_domain in self._allowed_domains and claims.email:
+               user = {"id": subject, "email": claims.email, "kind": "human"}
+               return Principal(id=subject, display_name=claims.email, user=user)
+           if claims.is_service_account and claims.email in self._allowed_service_accounts:
+               user = {"id": subject, "email": claims.email, "kind": "service_account"}
+               return Principal(id=subject, display_name=claims.email, user=user)
            return InvalidCredentials()
+
+Several Google IAP assertion headers
+------------------------------------
+
+``SecurityConfig.iap`` accepts one ``GoogleIAPConfig`` or a sequence of them.
+Each entry is its own mechanism with its own header, issuer, audience rule,
+and resolver, so an application can verify a second ES256 assertion header
+signed by the same key set next to the default one. Every entry needs a
+distinct ``name`` and ``header_name``.
+
+.. code-block:: python
+
+   from litestar_security import SecurityConfig
+   from litestar_security.providers.iap import GoogleIAPConfig, GoogleIAPRequestAudience
+
+
+   security = SecurityConfig(
+       iap=[
+           GoogleIAPConfig(
+               audience="/projects/123/global/backendServices/456",
+               identity_resolver=iap_resolver,
+               jwks=jwks,
+               subject_required=False,
+           ),
+           GoogleIAPConfig(
+               name="workload-assertion",
+               header_name="X-Example-Assertion",
+               issuer="https://issuer.example.com",
+               audience=GoogleIAPRequestAudience("https://api.example.com"),
+               identity_resolver=iap_resolver,
+               jwks=jwks,
+               subject_required=False,
+           ),
+       ],
+   )
+
+The options that differ from the default mechanism are all explicit:
+
+* ``issuer`` accepts one alternate ``https`` issuer. A mechanism accepts
+  exactly its own ``iss``, so an assertion issued for one mechanism is
+  rejected by the other even though both use the same keys. The JWKS provider
+  needs a source for each issuer, both pointing at the IAP key set URL.
+* ``audience`` accepts a callable that receives the connection and returns
+  the accepted audience for that request. ``GoogleIAPRequestAudience`` expects
+  ``aud`` to equal a configured origin followed by the raw request path, with
+  no query string. The origin comes from configuration, never from the
+  ``Host`` or ``X-Forwarded-*`` headers, and the comparison is an exact
+  string match.
+* ``name`` names the credential slot, the mechanism in route policies such as
+  ``required("workload-assertion")``, the authentication evidence, and the
+  OpenAPI security scheme. The default ``google-iap`` mechanism keeps the
+  ``GoogleIAP`` scheme name.
+* ``subject_required=False`` accepts an assertion with no ``sub``. The resolver
+  receives ``claims.subject is None`` and decides from the other verified
+  claims.
+
+When a request carries both headers, both assertions are verified and both
+resolvers run. A resolver returns ``NoCredentials()`` when a verified
+assertion carries no identity the application can use, which leaves the
+decision to the other header. A resolver that returns ``InvalidCredentials()``
+rejects the request, and two headers that resolve to different principals are
+also rejected.
+
+.. code-block:: python
+
+   from litestar_security import IdentityResolution, NoCredentials, Principal
+   from litestar_security.providers.iap import GoogleIAPClaims
+
+
+   class FederatedIAPResolver:
+       async def resolve(self, claims: GoogleIAPClaims) -> IdentityResolution[dict[str, str]]:
+           identity = claims.spiffe_id or claims.normalized_subject
+           if identity is None:
+               return NoCredentials()
+           return Principal(id=identity, display_name=claims.email or identity, user={"id": identity})
 
 API key Bearer extraction alongside JWTs
 ----------------------------------------

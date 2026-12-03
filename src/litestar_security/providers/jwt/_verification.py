@@ -209,8 +209,20 @@ class PyJWTVerifier:
         object.__setattr__(self, "metrics", metrics)
         object.__setattr__(self, "_prepared_keys", FrozenDict(prepared))
 
-    async def verify(self, token: str, *, now: datetime) -> AuthenticationOutcome[JWTClaims]:  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
-        """Verify signature and claims, returning only sanitized outcomes."""
+    async def verify(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+        self, token: str, *, now: datetime, audiences: frozenset[str] | None = None
+    ) -> AuthenticationOutcome[JWTClaims]:
+        """Verify signature and claims, returning only sanitized outcomes.
+
+        Args:
+            token: The compact JWT to verify.
+            now: The verification timestamp.
+            audiences: Accepted audiences for this one token, replacing the
+                configured set when the expected audience depends on the request.
+
+        Returns:
+            The verified claims, or a sanitized outcome.
+        """
         if now.tzinfo is None or now.utcoffset() is None:
             return _INVALID
         now = now.astimezone(timezone.utc)
@@ -221,7 +233,7 @@ class PyJWTVerifier:
         if isinstance(header_result, InvalidCredentials):
             return header_result
         algorithm = header_result
-        claims = normalize_claims(route.payload, self.config, now=now)
+        claims = normalize_claims(route.payload, self.config, now=now, audiences=audiences)
         if isinstance(claims, InvalidCredentials):
             return claims
         verify = partial(verify_signature, token, self._prepared_keys[algorithm], algorithm)

@@ -285,7 +285,12 @@ class SecurityConfig(Generic[UserT]):
     mfa: MFAConfig | None = None
     passkeys: PasskeyConfig | None = None
     api_key: "APIKeyConfig | None" = None
-    iap: "GoogleIAPConfig[UserT] | None" = None
+    iap: "GoogleIAPConfig[UserT] | Sequence[GoogleIAPConfig[UserT]] | None" = None
+    """One Google IAP assertion mechanism, or several with distinct names and headers.
+
+    A single configuration is kept as given. A sequence is frozen to a tuple
+    and every entry must declare its own ``name`` and ``header_name``.
+    """
     service_token: "ServiceTokenConfig | None" = None
     headers: SecurityHeadersConfig | None = None
     websocket: WebSocketSecurityConfig = field(default_factory=WebSocketSecurityConfig)
@@ -350,9 +355,10 @@ class SecurityConfig(Generic[UserT]):
         local_epoch = getattr(local_accounts, "current_epoch", None)
         if self.websocket.current_security_epoch is None and callable(local_epoch):
             self.websocket = replace(self.websocket, current_security_epoch=local_epoch)
+        self.iap = cast("GoogleIAPConfig[UserT] | Sequence[GoogleIAPConfig[UserT]] | None", self._iap_configs(self.iap))
         jwks_providers = list(self.jwks_providers)
         for provider in (
-            None if self.iap is None else self.iap.jwks,
+            *(entry.jwks for entry in self.iap_configs),
             None if self.service_token is None else self.service_token.jwks,
         ):
             if provider is not None and all(existing is not provider for existing in jwks_providers):
@@ -362,6 +368,15 @@ class SecurityConfig(Generic[UserT]):
             msg = "JWKS warmup failure mode must be 'fail_startup' or 'lazy'"
             raise ImproperlyConfiguredException(detail=msg)
         self.wire_policy()
+
+    @property
+    def iap_configs(self) -> "tuple[GoogleIAPConfig[UserT], ...]":
+        """Return every configured Google IAP mechanism in registration order."""
+        if self.iap is None:
+            return ()
+        if isinstance(self.iap, tuple):
+            return self.iap
+        return (cast("GoogleIAPConfig[UserT]", self.iap),)
 
     def wire_policy(self) -> WirePolicy:
         """Return the wire convention every generated route body is built with.
@@ -384,6 +399,24 @@ class SecurityConfig(Generic[UserT]):
         if not isinstance(cast("object", self.protected_resource), ProtectedResourceConfig):
             msg = "Protected resource metadata must be a ProtectedResourceConfig"
             raise ImproperlyConfiguredException(detail=msg)
+
+    @staticmethod
+    def _iap_configs(value: object) -> object:
+        if value is None or isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            return value
+        entries = tuple(cast("Sequence[object]", value))
+        names = [getattr(entry, "name", None) for entry in entries]
+        headers = [getattr(entry, "header_name", None) for entry in entries]
+        if (
+            not entries
+            or any(not isinstance(name, str) for name in names)
+            or any(not isinstance(header, str) for header in headers)
+            or len(frozenset(names)) != len(entries)
+            or len(frozenset(cast("str", header).lower() for header in headers)) != len(entries)
+        ):
+            msg = "Google IAP configurations must be non-empty with distinct names and header names"
+            raise ImproperlyConfiguredException(detail=msg)
+        return entries
 
     @staticmethod
     def _exclusion_opt_key(value: object) -> str:

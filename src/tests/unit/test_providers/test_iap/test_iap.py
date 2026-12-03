@@ -19,7 +19,13 @@ from litestar_security.authentication import (
 )
 from litestar_security.config import WorkerLimits
 from litestar_security.context import Principal
-from litestar_security.providers.iap import GoogleIAPClaims, GoogleIAPConfig, GoogleIAPExternalIdentity
+from litestar_security.providers.iap import (
+    GoogleIAPClaims,
+    GoogleIAPConfig,
+    GoogleIAPExternalIdentity,
+    GoogleIAPRequestAudience,
+    GoogleIAPWorkforceIdentity,
+)
 from litestar_security.providers.jwt import VerificationKey
 
 _NOW = datetime(2026, 7, 28, 20, tzinfo=timezone.utc)
@@ -904,3 +910,422 @@ async def test_iap_authenticates_prod_and_nonprod_agent_assertions_without_email
     assert outcome.claims.is_service_account is False
     assert outcome.claims.is_agent_identity is True
     assert outcome.claims.is_machine_principal is True
+
+
+_ALTERNATE_ISSUER = "https://issuer.example.com/assertions"
+_ORIGIN = "https://api.example.com"
+_REQUEST_URL = "https://api.example.com/mcp"
+_AGENT_PRINCIPAL = (
+    "principal://agents.global.org-123456.system.id.goog/"
+    "resources/aiplatform/projects/789/locations/us-central1/reasoningEngines/42"
+)
+_WORKFORCE_PRINCIPAL = "principal://iam.googleapis.com/locations/global/workforcePools/pool-1/subject/person-1"
+_RESERVED_AUDIENCE = "urn:litestar-security:iap:request-derived-audience"
+
+
+def _connection(path: str = "/mcp", *, raw_path: bytes | None = None, host: bytes = b"api.example.com") -> Any:
+    scope: dict[str, object] = {"type": "http", "path": path, "headers": [(b"host", host)]}
+    if raw_path != b"":
+        scope["raw_path"] = path.encode("utf-8") if raw_path is None else raw_path
+    return type("Connection", (), {"scope": scope})()
+
+
+def _mechanism(key: VerificationKey, **arguments: object) -> tuple[Any, Any, _JWKS]:
+    jwks = _JWKS(key)
+    values: dict[str, object] = {"audience": _AUDIENCE, "identity_resolver": _Resolver(), "jwks": jwks}
+    values.update(arguments)
+    slot, mechanism = GoogleIAPConfig(**values).build(clock=lambda: _NOW)  # type: ignore[arg-type]
+    return slot, mechanism, jwks
+
+
+def _without_subject(**overrides: object) -> dict[str, object]:
+    return {key: value for key, value in _claims(**overrides).items() if key != "sub"}
+
+
+async def test_iap_projects_identity_source_workforce_and_allowlisted_claims(
+    iap_key_material: tuple[bytes, VerificationKey],
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key, additional_claim_names=frozenset({"source_attributes", "absent_claim"}))
+    claims = _claims(
+        sub="sts.google.com:person-1",
+        identity_source="WORKFORCE_IDENTITY",
+        workforce_identity={
+            "iam_principal": _WORKFORCE_PRINCIPAL,
+            "workforce_pool_name": "locations/global/workforcePools/pool-1",
+        },
+        iam_principal=_WORKFORCE_PRINCIPAL,
+        source_attributes={"region": "us", "labels": ["a", "b"]},
+        unlisted_claim="dropped",
+    )
+
+    outcome = await mechanism.authenticator.authenticate(_token(private, claims=claims), _connection())
+
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims.identity_source == "WORKFORCE_IDENTITY"
+    assert outcome.claims.workforce_identity == GoogleIAPWorkforceIdentity(
+        iam_principal=_WORKFORCE_PRINCIPAL, workforce_pool_name="locations/global/workforcePools/pool-1"
+    )
+    assert outcome.claims.iam_principal == _WORKFORCE_PRINCIPAL
+    assert outcome.claims.additional_claims == {"source_attributes": {"region": "us", "labels": ("a", "b")}}
+    assert outcome.claims.is_agent_identity is False
+    with pytest.raises(TypeError):
+        cast("Any", outcome.claims.additional_claims)["injected"] = True
+
+
+async def test_iap_federated_claims_default_to_empty(iap_key_material: tuple[bytes, VerificationKey]) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key)
+
+    outcome = await mechanism.authenticator.authenticate(
+        _token(private, claims=_claims(workforce_identity={"iam_principal": _WORKFORCE_PRINCIPAL})), _connection()
+    )
+
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims.identity_source is None
+    assert outcome.claims.iam_principal is None
+    assert outcome.claims.workforce_identity == GoogleIAPWorkforceIdentity(iam_principal=_WORKFORCE_PRINCIPAL)
+    assert outcome.claims.additional_claims == {}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"identity_source": 1},
+        {"identity_source": ""},
+        {"identity_source": "x" * 1_025},
+        {"identity_source": "WORKFORCE IDENTITY"},
+        {"iam_principal": ["principal://agents.global.org/a"]},
+        {"iam_principal": ""},
+        {"iam_principal": "p" * 1_025},
+        {"iam_principal": "principal://agents.global.org/a\nb"},
+        {"workforce_identity": "principal"},
+        {"workforce_identity": {}},
+        {"workforce_identity": {"iam_principal": ""}},
+        {"workforce_identity": {"iam_principal": 7}},
+        {"workforce_identity": {"iam_principal": _WORKFORCE_PRINCIPAL, "workforce_pool_name": 3}},
+        {"workforce_identity": {"iam_principal": _WORKFORCE_PRINCIPAL, "workforce_pool_name": ""}},
+    ],
+)
+async def test_iap_rejects_malformed_federated_claims(
+    iap_key_material: tuple[bytes, VerificationKey], overrides: dict[str, object]
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key)
+
+    outcome = await mechanism.authenticator.authenticate(_token(private, claims=_claims(**overrides)), _connection())
+
+    assert isinstance(outcome, InvalidCredentials)
+
+
+@pytest.mark.parametrize(
+    ("claims", "expected_subject", "expected_spiffe_id"),
+    [
+        (GoogleIAPClaims(iam_principal=_AGENT_PRINCIPAL), None, _AGENT_PRINCIPAL),
+        (
+            GoogleIAPClaims(subject="accounts.google.com:123456", iam_principal=_AGENT_PRINCIPAL),
+            "123456",
+            _AGENT_PRINCIPAL,
+        ),
+        (
+            GoogleIAPClaims(
+                subject="accounts.google.com:spiffe://trust.domain/ns/default/sa/agent",
+                iam_principal="principal://agents.global.org-1.system.id.goog/resources/../admin",
+            ),
+            "spiffe://trust.domain/ns/default/sa/agent",
+            "spiffe://trust.domain/ns/default/sa/agent",
+        ),
+        (
+            GoogleIAPClaims(subject="sts.google.com:person-1", iam_principal=_WORKFORCE_PRINCIPAL),
+            "sts.google.com:person-1",
+            None,
+        ),
+        (
+            GoogleIAPClaims(
+                iam_principal=_AGENT_PRINCIPAL, external_identity=GoogleIAPExternalIdentity(subject="external-1")
+            ),
+            None,
+            None,
+        ),
+        (GoogleIAPClaims(iam_principal="principal://agents.global.org-1.system.id.goog/a?b=c"), None, None),
+        (GoogleIAPClaims(identity_source="WORKLOAD_IDENTITY"), None, None),
+    ],
+)
+def test_iap_claims_classify_agent_identity_from_iam_principal(
+    claims: GoogleIAPClaims, expected_subject: str | None, expected_spiffe_id: str | None
+) -> None:
+    assert claims.normalized_subject == expected_subject
+    assert claims.spiffe_id == expected_spiffe_id
+    assert claims.is_agent_identity is (expected_spiffe_id is not None)
+    assert claims.is_machine_principal is (expected_spiffe_id is not None)
+    assert claims.is_service_account is False
+
+
+@pytest.mark.parametrize(("subject_required", "accepted"), [(True, False), (False, True)])
+async def test_iap_accepts_an_assertion_without_subject_only_when_configured(
+    iap_key_material: tuple[bytes, VerificationKey],
+    subject_required: bool,  # noqa: FBT001 - pytest parametrize fixture
+    accepted: bool,  # noqa: FBT001 - pytest parametrize fixture
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key, subject_required=subject_required)
+    token = _token(private, claims=_without_subject(iam_principal=_AGENT_PRINCIPAL, email=None))
+
+    outcome = await mechanism.authenticator.authenticate(token, _connection())
+
+    assert isinstance(outcome, Authenticated) is accepted
+    if isinstance(outcome, Authenticated):
+        assert outcome.claims.subject is None
+        assert outcome.claims.normalized_subject is None
+        assert outcome.claims.spiffe_id == _AGENT_PRINCIPAL
+        assert outcome.claims.is_machine_principal is True
+
+
+async def test_iap_optional_subject_still_projects_a_presented_subject(
+    iap_key_material: tuple[bytes, VerificationKey],
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key, subject_required=False)
+
+    outcome = await mechanism.authenticator.authenticate(_token(private), _connection())
+
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims.subject == "accounts.google.com:subject-1"
+
+
+async def test_iap_alternate_issuer_is_pinned_for_key_selection_and_claims(
+    iap_key_material: tuple[bytes, VerificationKey],
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, jwks = _mechanism(key, issuer=_ALTERNATE_ISSUER)
+
+    outcome = await mechanism.authenticator.authenticate(
+        _token(private, claims=_claims(iss=_ALTERNATE_ISSUER)), _connection()
+    )
+
+    assert isinstance(outcome, Authenticated)
+    assert jwks.calls == [(_ALTERNATE_ISSUER, _JWKS_URI, "iap-key", "ES256", _NOW)]
+
+
+@pytest.mark.parametrize(
+    ("configured_issuer", "token_issuer"), [(_ISSUER, _ALTERNATE_ISSUER), (_ALTERNATE_ISSUER, _ISSUER)]
+)
+async def test_iap_rejects_an_assertion_issued_for_another_mechanism_with_the_same_key(
+    iap_key_material: tuple[bytes, VerificationKey], configured_issuer: str, token_issuer: str
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key, issuer=configured_issuer)
+
+    outcome = await mechanism.authenticator.authenticate(
+        _token(private, claims=_claims(iss=token_issuer)), _connection()
+    )
+
+    assert isinstance(outcome, InvalidCredentials)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"issuer": "https://user@issuer.example.com"},
+        {"issuer": "https://issuer.example.com?tenant=1"},
+        {"issuer": "https://issuer.example.com#fragment"},
+        {"issuer": "https://"},
+        {"issuer": "https://issuer.example.com:port"},
+        {"issuer": "https://issuer example.com"},
+        {"issuer": " https://issuer.example.com"},
+        {"issuer": 1},
+        {"audience": 1},
+        {"audience": frozenset({1})},
+        {"audience": _RESERVED_AUDIENCE},
+        {"name": ""},
+        {"name": " padded"},
+        {"name": 1},
+        {"subject_required": "no"},
+        {"additional_claim_names": "source_attributes"},
+        {"additional_claim_names": frozenset({"sub"})},
+        {"additional_claim_names": frozenset({"iam_principal"})},
+        {"additional_claim_names": frozenset({""})},
+        {"additional_claim_names": frozenset({1})},
+    ],
+)
+def test_iap_config_rejects_invalid_issuer_audience_name_and_claim_options(
+    iap_key_material: tuple[bytes, VerificationKey], arguments: dict[str, object]
+) -> None:
+    values: dict[str, object] = {
+        "audience": _AUDIENCE,
+        "identity_resolver": _Resolver(),
+        "jwks": _JWKS(iap_key_material[1]),
+    }
+    values.update(arguments)
+
+    with pytest.raises(ImproperlyConfiguredException):
+        GoogleIAPConfig(**values)  # type: ignore[arg-type]
+
+
+def test_iap_config_normalizes_additional_claim_names_and_keeps_a_callable_audience(
+    iap_key_material: tuple[bytes, VerificationKey],
+) -> None:
+    audience = GoogleIAPRequestAudience(_ORIGIN)
+    config = GoogleIAPConfig(
+        audience=audience,
+        identity_resolver=_Resolver(),
+        jwks=_JWKS(iap_key_material[1]),
+        additional_claim_names=cast("Any", ["source_attributes"]),
+    )
+
+    assert config.audience is audience
+    assert config.additional_claim_names == frozenset({"source_attributes"})
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_scheme"), [("google-iap", "GoogleIAP"), ("partner-assertion", "partner-assertion")]
+)
+async def test_iap_name_identifies_the_slot_mechanism_evidence_and_openapi_scheme(
+    iap_key_material: tuple[bytes, VerificationKey], name: str, expected_scheme: str
+) -> None:
+    private, key = iap_key_material
+    slot, mechanism, _ = _mechanism(key, name=name, header_name="X-Example-Assertion")
+
+    outcome = await mechanism.authenticator.authenticate(_token(private), _connection())
+
+    assert isinstance(outcome, Authenticated)
+    assert slot.name == name
+    assert mechanism.authenticator.name == name
+    assert mechanism.authenticator.slot == name
+    assert outcome.evidence.mechanism == name
+    assert outcome.evidence.slot == name
+    assert mechanism.scheme_name == expected_scheme
+    assert mechanism.security_scheme.name == "X-Example-Assertion"
+    assert isinstance(
+        slot.extract(type("Connection", (), {"scope": {"headers": [(b"x-example-assertion", b"signed")]}})()),
+        PresentedCredential,
+    )
+
+
+@pytest.mark.parametrize(
+    ("origins", "path", "raw_path", "audience"),
+    [
+        (_ORIGIN, "/mcp", None, _REQUEST_URL),
+        (_ORIGIN, "/mcp", b"/mcp?session=1", _REQUEST_URL),
+        (_ORIGIN, "/mcp", b"", _REQUEST_URL),
+        (_ORIGIN, "/files/a b", b"/files/a%20b", "https://api.example.com/files/a%20b"),
+        (frozenset({_ORIGIN, "https://api.example.net:8443"}), "/mcp", None, "https://api.example.net:8443/mcp"),
+    ],
+)
+async def test_iap_request_audience_accepts_the_exact_called_url(
+    iap_key_material: tuple[bytes, VerificationKey],
+    origins: str | frozenset[str],
+    path: str,
+    raw_path: bytes | None,
+    audience: str,
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key, audience=GoogleIAPRequestAudience(origins))
+
+    outcome = await mechanism.authenticator.authenticate(
+        _token(private, claims=_claims(aud=audience)), _connection(path, raw_path=raw_path)
+    )
+
+    assert isinstance(outcome, Authenticated)
+
+
+@pytest.mark.parametrize(
+    ("audience", "path", "raw_path", "host"),
+    [
+        ("https://api.example.com/other", "/mcp", None, b"api.example.com"),
+        ("https://api.example.com/mcp?session=1", "/mcp", b"/mcp?session=1", b"api.example.com"),
+        ("https://api.example.com/mcp/", "/mcp", None, b"api.example.com"),
+        ("https://other.example.com/mcp", "/mcp", None, b"other.example.com"),
+        ("http://api.example.com/mcp", "/mcp", None, b"api.example.com"),
+        (_AUDIENCE, "/mcp", None, b"api.example.com"),
+        (_RESERVED_AUDIENCE, "/mcp", None, b"api.example.com"),
+        ("https://api.example.com/na\u00efve", "/na\u00efve", "/na\u00efve".encode(), b"api.example.com"),
+        ("https://api.example.commcp", "mcp", b"", b"api.example.com"),
+    ],
+)
+async def test_iap_request_audience_rejects_any_other_url(
+    iap_key_material: tuple[bytes, VerificationKey], audience: str, path: str, raw_path: bytes | None, host: bytes
+) -> None:
+    private, key = iap_key_material
+    _, mechanism, _ = _mechanism(key, audience=GoogleIAPRequestAudience(_ORIGIN))
+
+    outcome = await mechanism.authenticator.authenticate(
+        _token(private, claims=_claims(aud=audience)), _connection(path, raw_path=raw_path, host=host)
+    )
+
+    assert isinstance(outcome, InvalidCredentials)
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        "http://api.example.com",
+        "https://api.example.com/",
+        "https://api.example.com/mcp",
+        "https://user@api.example.com",
+        "https://api.example.com?x=1",
+        "https://api.example.com#x",
+        "https://",
+        "https://api.example.com:port",
+        "https://api example.com",
+        frozenset(),
+        frozenset({1}),
+        1,
+    ],
+)
+def test_iap_request_audience_rejects_anything_but_bare_https_origins(origins: object) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="origins"):
+        GoogleIAPRequestAudience(origins)  # type: ignore[arg-type]
+
+
+def test_iap_request_audience_normalizes_one_origin_to_a_set() -> None:
+    assert GoogleIAPRequestAudience(_ORIGIN).origins == frozenset({_ORIGIN})
+
+
+@pytest.mark.parametrize(
+    ("resolved", "outcome_type"),
+    [
+        (_AUDIENCE, Authenticated),
+        (frozenset({_AUDIENCE, "another-audience"}), Authenticated),
+        ("another-audience", InvalidCredentials),
+        ("", InvalidCredentials),
+        (frozenset(), InvalidCredentials),
+        (frozenset({1}), InvalidCredentials),
+        (frozenset({" padded"}), InvalidCredentials),
+        (_RESERVED_AUDIENCE, InvalidCredentials),
+        (None, InvalidCredentials),
+    ],
+)
+async def test_iap_callable_audience_is_resolved_and_validated_per_request(
+    iap_key_material: tuple[bytes, VerificationKey], resolved: object, outcome_type: type[object]
+) -> None:
+    private, key = iap_key_material
+    seen: list[object] = []
+
+    def audience(connection: object) -> object:
+        seen.append(connection)
+        return resolved
+
+    _, mechanism, _ = _mechanism(key, audience=audience)
+    connection = _connection()
+
+    outcome = await mechanism.authenticator.authenticate(_token(private), connection)
+
+    assert isinstance(outcome, outcome_type)
+    assert seen == [connection]
+
+
+async def test_iap_callable_audience_failure_is_reported_as_unavailable(
+    iap_key_material: tuple[bytes, VerificationKey],
+) -> None:
+    private, key = iap_key_material
+
+    def audience(_connection: object) -> str:
+        raise RuntimeError
+
+    _, mechanism, jwks = _mechanism(key, audience=audience)
+
+    outcome = await mechanism.authenticator.authenticate(_token(private), _connection())
+
+    assert isinstance(outcome, VerificationUnavailable)
+    assert jwks.calls == []
