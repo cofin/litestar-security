@@ -369,7 +369,7 @@ class VerificationUnavailable:
 AuthenticationOutcome: TypeAlias = NoCredentials | Authenticated[ClaimsT] | InvalidCredentials | VerificationUnavailable
 
 
-IdentityResolution: TypeAlias = Principal[UserT] | InvalidCredentials | VerificationUnavailable
+IdentityResolution: TypeAlias = Principal[UserT] | NoCredentials | InvalidCredentials | VerificationUnavailable
 
 
 AuthorizationResolution: TypeAlias = AuthorizationSnapshot | InvalidCredentials | VerificationUnavailable
@@ -428,9 +428,12 @@ class IdentityResolver(Protocol[_ResolverClaimsT_contra, _UserT]):
             claims: The claims produced by the paired authenticator.
 
         Returns:
-            The application principal; ``InvalidCredentials`` for an expected
-            unknown or inactive identity; or ``VerificationUnavailable`` for
-            expected dependency trouble.
+            The application principal; ``NoCredentials`` when the verified
+            claims carry no identity for this application, so this mechanism
+            contributes nothing and any other presented credential decides;
+            ``InvalidCredentials`` for an expected unknown or inactive
+            identity; or ``VerificationUnavailable`` for expected dependency
+            trouble.
 
         Raises:
             Exception: For an unexpected resolver error or outage. The
@@ -1287,6 +1290,8 @@ class _AuthenticationEvaluator(Generic[UserT]):
             raise NotAuthorizedException(detail=_AUTHENTICATION_REQUIRED)
         resolved: list[_ResolvedAuthentication[UserT]] = []
         for name, authenticated, resolution in resolutions:
+            if isinstance(resolution, NoCredentials):
+                continue
             principal = cast("Principal[UserT]", resolution)
             if not principal.is_authenticated:
                 raise NotAuthorizedException(detail=_AUTHENTICATION_REQUIRED)

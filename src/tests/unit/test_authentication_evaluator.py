@@ -863,6 +863,67 @@ async def test_identity_resolution_unavailable_wins_over_invalid_after_all_resol
     assert [resolver.calls for resolver in resolvers] == [1, 1]
 
 
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+async def test_resolver_without_identity_contributes_no_principal_or_evidence(order: str) -> None:
+    events: list[str] = []
+    definitions: list[tuple[str, object, object, Principal[object]]] = [
+        ("a", PresentedCredential("a"), _success("a", "slot-a"), Principal(id="unused")),
+        ("b", PresentedCredential("b"), _success("b", "slot-b"), Principal(id="user-1")),
+    ]
+    if order == "reverse":
+        definitions.reverse()
+    evaluator, _, _, resolvers = _evaluator(definitions, events)
+    silent = next(resolver for resolver in resolvers if resolver.name == "a")
+    silent.principal = cast("Principal[object]", NoCredentials())
+
+    principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+
+    assert principal.id == "user-1"
+    assert tuple(evidence.mechanism for evidence in context.evidence) == ("b",)
+    assert [resolver.calls for resolver in resolvers] == [1, 1]
+
+
+@pytest.mark.parametrize(("required_plan", "authenticated"), [(True, None), (False, False)])
+async def test_resolver_without_identity_alone_is_treated_as_unauthenticated(
+    required_plan: bool,  # noqa: FBT001 - pytest parametrize fixture
+    authenticated: bool | None,  # noqa: FBT001 - pytest parametrize fixture
+) -> None:
+    events: list[str] = []
+    evaluator, _, _, resolvers = _evaluator(
+        [("a", PresentedCredential("a"), _success("a", "slot-a"), Principal(id="unused"))], events
+    )
+    resolvers[0].principal = cast("Principal[object]", NoCredentials())
+
+    if required_plan:
+        with pytest.raises(NotAuthorizedException, match="Authentication required"):
+            await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    else:
+        principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        assert principal.is_authenticated is authenticated
+        assert context.evidence == ()
+
+
+@pytest.mark.parametrize(
+    ("other", "error"),
+    [(InvalidCredentials(), NotAuthorizedException), (VerificationUnavailable(), ServiceUnavailableException)],
+)
+async def test_resolver_without_identity_does_not_mask_another_failed_credential(
+    other: object, error: type[Exception]
+) -> None:
+    events: list[str] = []
+    evaluator, _, _, resolvers = _evaluator(
+        [
+            ("a", PresentedCredential("a"), _success("a", "slot-a"), Principal(id="unused")),
+            ("b", PresentedCredential("b"), other, Principal(id="user-1")),
+        ],
+        events,
+    )
+    resolvers[0].principal = cast("Principal[object]", NoCredentials())
+
+    with pytest.raises(error):
+        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+
+
 class _RaisingSlot:
     name = "slot-local"
 
