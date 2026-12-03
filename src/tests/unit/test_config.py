@@ -4,6 +4,7 @@ import ast
 from dataclasses import FrozenInstanceError, fields
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import msgspec
@@ -11,6 +12,7 @@ import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
 import litestar_security
+from litestar_security.providers.iap import GoogleIAPConfig
 from litestar_security.schema import WirePolicy
 
 _TESTS_ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +62,72 @@ def test_security_config_declares_its_fields_in_order() -> None:
         "raised_error_schema",
     )
     assert tuple(field.name for field in fields(config)) == expected_fields
+
+
+class _IAPJWKS:
+    async def select_key(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def warmup(self, *, now: object) -> None:
+        del now
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _IAPResolver:
+    async def resolve(self, _claims: object) -> None:
+        return None
+
+
+def _iap_config(jwks: object, **arguments: object) -> Any:
+    return GoogleIAPConfig(
+        audience="/projects/123/global/backendServices/456",
+        identity_resolver=cast("Any", _IAPResolver()),
+        jwks=cast("Any", jwks),
+        **cast("Any", arguments),
+    )
+
+
+def test_security_config_keeps_one_iap_config_and_freezes_a_sequence() -> None:
+    shared = _IAPJWKS()
+    separate = _IAPJWKS()
+    single = _iap_config(shared)
+    second = _iap_config(shared, name="second", header_name="X-Example-Assertion")
+    third = _iap_config(separate, name="third", header_name="X-Example-Other-Assertion")
+
+    one = litestar_security.SecurityConfig(iap=single)
+    many = litestar_security.SecurityConfig(iap=[single, second, third])
+
+    assert litestar_security.SecurityConfig().iap_configs == ()
+    assert one.iap is single
+    assert one.iap_configs == (single,)
+    assert one.jwks_providers == (shared,)
+    assert many.iap == (single, second, third)
+    assert many.iap_configs == (single, second, third)
+    assert many.jwks_providers == (shared, separate)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"header_name": "X-Example-Assertion"},
+        {"name": "second"},
+        {"name": "second", "header_name": "x-goog-iap-jwt-assertion"},
+    ],
+    ids=["duplicate-name", "duplicate-header", "duplicate-header-in-another-case"],
+)
+def test_security_config_rejects_iap_configs_sharing_a_name_or_header(second: dict[str, object]) -> None:
+    jwks = _IAPJWKS()
+
+    with pytest.raises(ImproperlyConfiguredException, match="distinct names and header names"):
+        litestar_security.SecurityConfig(iap=[_iap_config(jwks), _iap_config(jwks, **second)])
+
+
+@pytest.mark.parametrize("value", [[], (), [object()], [SimpleNamespace(name="only-a-name", header_name=None)]])
+def test_security_config_rejects_an_empty_or_malformed_iap_sequence(value: object) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="Google IAP configurations"):
+        litestar_security.SecurityConfig(iap=cast("Any", value))
 
 
 def test_raised_error_schema_is_frozen_slotted_and_hashable() -> None:

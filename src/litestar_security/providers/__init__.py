@@ -17,7 +17,14 @@ from litestar_security.providers.api_key import (
     BufferedAPIKeyUsage,
     IssuedAPIKey,
 )
-from litestar_security.providers.iap import GoogleIAPClaims, GoogleIAPConfig, GoogleIAPExternalIdentity
+from litestar_security.providers.iap import (
+    GoogleIAPAudienceResolver,
+    GoogleIAPClaims,
+    GoogleIAPConfig,
+    GoogleIAPExternalIdentity,
+    GoogleIAPRequestAudience,
+    GoogleIAPWorkforceIdentity,
+)
 from litestar_security.providers.jwks import (
     AsyncJWKSFetcher,
     CachedJWKSProvider,
@@ -117,9 +124,12 @@ __all__ = (
     "CompositeBearerConfig",
     "DiscoveryPolicy",
     "GitHubOAuthProvider",
+    "GoogleIAPAudienceResolver",
     "GoogleIAPClaims",
     "GoogleIAPConfig",
     "GoogleIAPExternalIdentity",
+    "GoogleIAPRequestAudience",
+    "GoogleIAPWorkforceIdentity",
     "HttpxJWKSFetcher",
     "InMemoryJWKSCache",
     "IssuedAPIKey",

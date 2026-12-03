@@ -151,8 +151,25 @@ def validate_header(
 
 
 def normalize_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
-    payload: Mapping[str, JSONValue], config: JWTValidationConfig, *, now: datetime
+    payload: Mapping[str, JSONValue],
+    config: JWTValidationConfig,
+    *,
+    now: datetime,
+    audiences: frozenset[str] | None = None,
 ) -> JWTClaims | InvalidCredentials:
+    """Normalize an already-parsed claim set against one pinned profile.
+
+    Args:
+        payload: The parsed claim set.
+        config: The pinned verification profile.
+        now: The verification timestamp.
+        audiences: Accepted audiences for this one token, replacing
+            ``config.audiences`` when the expected audience depends on the request.
+
+    Returns:
+        The normalized claims, or ``InvalidCredentials``.
+    """
+    accepted_audiences = config.audiences if audiences is None else audiences
     if not config.required_claims.issubset(payload):
         return _INVALID
     issuer = payload.get("iss")
@@ -165,8 +182,8 @@ def normalize_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at
         or (config.subject_required and subject is None)
     ):
         return _INVALID
-    audiences = normalize_audiences(payload.get("aud"))
-    if audiences is None or not audiences.intersection(config.audiences):
+    presented_audiences = normalize_audiences(payload.get("aud"))
+    if presented_audiences is None or not presented_audiences.intersection(accepted_audiences):
         return _INVALID
     issued_at = _numeric_date(payload.get("iat"))
     expires_at = _numeric_date(payload.get("exp"))
@@ -198,7 +215,7 @@ def normalize_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at
     return JWTClaims(
         issuer=issuer,
         subject=subject,
-        audiences=audiences,
+        audiences=presented_audiences,
         expires_at=expires_at,
         issued_at=issued_at,
         not_before=not_before,

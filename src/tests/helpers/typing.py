@@ -12,7 +12,10 @@ from litestar_security import (
     AuthenticationPolicy,
     AuthorizationPredicate,
     CurrentUser,
+    IdentityResolution,
+    IdentityResolver,
     LitestarSessionHandle,
+    NoCredentials,
     NullSessionHandle,
     Principal,
     PublicController,
@@ -29,7 +32,18 @@ from litestar_security import (
     requires_authenticated,
     requires_scope,
 )
-from litestar_security.providers import JWKSJWTVerifier, JWKSProvider, JWTClaims, JWTValidationConfig, JWTVerifier
+from litestar_security.providers import (
+    GoogleIAPAudienceResolver,
+    GoogleIAPClaims,
+    GoogleIAPConfig,
+    GoogleIAPRequestAudience,
+    GoogleIAPWorkforceIdentity,
+    JWKSJWTVerifier,
+    JWKSProvider,
+    JWTClaims,
+    JWTValidationConfig,
+    JWTVerifier,
+)
 
 if TYPE_CHECKING:
     from litestar.types import Scope
@@ -61,6 +75,31 @@ def jwks_verifier_contract(config: JWTValidationConfig, jwks: JWKSProvider) -> J
     verifier = JWKSJWTVerifier(config=config, jwks=jwks, jwks_uri="https://issuer.example/.well-known/jwks.json")
     assert_type(verifier, JWKSJWTVerifier)
     return verifier
+
+
+def iap_claims_contract(claims: GoogleIAPClaims) -> IdentityResolution[User]:
+    """Prove optional IAP identity fields are honest and a resolver may contribute no identity."""
+    assert_type(claims.subject, str | None)
+    assert_type(claims.normalized_subject, str | None)
+    assert_type(claims.iam_principal, str | None)
+    assert_type(claims.identity_source, str | None)
+    assert_type(claims.workforce_identity, GoogleIAPWorkforceIdentity | None)
+    identity = claims.iam_principal or claims.normalized_subject
+    if identity is None:
+        return NoCredentials()
+    return Principal(id=identity, user=User(id=identity))
+
+
+def iap_audience_contract(
+    resolver: IdentityResolver[GoogleIAPClaims, User], jwks: JWKSProvider
+) -> tuple[GoogleIAPConfig[User], ...]:
+    """Prove static, request-derived, and custom callable audiences type-check."""
+    request_audience: GoogleIAPAudienceResolver = GoogleIAPRequestAudience("https://api.example.com")
+    return (
+        GoogleIAPConfig(audience="backend", identity_resolver=resolver, jwks=jwks),
+        GoogleIAPConfig(audience=frozenset({"backend"}), identity_resolver=resolver, jwks=jwks),
+        GoogleIAPConfig(audience=request_audience, identity_resolver=resolver, jwks=jwks, name="second"),
+    )
 
 
 anonymous: Principal[User] = Principal[User].anonymous()

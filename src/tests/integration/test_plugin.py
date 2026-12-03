@@ -12,9 +12,25 @@ from typing import Any, ClassVar, Literal, cast
 
 import anyio.lowlevel
 import click
+import jwt
 import pytest
 from click.testing import CliRunner
-from litestar import Controller, Litestar, MediaType, Response, Router, WebSocket, asgi, get, post, route, websocket
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from litestar import (
+    Controller,
+    Litestar,
+    MediaType,
+    Request,
+    Response,
+    Router,
+    WebSocket,
+    asgi,
+    get,
+    post,
+    route,
+    websocket,
+)
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.di import NamedDependency, Provide
@@ -109,7 +125,7 @@ from litestar_security.context import AuthenticationEvidence, Principal, Securit
 from litestar_security.headers import ContentSecurityPolicy, SecurityHeadersConfig
 from litestar_security.plugin import CurrentUser
 from litestar_security.providers.api_key import APIKeyConfig
-from litestar_security.providers.iap import GoogleIAPConfig
+from litestar_security.providers.iap import GoogleIAPClaims, GoogleIAPConfig, GoogleIAPRequestAudience
 from litestar_security.providers.jwt import (
     BearerSlotSelector,
     BearerTokenSlot,
@@ -353,6 +369,151 @@ def test_chapter_seven_provider_configs_register_native_openapi_schemes() -> Non
     assert plugin.on_app_init(reused) is reused
     assert plugin.on_app_init(reused) is reused
     assert len(reused.lifespan) == 2
+
+
+_IAP_ALTERNATE_ISSUER = "https://issuer.example.com/assertions"
+_IAP_BACKEND_AUDIENCE = "/projects/123/global/backendServices/456"
+_IAP_WORKLOAD_PRINCIPAL = "principal://agents.global.org-123456.system.id.goog/resources/agent-1"
+
+
+class _SignedIAPJWKS:
+    def __init__(self) -> None:
+        private = ec.generate_private_key(ec.SECP256R1())
+        self.private_key = private.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        self.key = VerificationKey(
+            key_id="iap-key",
+            algorithm="ES256",
+            key=private.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ),
+        )
+
+    async def select_key(self, *_args: object, **_kwargs: object) -> VerificationKey:
+        return self.key
+
+    async def warmup(self, *, now: datetime) -> None:
+        del now
+
+    async def aclose(self) -> None:
+        return None
+
+    def assertion(self, **claims: object) -> str:
+        issued_at = datetime.now(timezone.utc)
+        payload: dict[str, object] = {
+            "iat": int(issued_at.timestamp()),
+            "exp": int((issued_at + timedelta(minutes=5)).timestamp()),
+        }
+        payload.update(claims)
+        return jwt.encode(payload, self.private_key, algorithm="ES256", headers={"kid": "iap-key", "typ": "JWT"})
+
+
+class _FederatedIAPResolver:
+    async def resolve(self, claims: GoogleIAPClaims) -> Principal[object] | NoCredentials:
+        identity = claims.iam_principal or claims.normalized_subject
+        return NoCredentials() if identity is None else Principal(id=identity)
+
+
+@pytest.mark.parametrize(
+    ("proxy_claims", "workload_claims", "swap_headers", "expected_status", "expected_body"),
+    [
+        ({"sub": "accounts.google.com:person-1"}, None, False, 200, {"id": "person-1", "mechanisms": ["google-iap"]}),
+        (
+            None,
+            {"iam_principal": _IAP_WORKLOAD_PRINCIPAL},
+            False,
+            200,
+            {"id": _IAP_WORKLOAD_PRINCIPAL, "mechanisms": ["workload-assertion"]},
+        ),
+        (
+            {"identity_source": "WORKLOAD_IDENTITY"},
+            {"iam_principal": _IAP_WORKLOAD_PRINCIPAL},
+            False,
+            200,
+            {"id": _IAP_WORKLOAD_PRINCIPAL, "mechanisms": ["workload-assertion"]},
+        ),
+        ({"identity_source": "WORKLOAD_IDENTITY"}, None, False, 401, None),
+        ({"sub": "accounts.google.com:person-1"}, {"iam_principal": _IAP_WORKLOAD_PRINCIPAL}, False, 401, None),
+        ({"sub": "accounts.google.com:person-1"}, None, True, 401, None),
+        (None, {"iam_principal": _IAP_WORKLOAD_PRINCIPAL}, True, 401, None),
+        ({"sub": "accounts.google.com:person-1"}, {"iam_principal": _IAP_WORKLOAD_PRINCIPAL}, True, 401, None),
+    ],
+    ids=[
+        "proxy-header-alone",
+        "workload-header-alone",
+        "proxy-header-without-identity-defers-to-workload-header",
+        "proxy-header-without-identity-alone",
+        "headers-naming-different-principals",
+        "proxy-assertion-in-workload-header",
+        "workload-assertion-in-proxy-header",
+        "both-assertions-in-the-wrong-headers",
+    ],
+)
+def test_two_iap_mechanisms_verify_their_own_header_issuer_and_audience(
+    proxy_claims: dict[str, object] | None,
+    workload_claims: dict[str, object] | None,
+    swap_headers: bool,  # noqa: FBT001 - pytest parametrize fixture
+    expected_status: int,
+    expected_body: dict[str, object] | None,
+) -> None:
+    jwks = _SignedIAPJWKS()
+    resolver = _FederatedIAPResolver()
+    config = SecurityConfig(
+        iap=[
+            GoogleIAPConfig(
+                audience=_IAP_BACKEND_AUDIENCE,
+                identity_resolver=resolver,  # type: ignore[arg-type]
+                jwks=jwks,
+                subject_required=False,
+            ),
+            GoogleIAPConfig(
+                audience=GoogleIAPRequestAudience("https://api.example.com"),
+                identity_resolver=resolver,  # type: ignore[arg-type]
+                jwks=jwks,
+                issuer=_IAP_ALTERNATE_ISSUER,
+                header_name="X-Example-Assertion",
+                name="workload-assertion",
+                subject_required=False,
+            ),
+        ]
+    )
+
+    @get("/whoami")
+    async def whoami(request: Request[Any, Any, Any]) -> dict[str, object]:
+        return {"id": request.user.id, "mechanisms": [evidence.mechanism for evidence in request.auth.evidence]}
+
+    app = Litestar(
+        route_handlers=[whoami],
+        openapi_config=OpenAPIConfig(title="Test", version="1.0"),
+        plugins=[SecurityPlugin(config)],
+    )
+    assertions: dict[str, str] = {}
+    if proxy_claims is not None:
+        assertions["proxy"] = jwks.assertion(
+            iss="https://cloud.google.com/iap", aud=_IAP_BACKEND_AUDIENCE, **proxy_claims
+        )
+    if workload_claims is not None:
+        assertions["workload"] = jwks.assertion(
+            iss=_IAP_ALTERNATE_ISSUER, aud="https://api.example.com/whoami", **workload_claims
+        )
+    header_names = {"proxy": "X-Goog-IAP-JWT-Assertion", "workload": "X-Example-Assertion"}
+    if swap_headers:
+        header_names = {"proxy": "X-Example-Assertion", "workload": "X-Goog-IAP-JWT-Assertion"}
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/whoami?session=1", headers={header_names[kind]: value for kind, value in assertions.items()}
+        )
+
+    assert response.status_code == expected_status
+    if expected_body is not None:
+        assert response.json() == expected_body
+    assert app.openapi_schema.components is not None
+    assert set(app.openapi_schema.components.security_schemes or {}) == {"GoogleIAP", "workload-assertion"}
+    assert app.openapi_schema.paths is not None
+    assert app.openapi_schema.paths["/whoami"].get.security == [{"GoogleIAP": []}, {"workload-assertion": []}]
+    assert config.jwks_providers == (jwks,)
 
 
 def _compiler_config(  # noqa: PLR0913

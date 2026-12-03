@@ -94,8 +94,13 @@ async def verify_jwks_jwt(  # noqa: PLR0913 - verification seam keeps issuer, JW
     worker_limits: WorkerLimits,
     now: datetime,
     maximum_token_bytes: int = 16_384,
+    audiences: frozenset[str] | None = None,
 ) -> AuthenticationOutcome[JWTClaims]:
-    """Route an unverified JWT to its pinned JWKS key and verify signature and claims."""
+    """Route an unverified JWT to its pinned JWKS key and verify signature and claims.
+
+    ``audiences`` replaces ``config.audiences`` for this one token, because the
+    prepared verifier is cached per key and cannot carry a per-request audience.
+    """
     if now.tzinfo is None or now.utcoffset() is None:
         return _INVALID
     normalized_now = now.astimezone(timezone.utc)
@@ -129,4 +134,4 @@ async def verify_jwks_jwt(  # noqa: PLR0913 - verification seam keeps issuer, JW
             worker_timeout=worker_limits.timeout,
         ),
     )
-    return await verifier.verify(token, now=normalized_now)
+    return await verifier.verify(token, now=normalized_now, audiences=audiences)
