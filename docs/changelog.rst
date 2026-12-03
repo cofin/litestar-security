@@ -1,6 +1,47 @@
 Changelog
 =========
 
+0.9.4
+-----
+
+Added
+~~~~~
+
+* :class:`~litestar_security.providers.iap.GoogleIAPClaims` exposes
+  ``identity_source``, ``workforce_identity``
+  (:class:`~litestar_security.providers.iap.GoogleIAPWorkforceIdentity`),
+  ``iam_principal``, and ``additional_claims``, a read-only mapping of the
+  verified top-level claims named in
+  ``GoogleIAPConfig(additional_claim_names=...)``. A malformed federated claim
+  rejects the assertion
+  (`#108 <https://github.com/cofin/litestar-security/issues/108>`__).
+* :class:`~litestar_security.providers.iap.GoogleIAPConfig` accepts ``name``,
+  an alternate ``https`` ``issuer``, ``subject_required=False``, and a callable
+  ``audience``. :class:`~litestar_security.providers.iap.GoogleIAPRequestAudience`
+  expects ``aud`` to equal a configured origin followed by the request path.
+  Each mechanism still accepts exactly one ``iss``
+  (`#109 <https://github.com/cofin/litestar-security/issues/109>`__).
+* ``SecurityConfig.iap`` accepts a sequence of ``GoogleIAPConfig`` entries with
+  distinct names and header names, and ``SecurityConfig.iap_configs`` returns
+  them in registration order
+  (`#109 <https://github.com/cofin/litestar-security/issues/109>`__).
+* An ``IdentityResolver`` may return ``NoCredentials()`` when verified claims
+  carry no identity for the application. That mechanism then contributes no
+  principal or evidence and any other presented credential decides
+  (`#109 <https://github.com/cofin/litestar-security/issues/109>`__).
+
+Changed
+~~~~~~~
+
+* ``GoogleIAPClaims.subject`` and ``GoogleIAPClaims.normalized_subject`` are
+  typed ``str | None``. They are ``None`` only when the mechanism sets
+  ``subject_required=False`` and the assertion has no ``sub``.
+* ``GoogleIAPClaims.spiffe_id`` reads ``iam_principal`` before the subject, so
+  ``is_agent_identity`` and ``is_machine_principal`` hold for assertions
+  without ``sub``
+  (`#108 <https://github.com/cofin/litestar-security/issues/108>`__).
+* ``IdentityResolution`` includes ``NoCredentials``.
+
 0.9.3
 -----
 
