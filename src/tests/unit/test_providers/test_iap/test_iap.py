@@ -1267,6 +1267,7 @@ async def test_iap_request_audience_rejects_any_other_url(
         "https://api.example.com#x",
         "https://",
         "https://api.example.com:port",
+        "https://api.example.com:",
         "https://api example.com",
         frozenset(),
         frozenset({1}),

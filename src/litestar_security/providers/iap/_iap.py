@@ -159,7 +159,7 @@ class GoogleIAPClaims:
         """Return ``True`` when the assertion represents a Google Cloud service account."""
         if self.external_identity is not None or self.hosted_domain is not None or self.email is None:
             return False
-        if self._contains_control_or_whitespace(self.email):
+        if _contains_control_or_whitespace(self.email):
             return False
         local_part, separator, domain = self.email.partition("@")
         if not local_part or separator != "@" or "@" in domain:
@@ -180,28 +180,23 @@ class GoogleIAPClaims:
         return self.is_service_account or self.is_agent_identity
 
     @staticmethod
-    def _contains_control_or_whitespace(value: str) -> bool:
-        """Return ``True`` when ``value`` contains whitespace or non-printable control characters."""
-        return any(not character.isprintable() or character.isspace() for character in value)
-
-    @classmethod
-    def _is_agent_principal_uri(cls, candidate: str) -> bool:
+    def _is_agent_principal_uri(candidate: str) -> bool:
         """Return ``True`` when ``candidate`` is a well-formed SPIFFE or Agent Identity URI."""
         if (
             not candidate.startswith(_SPIFFE_URI_PREFIXES)
             or "?" in candidate
             or "#" in candidate
-            or cls._contains_control_or_whitespace(candidate)
+            or _contains_control_or_whitespace(candidate)
         ):
             return False
         _, _, remainder = candidate.partition("://")
         authority, slash, workload_path = remainder.partition("/")
-        return not (
-            not authority
-            or authority.startswith(".")
-            or authority.endswith(".")
-            or slash != "/"
-            or any(segment in {"", ".", ".."} for segment in workload_path.split("/"))
+        return (
+            bool(authority)
+            and not authority.startswith(".")
+            and not authority.endswith(".")
+            and slash == "/"
+            and all(segment not in {"", ".", ".."} for segment in workload_path.split("/"))
         )
 
 
@@ -226,7 +221,7 @@ class GoogleIAPRequestAudience:
         if (
             not isinstance(origins, (frozenset, set))
             or not origins
-            or any(not self._valid_origin(origin) for origin in cast("frozenset[object]", origins))
+            or any(not _https_url(origin, origin_only=True) for origin in cast("frozenset[object]", origins))
         ):
             raise ImproperlyConfiguredException(detail="Google IAP request audience origins are invalid")
         object.__setattr__(self, "origins", frozenset(cast("frozenset[str]", origins)))
@@ -253,29 +248,6 @@ class GoogleIAPRequestAudience:
         if not path.startswith("/") or not is_strict_identifier(path) or "#" in path:
             return frozenset()
         return frozenset(f"{origin}{path}" for origin in cast("frozenset[str]", self.origins))
-
-    @staticmethod
-    def _valid_origin(value: object) -> bool:
-        if not isinstance(value, str) or not is_strict_identifier(value) or not value.startswith(_HTTPS_PREFIX):
-            return False
-        try:
-            parts = urlsplit(value)
-            port = parts.port
-        except ValueError:
-            return False
-        del port
-        return bool(
-            parts.hostname
-            and parts.username is None
-            and parts.password is None
-            and parts.netloc == value[len(_HTTPS_PREFIX) :]
-            and not parts.path
-            and not parts.query
-            and not parts.fragment
-            and "?" not in value
-            and "#" not in value
-            and not any(character.isspace() for character in value)
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,16 +287,14 @@ class GoogleIAPConfig(Generic[UserT]):
         """Normalize the audience and reject configurable trust downgrades."""
         audience = cast("object", self.audience)
         request_derived = callable(audience)
-        audiences = (
-            frozenset({_REQUEST_AUDIENCE_PLACEHOLDER}) if request_derived else self._normalized_audiences(audience)
-        )
+        audiences = frozenset({_REQUEST_AUDIENCE_PLACEHOLDER}) if request_derived else _strict_audiences(audience)
         claim_names = self._normalized_claim_names(self.additional_claim_names)
         resolver = cast("object", self.identity_resolver)
         jwks = cast("object", self.jwks)
         if (
             audiences is None
             or claim_names is None
-            or not self._valid_issuer(self.issuer)
+            or not _https_url(self.issuer)
             or not self._valid_header_name(self.header_name)
             or not self._valid_name(self.name)
             or self.subject_required.__class__ is not bool
@@ -364,9 +334,14 @@ class GoogleIAPConfig(Generic[UserT]):
         """
         if not callable(clock):
             raise ImproperlyConfiguredException(detail="Google IAP clock must be callable")
-        slot = _GoogleIAPSlot(header_name=self.header_name, name=self.name)
+        slot = _GoogleIAPSlot(header=self.header_name.lower().encode("ascii"), name=self.name)
         authenticator = _GoogleIAPAuthenticator(
-            config=self, validation=self._validation, clock=clock, name=self.name, slot=self.name
+            config=self,
+            validation=self._validation,
+            clock=clock,
+            name=self.name,
+            slot=self.name,
+            claim_names=tuple(sorted(self.additional_claim_names)),
         )
         return slot, AuthenticationMechanism(
             authenticator=authenticator,
@@ -395,43 +370,6 @@ class GoogleIAPConfig(Generic[UserT]):
         return isinstance(value, str) and is_strict_identifier(value)
 
     @staticmethod
-    def _valid_issuer(value: object) -> bool:
-        if value == _IAP_ISSUER:
-            return True
-        if not isinstance(value, str) or not is_strict_identifier(value) or not value.startswith(_HTTPS_PREFIX):
-            return False
-        try:
-            parts = urlsplit(value)
-            port = parts.port
-        except ValueError:
-            return False
-        del port
-        return bool(
-            parts.hostname
-            and parts.username is None
-            and parts.password is None
-            and not parts.query
-            and not parts.fragment
-            and "?" not in value
-            and "#" not in value
-            and not any(character.isspace() for character in value)
-        )
-
-    @staticmethod
-    def _normalized_audiences(value: object) -> frozenset[str] | None:
-        audiences = frozenset({value}) if isinstance(value, str) else value
-        if (
-            not isinstance(audiences, (frozenset, set))
-            or not audiences
-            or any(
-                not isinstance(item, str) or not item.strip() or item == _REQUEST_AUDIENCE_PLACEHOLDER
-                for item in cast("frozenset[object]", audiences)
-            )
-        ):
-            return None
-        return frozenset(cast("frozenset[str]", audiences))
-
-    @staticmethod
     def _normalized_claim_names(value: object) -> frozenset[str] | None:
         if not isinstance(value, (frozenset, set, tuple, list)):
             return None
@@ -445,12 +383,11 @@ class GoogleIAPConfig(Generic[UserT]):
 
 @dataclass(slots=True)
 class _GoogleIAPSlot:
-    header_name: str
-    name: str = _IAP_MECHANISM_NAME
+    header: bytes
+    name: str
 
     def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> CredentialExtraction[str]:
-        expected = self.header_name.lower().encode("ascii")
-        values = tuple(value for name, value in connection.scope["headers"] if name.lower() == expected)
+        values = tuple(value for name, value in connection.scope["headers"] if name.lower() == self.header)
         if not values:
             return NoCredentials()
         if len(values) != 1 or not values[0] or len(values[0]) > _MAXIMUM_ASSERTION_BYTES:
@@ -466,8 +403,9 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
     config: GoogleIAPConfig[UserT]
     validation: JWTValidationConfig
     clock: Callable[[], datetime] = field(repr=False)
-    name: str = _IAP_MECHANISM_NAME
-    slot: str = _IAP_MECHANISM_NAME
+    name: str
+    slot: str
+    claim_names: tuple[str, ...]
     participates_by_default: bool = True
     _verifiers: DynamicVerifierCache[PyJWTVerifier] = field(
         default_factory=DynamicVerifierCache[PyJWTVerifier], init=False, repr=False, compare=False
@@ -483,7 +421,7 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
                 resolved_audience: object = audience_resolver(connection)
             except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
                 return VerificationUnavailable()
-            audiences = self._resolved_audiences(resolved_audience)
+            audiences = _strict_audiences(resolved_audience)
             if audiences is None:
                 return InvalidCredentials()
         outcome = await verify_jwks_jwt(
@@ -504,7 +442,6 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
         claims = outcome.claims
         if claims.expires_at - claims.issued_at > _MAXIMUM_ASSERTION_LIFETIME + (self.config.clock_skew * 2):
             return InvalidCredentials()
-        subject = claims.subject
         email = self._optional_claim(claims, "email")
         authorized_party = self._optional_claim(claims, "azp")
         hosted_domain = self._optional_claim(claims, "hd")
@@ -514,8 +451,7 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
         iam_principal = self._bounded_text(claims.raw.get("iam_principal"))
         workforce_identity = self._workforce_identity(claims.raw.get("workforce_identity"))
         if (
-            (subject is None and self.config.subject_required)
-            or email is False
+            email is False
             or authorized_party is False
             or hosted_domain is False
             or google is None
@@ -526,12 +462,10 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
         ):
             return InvalidCredentials()
         access_levels, device_id = google
-        additional_claims = {
-            name: claims.raw[name] for name in sorted(self.config.additional_claim_names) if name in claims.raw
-        }
+        additional_claims = {name: claims.raw[name] for name in self.claim_names if name in claims.raw}
         return Authenticated(
             claims=GoogleIAPClaims(
-                subject=subject,
+                subject=claims.subject,
                 email=cast("str | None", email),
                 authorized_party=cast("str | None", authorized_party),
                 hosted_domain=cast("str | None", hosted_domain),
@@ -554,20 +488,6 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
         )
 
     @staticmethod
-    def _resolved_audiences(value: object) -> frozenset[str] | None:
-        audiences = frozenset({value}) if isinstance(value, str) else value
-        if (
-            not isinstance(audiences, (frozenset, set))
-            or not audiences
-            or any(
-                not isinstance(item, str) or not is_strict_identifier(item) or item == _REQUEST_AUDIENCE_PLACEHOLDER
-                for item in cast("frozenset[object]", audiences)
-            )
-        ):
-            return None
-        return frozenset(cast("frozenset[str]", audiences))
-
-    @staticmethod
     def _bounded_text(value: object) -> str | Literal[False] | None:
         if value is None:
             return None
@@ -575,7 +495,7 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
             not isinstance(value, str)
             or not value
             or len(value) > _MAXIMUM_SIGN_IN_ATTRIBUTE_LENGTH
-            or any(not character.isprintable() or character.isspace() for character in value)
+            or _contains_control_or_whitespace(value)
         ):
             return False
         return value
@@ -667,7 +587,7 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
             email_verified=typed_email_verified,
             sign_in_provider=cast("str | None", provider),
             tenant=cast("str | None", tenant),
-            sign_in_attributes=FrozenDict(dict(cast("Mapping[str, str]", attributes))),
+            sign_in_attributes=FrozenDict(cast("Mapping[str, str]", attributes)),
         )
 
     @staticmethod
@@ -678,3 +598,52 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
         if not isinstance(value, str) or not value:
             return False
         return value
+
+
+def _contains_control_or_whitespace(value: str) -> bool:
+    """Return ``True`` when ``value`` contains whitespace or non-printable control characters."""
+    return any(not character.isprintable() or character.isspace() for character in value)
+
+
+def _https_url(value: object, *, origin_only: bool = False) -> bool:
+    """Return ``True`` for an ``https`` URL with a host and no userinfo, query, or fragment.
+
+    ``origin_only`` also requires a bare ``https://host[:port]`` with no path
+    and no empty port.
+    """
+    if (
+        not isinstance(value, str)
+        or not is_strict_identifier(value)
+        or not value.startswith(_HTTPS_PREFIX)
+        or "?" in value
+        or "#" in value
+        or any(character.isspace() for character in value)
+    ):
+        return False
+    try:
+        parts = urlsplit(value)
+        has_port = parts.port is not None
+    except ValueError:
+        return False
+    remainder = value[len(_HTTPS_PREFIX) :]
+    return (
+        bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and (not origin_only or (parts.netloc == remainder and (has_port or not remainder.endswith(":"))))
+    )
+
+
+def _strict_audiences(value: object) -> frozenset[str] | None:
+    """Return one audience or a set of audiences as a frozen set, or ``None`` when malformed."""
+    audiences = frozenset({value}) if isinstance(value, str) else value
+    if (
+        not isinstance(audiences, (frozenset, set))
+        or not audiences
+        or any(
+            not isinstance(item, str) or not is_strict_identifier(item) or item == _REQUEST_AUDIENCE_PLACEHOLDER
+            for item in cast("frozenset[object]", audiences)
+        )
+    ):
+        return None
+    return frozenset(cast("frozenset[str]", audiences))

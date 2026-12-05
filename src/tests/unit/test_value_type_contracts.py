@@ -22,20 +22,28 @@ runtime mutation and slot enforcement verify both ``FrozenInstanceError`` and
 ``AttributeError`` paths alongside the class-level sweep.
 """
 
+import copy
 import dataclasses
 import importlib
+import json
+import pickle
 from dataclasses import FrozenInstanceError
+from typing import TYPE_CHECKING
 
 import msgspec
 import pytest
 
 import litestar_security
 from litestar_security import Principal, any_of, authentication
+from litestar_security._internal import FrozenDict
 from litestar_security.accounts import LifecycleAccepted, PasswordPolicy
 from litestar_security.headers import SecurityHeadersConfig
 from litestar_security.schema import WirePolicy
 from litestar_security.websocket import WebSocketSecurityConfig
 from litestar_security.workers import BlockingIntegration
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 MODULES: tuple[str, ...] = (
     "litestar_security",
@@ -242,3 +250,46 @@ def test_private_runtime_names_are_not_exported() -> None:
     for name in PRIVATE_RUNTIME_NAMES:
         assert not hasattr(litestar_security, name), f"litestar_security leaks {name}"
         assert name not in authentication.__all__, f"litestar_security.authentication exports {name}"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda mapping: mapping.__setitem__("b", 2),
+        lambda mapping: mapping.__delitem__("a"),
+        lambda mapping: mapping.__ior__({"b": 2}),
+        lambda mapping: mapping.clear(),
+        lambda mapping: mapping.pop("a"),
+        lambda mapping: mapping.popitem(),
+        lambda mapping: mapping.setdefault("b", 2),
+        lambda mapping: mapping.update(b=2),
+    ],
+    ids=["setitem", "delitem", "ior", "clear", "pop", "popitem", "setdefault", "update"],
+)
+def test_frozen_dict_rejects_every_mutating_method(mutate: "Callable[[FrozenDict[str, int]], object]") -> None:
+    mapping = FrozenDict({"a": 1})
+
+    with pytest.raises(TypeError, match="immutable"):
+        mutate(mapping)
+
+    assert mapping == {"a": 1}
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [copy.copy, copy.deepcopy, lambda mapping: pickle.loads(pickle.dumps(mapping))],  # noqa: S301 - round-trips a value built in this test
+    ids=["copy", "deepcopy", "pickle"],
+)
+def test_frozen_dict_copies_stay_frozen_and_serialize_as_objects(
+    duplicate: "Callable[[FrozenDict[str, int]], FrozenDict[str, int]]",
+) -> None:
+    source = {"a": 1}
+    mapping = FrozenDict(source)
+    source["b"] = 2
+
+    copied = duplicate(mapping)
+
+    assert type(copied) is FrozenDict
+    assert copied == {"a": 1}
+    assert json.loads(json.dumps(copied)) == {"a": 1}
+    assert msgspec.json.decode(msgspec.json.encode(copied)) == {"a": 1}

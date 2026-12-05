@@ -449,7 +449,7 @@ class BackendEvent:
 
     def __post_init__(self) -> None:
         """Freeze copied diagnostic details."""
-        object.__setattr__(self, "details", FrozenDict(dict(self.details)))
+        object.__setattr__(self, "details", FrozenDict(self.details))
 
 
 @dataclass(slots=True)
@@ -1177,7 +1177,7 @@ class InMemorySecurityBackend:
     @property
     def call_counts(self) -> Mapping[str, int]:
         """Return an immutable copy of operation counts."""
-        return FrozenDict(dict(self._call_counts))
+        return FrozenDict(self._call_counts)
 
     @property
     def events(self) -> tuple[BackendEvent, ...]:
@@ -3065,7 +3065,7 @@ async def _assert_retained_provider_tokens(store: OAuthAccountStore, account_id:
     stored = await store.get_tokens(provider_account_id, now=_DEFAULT_NOW)
     if stored is None:
         return
-    if not _same_provider_tokens(stored.tokens, retained) or stored.reference.expires_at is not None:
+    if stored.tokens != retained or stored.reference.expires_at is not None:
         raise AssertionError(
             "OAuthAccountStore retained token round-trip invariant: get_tokens must return the linked tokens, "
             "including an absent expiry"
@@ -3081,7 +3081,7 @@ async def _assert_retained_provider_tokens(store: OAuthAccountStore, account_id:
             "OAuthAccountStore.replace_tokens compare-and-swap invariant: the observed version must be replaced"
         )
     current = await store.get_tokens(provider_account_id, now=_DEFAULT_NOW)
-    if current is None or not _same_provider_tokens(current.tokens, rotated) or current.reference.version == observed:
+    if current is None or current.tokens != rotated or current.reference.version == observed:
         raise AssertionError(
             "OAuthAccountStore retained token round-trip invariant: a replacement must be returned under a new version"
         )
@@ -3098,20 +3098,6 @@ async def _assert_retained_provider_tokens(store: OAuthAccountStore, account_id:
         or await store.get_tokens(provider_account_id, now=_DEFAULT_NOW) is not None
     ):
         raise AssertionError("OAuthAccountStore.discard_tokens version invariant: the current version must discard")
-
-
-def _same_provider_tokens(left: ProviderTokenSet, right: ProviderTokenSet) -> bool:
-    """Compare two token sets by value, including their secrets."""
-
-    def secret(value: SecretStr | None) -> str | None:
-        return value.get_secret_value() if value is not None else None
-
-    return (
-        left.access_token.get_secret_value() == right.access_token.get_secret_value()
-        and secret(left.refresh_token) == secret(right.refresh_token)
-        and secret(left.id_token) == secret(right.id_token)
-        and (left.token_type, left.scopes, left.expires_at) == (right.token_type, right.scopes, right.expires_at)
-    )
 
 
 async def assert_rate_limiter_conformance(

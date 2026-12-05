@@ -21,6 +21,10 @@ class FrozenDict(dict[_KT, _VT]):
     Exposed mappings use this instead of ``MappingProxyType``, which ``json``,
     ``msgspec``, and Litestar's serializers reject, so an application can
     persist or return a library value as-is.
+
+    The mutating methods raise ``TypeError`` to catch accidental changes. It is
+    still a ``dict``, so a caller that deliberately goes through the base class
+    (``dict.__setitem__(mapping, key, value)``) can change it.
     """
 
     __slots__ = ()

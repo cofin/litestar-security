@@ -374,9 +374,9 @@ class SecurityConfig(Generic[UserT]):
         """Return every configured Google IAP mechanism in registration order."""
         if self.iap is None:
             return ()
-        if isinstance(self.iap, tuple):
-            return self.iap
-        return (cast("GoogleIAPConfig[UserT]", self.iap),)
+        if isinstance(self.iap, Sequence):
+            return tuple(self.iap)
+        return (self.iap,)
 
     def wire_policy(self) -> WirePolicy:
         """Return the wire convention every generated route body is built with.
@@ -402,19 +402,21 @@ class SecurityConfig(Generic[UserT]):
 
     @staticmethod
     def _iap_configs(value: object) -> object:
-        if value is None or isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-            return value
-        entries = tuple(cast("Sequence[object]", value))
-        names = [getattr(entry, "name", None) for entry in entries]
-        headers = [getattr(entry, "header_name", None) for entry in entries]
+        if value is None:
+            return None
+        from litestar_security.providers.iap import GoogleIAPConfig  # noqa: PLC0415 - the IAP tree loads only when configured
+
+        if isinstance(value, GoogleIAPConfig):
+            return cast("object", value)
+        entries = tuple(cast("Sequence[object]", value)) if isinstance(value, (list, tuple)) else ()
+        configs: list[GoogleIAPConfig[Any]] = [entry for entry in entries if isinstance(entry, GoogleIAPConfig)]
         if (
             not entries
-            or any(not isinstance(name, str) for name in names)
-            or any(not isinstance(header, str) for header in headers)
-            or len(frozenset(names)) != len(entries)
-            or len(frozenset(cast("str", header).lower() for header in headers)) != len(entries)
+            or len(configs) != len(entries)
+            or len({config.name for config in configs}) != len(entries)
+            or len({config.header_name.lower() for config in configs}) != len(entries)
         ):
-            msg = "Google IAP configurations must be non-empty with distinct names and header names"
+            msg = "Google IAP configurations must be GoogleIAPConfig values with distinct names and header names"
             raise ImproperlyConfiguredException(detail=msg)
         return entries
 

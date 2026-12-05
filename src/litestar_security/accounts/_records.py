@@ -243,7 +243,7 @@ class SecurityEvent:
 
     def __post_init__(self) -> None:
         """Freeze caller-supplied correlation fields."""
-        object.__setattr__(self, "correlation", FrozenDict(dict(self.correlation)))
+        object.__setattr__(self, "correlation", FrozenDict(self.correlation))
 
 
 @runtime_checkable

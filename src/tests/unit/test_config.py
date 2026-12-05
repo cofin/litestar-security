@@ -124,7 +124,29 @@ def test_security_config_rejects_iap_configs_sharing_a_name_or_header(second: di
         litestar_security.SecurityConfig(iap=[_iap_config(jwks), _iap_config(jwks, **second)])
 
 
-@pytest.mark.parametrize("value", [[], (), [object()], [SimpleNamespace(name="only-a-name", header_name=None)]])
+def test_security_config_reads_iap_configs_assigned_after_construction() -> None:
+    jwks = _IAPJWKS()
+    first = _iap_config(jwks)
+    second = _iap_config(jwks, name="second", header_name="X-Example-Assertion")
+    config = litestar_security.SecurityConfig()
+
+    config.iap = [first, second]
+
+    assert config.iap_configs == (first, second)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [],
+        (),
+        [object()],
+        [SimpleNamespace(name="only-a-name", header_name=None)],
+        [SimpleNamespace(name="first", header_name="X-First"), SimpleNamespace(name="second", header_name="X-Second")],
+        SimpleNamespace(name="single", header_name="X-Single"),
+        "google-iap",
+    ],
+)
 def test_security_config_rejects_an_empty_or_malformed_iap_sequence(value: object) -> None:
     with pytest.raises(ImproperlyConfiguredException, match="Google IAP configurations"):
         litestar_security.SecurityConfig(iap=cast("Any", value))

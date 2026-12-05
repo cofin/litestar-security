@@ -227,7 +227,7 @@ class RouteDocs:
         if blank:
             message = f"Generated-route tag {subject} must be a non-blank string: {', '.join(blank)}"
             raise ImproperlyConfiguredException(detail=message)
-        return FrozenDict(dict(values))
+        return FrozenDict(values)
 
 
 LOCAL_TAG_KEYS: frozenset[str] = frozenset(key for key in ROUTE_TAGS if key.startswith("local."))

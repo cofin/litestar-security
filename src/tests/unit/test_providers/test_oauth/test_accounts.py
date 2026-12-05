@@ -315,8 +315,9 @@ def test_provider_token_codec_round_trips(expires_at: datetime | None) -> None:
         b'{"access_token":"a","token_type":"Bearer","scopes":"profile","expires_at":null}',
         b'{"access_token":"a","access_token":"b","token_type":"Bearer","scopes":[],"expires_at":null}',
         b'{"access_token":"a","token_type":"Bearer","scopes":[],"expires_at":"2026-07-28T00:00:00"}',
+        b"[" * 100_000,
     ],
-    ids=["empty", "not-object", "missing-expiry-key", "scope-type", "duplicate-key", "naive-expiry"],
+    ids=["empty", "not-object", "missing-expiry-key", "scope-type", "duplicate-key", "naive-expiry", "deep-nesting"],
 )
 def test_provider_token_codec_rejects_malformed_payloads(payload: bytes) -> None:
     with pytest.raises(ValueError, match="payload"):
