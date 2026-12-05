@@ -355,7 +355,7 @@ class AuthorizationSnapshot:
         )
         object.__setattr__(self, "tenant_ids", _normalize_values(self.tenant_ids, "Tenant id"))
         object.__setattr__(self, "resources", frozenset(self.resources))
-        object.__setattr__(self, "attributes", FrozenDict(dict(self.attributes)))
+        object.__setattr__(self, "attributes", FrozenDict(self.attributes))
 
 
 @dataclass(frozen=True, slots=True)

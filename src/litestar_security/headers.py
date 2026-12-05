@@ -75,7 +75,7 @@ class ContentSecurityPolicy:
             if name not in normalized:
                 message = f"CSP nonce directive {name!r} must also be configured"
                 raise ImproperlyConfiguredException(detail=message)
-        object.__setattr__(self, "directives", FrozenDict(dict(sorted(normalized.items()))))
+        object.__setattr__(self, "directives", FrozenDict(sorted(normalized.items())))
         object.__setattr__(self, "nonce_directives", nonce_directives)
 
     @property

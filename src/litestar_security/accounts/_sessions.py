@@ -1283,7 +1283,7 @@ def _freeze_display_metadata(value: Mapping[str, str]) -> "Mapping[str, str]":
         if item_bytes > _MAXIMUM_DISPLAY_METADATA_ITEM_BYTES or total_bytes > _MAXIMUM_DISPLAY_METADATA_BYTES:
             msg = "Session display metadata must contain bounded non-blank text"
             raise ValueError(msg)
-    return FrozenDict(dict(value))
+    return FrozenDict(value)
 
 
 @dataclass(frozen=True, slots=True)
