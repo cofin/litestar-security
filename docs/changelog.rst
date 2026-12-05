@@ -1,6 +1,35 @@
 Changelog
 =========
 
+0.9.5
+-----
+
+Fixed
+~~~~~
+
+* The generated OAuth callback redirects only the failures its ``error``
+  reason codes name. Any other error raised while the callback completes, such
+  as a server fault, a throttled request, or a permission error, keeps its
+  HTTP status and headers and reaches the application's exception handlers
+  instead of redirecting with ``?error=invalid_callback``.
+* :func:`~litestar_security.providers.oauth.decode_provider_tokens` raises
+  ``ValueError`` for a deeply nested payload, as documented, instead of
+  ``RecursionError``.
+* ``SecurityConfig.iap`` rejects a value or sequence entry that is not a
+  ``GoogleIAPConfig`` at startup, and ``SecurityConfig.iap_configs`` reads a
+  list assigned after construction as separate entries.
+* :class:`~litestar_security.providers.iap.GoogleIAPRequestAudience` rejects
+  an origin with an empty port, such as ``https://api.example.com:``.
+
+Changed
+~~~~~~~
+
+* Google IAP verification prepares the assertion header name and the
+  additional claim names once at startup instead of on every request, and
+  frozen mappings are built without an intermediate copy.
+* The OAuth account store conformance check compares retained provider tokens
+  with ``==``.
+
 0.9.4
 -----
 
