@@ -1166,8 +1166,13 @@ class OAuthLifecycleService:
             session_binding=self._session_binding(request),
             now=self._now(),
         )
-        _record_callback_return_to(request, transaction.return_to)
+        self._record_return_to(request, transaction.return_to)
         return transaction
+
+    @staticmethod
+    def _record_return_to(request: Request[Any, Any, Any], return_to: str) -> None:
+        scope = cast("dict[str, Any]", request.scope)
+        scope.setdefault("state", {})[_CALLBACK_RETURN_TO_STATE_KEY] = return_to
 
     def _registration(self, provider: str) -> OAuthProviderRegistration:
         registration = self._registrations.get(provider)
@@ -1617,26 +1622,6 @@ application's exception handlers.
 """
 
 
-def _callback_redirect(destination: str, error: str | None = None) -> Redirect:
-    """Redirect the browser with ``303 See Other``, replacing any ``error`` parameter."""
-    if error is not None:
-        split = urlsplit(destination)
-        query = [(key, value) for key, value in parse_qsl(split.query, keep_blank_values=True) if key != "error"]
-        query.append(("error", error))
-        destination = urlunsplit(split._replace(query=urlencode(query)))
-    return Redirect(destination, status_code=HTTP_303_SEE_OTHER)
-
-
-def _record_callback_return_to(request: Request[Any, Any, Any], return_to: str) -> None:
-    scope = cast("dict[str, Any]", request.scope)
-    scope.setdefault("state", {})[_CALLBACK_RETURN_TO_STATE_KEY] = return_to
-
-
-def _recorded_callback_return_to(request: Request[Any, Any, Any]) -> str | None:
-    state = cast("dict[str, Any] | None", cast("dict[str, Any]", request.scope).get("state"))
-    return None if state is None else cast("str | None", state.get(_CALLBACK_RETURN_TO_STATE_KEY))
-
-
 class _OAuthController(Controller):
     path = "/oauth/{provider:str}"
     tags = (_OAUTH_PROVIDERS_TAG,)
@@ -1714,18 +1699,19 @@ class _OAuthController(Controller):
                 return_to = await oauth_service.cancel_callback(provider=provider, state=state, request=request)
                 if not redirects.enabled:
                     raise InvalidOAuthCallback
-                return _callback_redirect(return_to, "access_denied" if error == "access_denied" else "provider_error")
+                return self._redirect(return_to, "access_denied" if error == "access_denied" else "provider_error")
             return await self._complete_callback(
                 provider, code or "", state, request, oauth_service, redirect=redirects.enabled
             )
         except _CALLBACK_FAILURES as exc:
-            destination = _recorded_callback_return_to(request) or redirects.failure_redirect
+            destination = self._recorded_return_to(request) or redirects.failure_redirect
             if not redirects.enabled or destination is None:
                 raise
-            return _callback_redirect(destination, self._failure_reason(exc))
+            return self._redirect(destination, self._failure_reason(exc))
 
-    @staticmethod
+    @classmethod
     async def _complete_callback(  # noqa: PLR0913 - each trust binding stays explicit
+        cls,
         provider: str,
         code: str,
         state: str,
@@ -1738,17 +1724,32 @@ class _OAuthController(Controller):
         if isinstance(outcome, OAuthReauthenticationOutcome):
             return outcome
         if isinstance(outcome, OAuthRevalidationOutcome):
-            destination = _recorded_callback_return_to(request)
-            return _callback_redirect(destination) if redirect and destination is not None else outcome
+            destination = cls._recorded_return_to(request)
+            return cls._redirect(destination) if redirect and destination is not None else outcome
         if outcome.operation is OAuthOperation.LOGIN:
             established = await oauth_service.establish_login(outcome, request=request)
             if redirect and isinstance(established, OAuthOperationSummary):
-                return _callback_redirect(outcome.return_to)
+                return cls._redirect(outcome.return_to)
             return established
         if redirect:
-            return _callback_redirect(outcome.return_to)
+            return cls._redirect(outcome.return_to)
         detail = "Linked." if outcome.operation is OAuthOperation.LINK else "Scopes updated."
         return OAuthOperationSummary(detail=detail, provider_account_id=outcome.linked.provider_account_id)
+
+    @staticmethod
+    def _redirect(destination: str, error: str | None = None) -> Redirect:
+        """Redirect the browser with ``303 See Other``, replacing any ``error`` parameter."""
+        if error is not None:
+            split = urlsplit(destination)
+            query = [(key, value) for key, value in parse_qsl(split.query, keep_blank_values=True) if key != "error"]
+            query.append(("error", error))
+            destination = urlunsplit(split._replace(query=urlencode(query)))
+        return Redirect(destination, status_code=HTTP_303_SEE_OTHER)
+
+    @staticmethod
+    def _recorded_return_to(request: Request[Any, Any, Any]) -> str | None:
+        state = cast("dict[str, Any] | None", cast("dict[str, Any]", request.scope).get("state"))
+        return None if state is None else cast("str | None", state.get(_CALLBACK_RETURN_TO_STATE_KEY))
 
     @staticmethod
     def _failure_reason(exc: Exception) -> str:

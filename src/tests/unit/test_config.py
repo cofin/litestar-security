@@ -1,6 +1,7 @@
 """Unit tests for security and wire configuration."""
 
 import ast
+from collections import UserList
 from dataclasses import FrozenInstanceError, fields
 from importlib import import_module
 from pathlib import Path
@@ -98,6 +99,7 @@ def test_security_config_keeps_one_iap_config_and_freezes_a_sequence() -> None:
 
     one = litestar_security.SecurityConfig(iap=single)
     many = litestar_security.SecurityConfig(iap=[single, second, third])
+    custom_sequence = litestar_security.SecurityConfig(iap=UserList([single, second]))
 
     assert litestar_security.SecurityConfig().iap_configs == ()
     assert one.iap is single
@@ -106,6 +108,8 @@ def test_security_config_keeps_one_iap_config_and_freezes_a_sequence() -> None:
     assert many.iap == (single, second, third)
     assert many.iap_configs == (single, second, third)
     assert many.jwks_providers == (shared, separate)
+    assert custom_sequence.iap == (single, second)
+    assert custom_sequence.iap_configs == (single, second)
 
 
 @pytest.mark.parametrize(

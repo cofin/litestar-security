@@ -606,10 +606,11 @@ def _contains_control_or_whitespace(value: str) -> bool:
 
 
 def _https_url(value: object, *, origin_only: bool = False) -> bool:
-    """Return ``True`` for an ``https`` URL with a host and no userinfo, query, or fragment.
+    """Return ``True`` for an ``https`` URL with a canonical host and no userinfo, query, or fragment.
 
-    ``origin_only`` also requires a bare ``https://host[:port]`` with no path
-    and no empty port.
+    Hostnames must be lowercase and ports must be positive without a trailing
+    colon or leading zeros. ``origin_only`` also requires a bare
+    ``https://host[:port]`` with no path.
     """
     if (
         not isinstance(value, str)
@@ -622,16 +623,17 @@ def _https_url(value: object, *, origin_only: bool = False) -> bool:
         return False
     try:
         parts = urlsplit(value)
-        has_port = parts.port is not None
-    except ValueError:
+        port = parts.port
+    except (UnicodeError, ValueError):
         return False
-    remainder = value[len(_HTTPS_PREFIX) :]
-    return (
-        bool(parts.hostname)
-        and parts.username is None
-        and parts.password is None
-        and (not origin_only or (parts.netloc == remainder and (has_port or not remainder.endswith(":"))))
-    )
+    hostname = parts.hostname
+    if not hostname or parts.username is not None or parts.password is not None or (port is not None and port < 1):
+        return False
+    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+    canonical_netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
+    if parts.netloc != canonical_netloc:
+        return False
+    return not origin_only or value[len(_HTTPS_PREFIX) :] == canonical_netloc
 
 
 def _strict_audiences(value: object) -> frozenset[str] | None:

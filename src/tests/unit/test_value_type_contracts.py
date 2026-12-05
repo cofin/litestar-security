@@ -255,16 +255,19 @@ def test_private_runtime_names_are_not_exported() -> None:
 @pytest.mark.parametrize(
     "mutate",
     [
+        lambda mapping: mapping.__init__({"b": 2}),
         lambda mapping: mapping.__setitem__("b", 2),
         lambda mapping: mapping.__delitem__("a"),
         lambda mapping: mapping.__ior__({"b": 2}),
+        lambda mapping: setattr(mapping, "_initialized", False),
+        lambda mapping: delattr(mapping, "_initialized"),
         lambda mapping: mapping.clear(),
         lambda mapping: mapping.pop("a"),
         lambda mapping: mapping.popitem(),
         lambda mapping: mapping.setdefault("b", 2),
         lambda mapping: mapping.update(b=2),
     ],
-    ids=["setitem", "delitem", "ior", "clear", "pop", "popitem", "setdefault", "update"],
+    ids=["init", "setitem", "delitem", "ior", "setattr", "delattr", "clear", "pop", "popitem", "setdefault", "update"],
 )
 def test_frozen_dict_rejects_every_mutating_method(mutate: "Callable[[FrozenDict[str, int]], object]") -> None:
     mapping = FrozenDict({"a": 1})
@@ -273,6 +276,15 @@ def test_frozen_dict_rejects_every_mutating_method(mutate: "Callable[[FrozenDict
         mutate(mapping)
 
     assert mapping == {"a": 1}
+
+
+def test_empty_frozen_dict_rejects_reinitialization() -> None:
+    mapping: FrozenDict[str, int] = FrozenDict()
+
+    with pytest.raises(TypeError, match="immutable"):
+        mapping.__init__({"a": 1})
+
+    assert mapping == {}
 
 
 @pytest.mark.parametrize(

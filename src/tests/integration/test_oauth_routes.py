@@ -1781,6 +1781,41 @@ async def test_callback_failures_outside_the_reason_table_keep_their_http_status
     assert "location" not in response.headers
 
 
+@pytest.mark.parametrize(
+    ("exception", "status", "retry_after"),
+    [(InternalServerException(), 500, None), (TooManyRequestsException(headers={"Retry-After": "45"}), 429, "45")],
+    ids=["internal-server-error", "too-many-requests"],
+)
+async def test_establish_login_failures_outside_the_reason_table_do_not_redirect_after_consume(
+    exception: Exception, status: int, retry_after: str | None
+) -> None:
+    provider = oauth_fake_provider()
+    base_service = lifecycle_service(provider=provider, return_to=frozenset({"/", RETURN_TO}))
+
+    class FailingEstablishService(RouteService):
+        async def begin(self, **kwargs: Any) -> Any:
+            return await base_service.begin(**kwargs)
+
+        async def complete_callback(self, **kwargs: Any) -> Any:
+            return await base_service.complete_callback(**kwargs)
+
+        async def establish_login(self, _outcome: object, *, request: object) -> object:
+            del request
+            raise exception
+
+    app = redirecting_callback_app(provider, service=cast("Any", FailingEstablishService()), failure_redirect="/login")
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        state = await begin_login(client)
+        response = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
+
+    assert response.status_code == status, response.text
+    assert response.headers.get("retry-after") == retry_after
+    assert "location" not in response.headers
+
+
 @pytest.mark.parametrize("empty", ["code", "state"])
 async def test_empty_code_or_state_callback_classifies_as_unauthorized(empty: str) -> None:
     provider = oauth_fake_provider()
