@@ -128,13 +128,22 @@ A failure redirects to ``return_to`` with an ``error`` query parameter:
 * ``account_conflict``: the provider identity is linked to another account.
 * ``account_error``: the account operation was refused.
 * ``unavailable``: transaction or local-session storage is unavailable.
-* ``invalid_callback``: the callback did not match a pending transaction.
+* ``invalid_callback``: the callback did not match a pending transaction, or
+  the local sign-in was rejected.
+
+Any other error raised while the callback completes, such as a server fault or
+a throttled request, is not redirected. It keeps its HTTP status and reaches
+the application's exception handlers.
 
 When the failing callback's transaction cannot be resolved, for example a
 missing, forged, or replayed ``state``, the browser goes to
 ``failure_redirect`` instead.
 Without ``failure_redirect`` those failures answer with the classified JSON
 error. Pass ``callback_redirect=False`` to answer every callback with JSON.
+
+Redirecting a failure or a revalidation to ``return_to`` relies on
+``OAuthLifecycleService`` consuming the transaction. With a custom
+``OAuthLifecycle`` those cases go to ``failure_redirect`` or answer with JSON.
 
 Custom controllers that call ``OAuthLifecycleService.complete_callback()``
 directly are unaffected: it still returns the presentation-neutral outcome and

@@ -702,7 +702,13 @@ class OAuthLifecycle(Protocol):
     async def complete_callback(
         self, *, provider: str, code: str, state: str, request: Request[Any, Any, Any]
     ) -> OAuthCallbackOutcome | OAuthReauthenticationOutcome | OAuthRevalidationOutcome:
-        """Consume a callback and commit provider-account state without presentation adaptation."""
+        """Consume a callback and commit provider-account state without presentation adaptation.
+
+        The generated callback route redirects a failure or a revalidation to
+        the transaction's ``return_to`` only when
+        :class:`OAuthLifecycleService` consumed the transaction. With another
+        implementation those cases use ``failure_redirect`` or answer with JSON.
+        """
         ...  # pragma: no cover
 
     async def cancel_callback(self, *, provider: str, state: str, request: Request[Any, Any, Any]) -> str:
@@ -1411,7 +1417,7 @@ class OAuthConfig:
         if callback_redirect_value.__class__ is not bool:
             message = "OAuth callback redirect flag is invalid"
             raise ImproperlyConfiguredException(detail=message)
-        if failure_redirect is not None and not _same_site_path(failure_redirect):
+        if failure_redirect is not None and not self._same_site_path(failure_redirect):
             message = "OAuth failure redirect must be a same-site absolute path"
             raise ImproperlyConfiguredException(detail=message)
         if docs is not None and docs.__class__ is not RouteDocs:
@@ -1450,6 +1456,17 @@ class OAuthConfig:
         if cached is None:
             cached = self._route_handlers[policy] = (build_oauth_routes(self, policy),)
         return cached
+
+    @staticmethod
+    def _same_site_path(value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        return (
+            value.startswith("/")
+            and not value.startswith("//")
+            and value == value.strip()
+            and not any(character in value for character in "\\#\r\n\t")
+        )
 
 
 def build_oauth_routes(config: OAuthConfig, wire: "WirePolicy | None" = None) -> Router:
@@ -1589,22 +1606,15 @@ _CALLBACK_FAILURES = (
     OAuthProviderError,
     OAuthTransactionUnavailable,
     OAuthAccountError,
-    HTTPException,
+    NotAuthorizedException,
+    ServiceUnavailableException,
 )
-"""Failures the generated callback turns into an ``?error=`` redirect."""
+"""Failures the generated callback turns into an ``?error=`` redirect.
 
-
-def _callback_failure_reason(exc: Exception) -> str:
-    """Name a callback failure with a fixed, secret-free reason code."""
-    if isinstance(exc, AccountLinkError):
-        return "account_conflict"
-    if isinstance(exc, OAuthAccountError):
-        return "account_error"
-    if isinstance(exc, OAuthProviderError):
-        return "provider_error"
-    if isinstance(exc, (OAuthTransactionUnavailable, ServiceUnavailableException)):
-        return "unavailable"
-    return "invalid_callback"
+Only the failures the reason codes name are listed. Any other error, such as a
+server fault or a throttled request, keeps its own HTTP status and reaches the
+application's exception handlers.
+"""
 
 
 def _callback_redirect(destination: str, error: str | None = None) -> Redirect:
@@ -1625,17 +1635,6 @@ def _record_callback_return_to(request: Request[Any, Any, Any], return_to: str) 
 def _recorded_callback_return_to(request: Request[Any, Any, Any]) -> str | None:
     state = cast("dict[str, Any] | None", cast("dict[str, Any]", request.scope).get("state"))
     return None if state is None else cast("str | None", state.get(_CALLBACK_RETURN_TO_STATE_KEY))
-
-
-def _same_site_path(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    return (
-        value.startswith("/")
-        and not value.startswith("//")
-        and value == value.strip()
-        and not any(character in value for character in "\\#\r\n\t")
-    )
 
 
 class _OAuthController(Controller):
@@ -1723,7 +1722,7 @@ class _OAuthController(Controller):
             destination = _recorded_callback_return_to(request) or redirects.failure_redirect
             if not redirects.enabled or destination is None:
                 raise
-            return _callback_redirect(destination, _callback_failure_reason(exc))
+            return _callback_redirect(destination, self._failure_reason(exc))
 
     @staticmethod
     async def _complete_callback(  # noqa: PLR0913 - each trust binding stays explicit
@@ -1750,6 +1749,19 @@ class _OAuthController(Controller):
             return _callback_redirect(outcome.return_to)
         detail = "Linked." if outcome.operation is OAuthOperation.LINK else "Scopes updated."
         return OAuthOperationSummary(detail=detail, provider_account_id=outcome.linked.provider_account_id)
+
+    @staticmethod
+    def _failure_reason(exc: Exception) -> str:
+        """Name a callback failure with a fixed, secret-free reason code."""
+        if isinstance(exc, AccountLinkError):
+            return "account_conflict"
+        if isinstance(exc, OAuthAccountError):
+            return "account_error"
+        if isinstance(exc, OAuthProviderError):
+            return "provider_error"
+        if isinstance(exc, (OAuthTransactionUnavailable, ServiceUnavailableException)):
+            return "unavailable"
+        return "invalid_callback"
 
     @post(
         "/revalidate",

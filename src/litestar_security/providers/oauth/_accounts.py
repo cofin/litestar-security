@@ -929,7 +929,7 @@ def decode_provider_tokens(payload: bytes) -> ProviderTokenSet:
             refresh_token=SecretStr(cast("str", refresh_token)) if refresh_token is not None else None,
             id_token=SecretStr(cast("str", id_token)) if id_token is not None else None,
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, RecursionError, TypeError, ValueError) as exc:
         message = "Provider token payload is invalid"
         raise ValueError(message) from exc
 

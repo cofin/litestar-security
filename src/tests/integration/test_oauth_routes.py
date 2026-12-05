@@ -10,7 +10,14 @@ from litestar import Litestar, Request, Response
 from litestar.config.app import AppConfig
 from litestar.datastructures import Cookie
 from litestar.di import Provide
-from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException, ServiceUnavailableException
+from litestar.exceptions import (
+    ImproperlyConfiguredException,
+    InternalServerException,
+    NotAuthorizedException,
+    PermissionDeniedException,
+    ServiceUnavailableException,
+    TooManyRequestsException,
+)
 from litestar.stores.memory import MemoryStore
 from litestar.testing import AsyncTestClient
 
@@ -1748,6 +1755,30 @@ async def test_callback_failures_redirect_with_a_fixed_reason(exception: Excepti
 
     assert response.status_code == 303, response.text
     assert response.headers["location"] == f"/login?error={reason}"
+
+
+@pytest.mark.parametrize(
+    ("exception", "status", "retry_after"),
+    [
+        (InternalServerException(), 500, None),
+        (ImproperlyConfiguredException(), 500, None),
+        (TooManyRequestsException(headers={"Retry-After": "30"}), 429, "30"),
+        (PermissionDeniedException(), 403, None),
+    ],
+)
+async def test_callback_failures_outside_the_reason_table_keep_their_http_status(
+    exception: Exception, status: int, retry_after: str | None
+) -> None:
+    app = raising_oauth_app(exception, failure_redirect="/login")
+
+    async with AsyncTestClient(app=app) as client:
+        response = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": "state"}, follow_redirects=False
+        )
+
+    assert response.status_code == status, response.text
+    assert response.headers.get("retry-after") == retry_after
+    assert "location" not in response.headers
 
 
 @pytest.mark.parametrize("empty", ["code", "state"])
