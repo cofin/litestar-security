@@ -1,6 +1,27 @@
 Changelog
 =========
 
+0.9.6
+-----
+
+Fixed
+~~~~~
+
+* ``FrozenDict`` rejects re-initialization through ``__init__`` with
+  ``TypeError`` on both populated and empty instances.
+* :class:`~litestar_security.providers.iap.GoogleIAPRequestAudience` and
+  :class:`~litestar_security.providers.iap.GoogleIAPConfig` reject non-canonical
+  HTTPS authorities, including mixed-case hostnames, port ``0``, and
+  leading-zero ports, at startup.
+* ``SecurityConfig.iap`` accepts any non-text ``Sequence`` of
+  ``GoogleIAPConfig`` entries, matching its type annotation.
+
+Changed
+~~~~~~~
+
+* Single-class callback redirect and return-destination helpers in
+  ``providers/oauth/_routes.py`` are scoped onto their owning classes.
+
 0.9.5
 -----
 

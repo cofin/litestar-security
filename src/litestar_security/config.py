@@ -408,7 +408,11 @@ class SecurityConfig(Generic[UserT]):
 
         if isinstance(value, GoogleIAPConfig):
             return cast("object", value)
-        entries = tuple(cast("Sequence[object]", value)) if isinstance(value, (list, tuple)) else ()
+        entries = (
+            tuple(cast("Sequence[object]", value))
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+            else ()
+        )
         configs: list[GoogleIAPConfig[Any]] = [entry for entry in entries if isinstance(entry, GoogleIAPConfig)]
         if (
             not entries

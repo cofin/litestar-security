@@ -1,6 +1,6 @@
 """Runtime primitives shared across the package with no first-party dependency."""
 
-from typing import NoReturn, TypeVar
+from typing import TYPE_CHECKING, NoReturn, TypeVar
 
 from typing_extensions import Self
 
@@ -22,18 +22,30 @@ class FrozenDict(dict[_KT, _VT]):
     ``msgspec``, and Litestar's serializers reject, so an application can
     persist or return a library value as-is.
 
-    The mutating methods raise ``TypeError`` to catch accidental changes. It is
-    still a ``dict``, so a caller that deliberately goes through the base class
-    (``dict.__setitem__(mapping, key, value)``) can change it.
+    Every mutating method, attribute assignment, and re-initialization via
+    ``__init__`` raises ``TypeError``. Because this remains a ``dict`` subclass
+    for serializer compatibility, calling base-class functions directly
+    (``dict.__setitem__(mapping, key, value)``) still mutates the storage.
     """
 
-    __slots__ = ()
+    __slots__ = ("_initialized",)
+
+    if not TYPE_CHECKING:
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            try:
+                object.__getattribute__(self, "_initialized")
+            except AttributeError:
+                dict.__init__(self, *args, **kwargs)
+                object.__setattr__(self, "_initialized", True)
+                return
+            self._immutable()
 
     def _immutable(self: object, *_: object, **__: object) -> NoReturn:
         msg = "This mapping is immutable"
         raise TypeError(msg)
 
-    __setitem__ = __delitem__ = __ior__ = _immutable
+    __setitem__ = __delitem__ = __ior__ = __setattr__ = __delattr__ = _immutable
     clear = pop = popitem = setdefault = update = _immutable
 
     def __reduce__(self) -> tuple[type[Self], tuple[dict[_KT, _VT]]]:
