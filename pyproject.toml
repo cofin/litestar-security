@@ -41,12 +41,10 @@ requires-python = ">=3.10"
 version = "0.10.0"
 
 [project.optional-dependencies]
-advanced-alchemy = ["advanced-alchemy>=1.11.0"]
 argon2 = ["argon2-cffi>=25.1,<26"]
 mfa = ["PyOTP>=2.10,<3"]
 oauth = []
 passkeys = ["webauthn>=3,<4"]
-sqlspec = ["sqlspec>=0.65.0"]
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-security/changelog.html"
@@ -133,7 +131,7 @@ dev = [
 ]
 docs = ["shibuya", "sphinx>=7.1.2", "sphinx-copybutton>=0.5.2", "sphinx-design>=0.5.0"]
 lint = ["codespell", "mypy", "prek", "pyright", "ruff", "slotscheck"]
-tests = ["aiosqlite", "asyncpg", "coverage[toml]", "pytest", "pytest-cov", "pytest-xdist"]
+tests = ["coverage[toml]", "pytest", "pytest-cov", "pytest-xdist"]
 
 ###########
 # Testing #
@@ -226,8 +224,9 @@ ban-relative-imports = "all"
 # proves at lint time that a bare `import litestar_security` does not load it.
 "litestar_security.testing".msg = "Runtime source must not import the test kit; import litestar_security.testing only from tests, examples, or conformance suites."
 
-# Keep storage, cache, and cloud SDKs out of core runtime source. The two
-# SQL adapter entry points may import their explicitly optional dependencies.
+# No storage, cache or cloud adapter may become a runtime dependency: this library
+# ships protocols, and an adapter belongs in the consumer. tools/check_downstream_consumer.py
+# enforces the same list against the built wheel's Requires-Dist.
 "advanced_alchemy".msg = "Adapters belong in the consumer, not in runtime source."
 "aioboto3".msg = "Adapters belong in the consumer, not in runtime source."
 "aiomysql".msg = "Adapters belong in the consumer, not in runtime source."
@@ -247,8 +246,6 @@ ban-relative-imports = "all"
 # Every value in this module is an audit event name. S105 fires on each PASSWORD_*
 # constant because the name looks credential-bearing, but the module holds no secrets.
 "src/litestar_security/accounts/_operations.py" = ["S105"]
-"src/litestar_security/accounts/advanced_alchemy.py" = ["TID251"]
-"src/litestar_security/accounts/sqlspec.py" = ["TID251"]
 # The test tree and the examples import litestar_security.testing on purpose, and
 # banned-api offers no per-key waiver: silencing that one entry means silencing
 # TID251 wholesale here, adapter roots included. That is the right trade, because

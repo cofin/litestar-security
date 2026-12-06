@@ -156,11 +156,6 @@ html_theme_options = {
                     "summary": "CSRF boundaries, static response headers, CSP nonces, and worker budgets.",
                 },
                 {
-                    "title": "SQL Account Backends",
-                    "url": "sql-backends",
-                    "summary": "Optional SQLSpec and Advanced Alchemy persistence for local accounts.",
-                },
-                {
                     "title": "Custom Stores & Testing",
                     "url": "customization",
                     "summary": "Implement persistence protocols and run backend conformance checks.",

@@ -81,20 +81,14 @@ jobs:
 
           import litestar_security
 
-          optional_modules = {
-              "litestar_security.testing",
-              "litestar_security.accounts.advanced_alchemy",
-              "litestar_security.accounts.sqlspec",
-          }
           for module in walk_packages(litestar_security.__path__, "litestar_security."):
-              if module.name not in optional_modules and not any(
+              if module.name != "litestar_security.testing" and not any(
                   part.startswith("_") for part in module.name.split(".")
               ):
                   importlib.import_module(module.name)
 
           assert files("litestar_security").joinpath("py.typed").is_file()
           assert "pytest" not in sys.modules
-          assert "sqlspec" not in sys.modules and "advanced_alchemy" not in sys.modules
           PY
           /tmp/litestar-security-wheel/bin/litestar security --version
 

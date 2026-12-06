@@ -11,7 +11,6 @@ SHELL := /bin/bash
 MAKEFLAGS += --no-print-directory
 PYTHON_VERSION ?= 3.10
 UV_SYNC_ARGS ?= --all-groups --all-extras
-UV_DOCS_ARGS ?= --isolated --locked --no-default-groups --group docs --extra argon2 --extra mfa --extra passkeys
 
 # Detect Rodete and configure index URLs for Python tools
 ifneq ($(shell grep -s -q "rodete" /etc/os-release && echo "yes"),)
@@ -155,13 +154,13 @@ pre-release:                                       ## Start a pre-release: make 
 .PHONY: docs
 docs:                                               ## Build the HTML documentation with warnings as errors
 	@echo "${INFO} Building docs... 📚"
-	@uv run $(UV_DOCS_ARGS) sphinx-build -W --keep-going -b html docs docs/_build/html
+	@uv run sphinx-build -W --keep-going -b html docs docs/_build/html
 	@echo "${OK} Docs build complete 📚"
 
 .PHONY: docs-linkcheck
 docs-linkcheck:                                     ## Validate documentation links
 	@echo "${INFO} Checking docs links... 📚"
-	@uv run $(UV_DOCS_ARGS) sphinx-build -W --keep-going -b linkcheck docs docs/_build/linkcheck
+	@uv run sphinx-build -W --keep-going -b linkcheck docs docs/_build/linkcheck
 	@echo "${OK} Docs linkcheck complete 📚"
 
 # =============================================================================

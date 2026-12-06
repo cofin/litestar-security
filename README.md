@@ -68,8 +68,6 @@ JWT and JWKS verification, OIDC token validation, Google IAP assertions, and API
 | `mfa` | `uv add "litestar-security[mfa]"` | TOTP provisioning and login challenges (`MFAService`, `MFALoginService`), recovery codes, and step-up flows |
 | `passkeys` | `uv add "litestar-security[passkeys]"` | WebAuthn passkey registration and assertion verification (`PyWebAuthnVerifier`) |
 | `oauth` | `uv add "litestar-security[oauth]"` | OAuth 2.0 and OIDC lifecycle feature marker (zero extra third-party dependencies) |
-| `sqlspec` | `uv add "litestar-security[sqlspec]"` | SQLSpec-backed local accounts, sessions, and shared connect tokens |
-| `advanced-alchemy` | `uv add "litestar-security[advanced-alchemy]"` | Advanced Alchemy-backed local accounts, sessions, and shared connect tokens |
 
 Extras compose cleanly in a single install command:
 

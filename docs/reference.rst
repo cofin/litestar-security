@@ -66,10 +66,6 @@ Local accounts
 .. automodule:: litestar_security.accounts.operations
    :members:
 
-Optional SQL persistence adapters (``litestar_security.accounts.sqlspec`` and
-``litestar_security.accounts.advanced_alchemy``) are documented in
-:doc:`sql-backends`.
-
 Testing helpers
 ---------------
 
