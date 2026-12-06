@@ -26,7 +26,7 @@ jobs:
         run: uv python install 3.14
 
       - name: Install documentation dependencies
-        run: uv sync --locked --group docs --all-extras --python 3.14
+        run: uv sync --locked --group docs --extra argon2 --extra mfa --extra passkeys --python 3.14
 
       - name: Build documentation
         run: make docs

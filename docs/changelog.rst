@@ -7,6 +7,8 @@ Changelog
 Added
 ~~~~~
 
+* Optional SQLSpec and Advanced Alchemy persistence for local accounts and
+  shared WebSocket connect tokens on SQLite and PostgreSQL.
 * Public rate-limit operation keys and an optional local access-token
   revocation lookup for token and hybrid profiles.
 * Native CSRF cookie issuance from safe public handlers and a configurable
