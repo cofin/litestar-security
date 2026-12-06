@@ -20,6 +20,7 @@ import litestar_security.accounts as accounts_module
 import litestar_security.accounts._rate_limits as rate_limits_module
 import litestar_security.accounts.controllers._local as controllers_module
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
+from litestar_security.testing import FakeClock
 from tests.fixtures.accounts import (
     AsyncOutcome,
     CollectingSink,
@@ -227,10 +228,11 @@ async def test_store_rate_limiter_denies_after_the_window_budget_and_recovers_ne
     assert (await limiter.acquire(request)).allowed
 
 
-async def test_store_rate_limiter_serializes_concurrent_single_bucket_acquires() -> None:
+async def test_store_rate_limiter_serializes_concurrent_single_bucket_acquires(clock: FakeClock) -> None:
     limiter = accounts_module.StoreRateLimiter(
         policies={"concurrent": accounts_module.RateLimitPolicy(limit=5, window=timedelta(minutes=1))},
         store=InterleavingStore(),
+        clock=clock,
     )
     request = accounts_module.RateLimitAttempt(operation="concurrent", client_key="shared")
     decisions: list[accounts_module.RateLimitDecision] = []
@@ -245,11 +247,11 @@ async def test_store_rate_limiter_serializes_concurrent_single_bucket_acquires()
     assert sum(decision.allowed for decision in decisions) == 5
 
 
-async def test_store_rate_limiter_serializes_concurrent_shared_store_acquires() -> None:
+async def test_store_rate_limiter_serializes_concurrent_shared_store_acquires(clock: FakeClock) -> None:
     store = InterleavingStore()
     policies = {"concurrent": accounts_module.RateLimitPolicy(limit=5, window=timedelta(minutes=1))}
-    first_limiter = accounts_module.StoreRateLimiter(policies=policies, store=store)
-    second_limiter = accounts_module.StoreRateLimiter(policies=policies, store=store)
+    first_limiter = accounts_module.StoreRateLimiter(policies=policies, store=store, clock=clock)
+    second_limiter = accounts_module.StoreRateLimiter(policies=policies, store=store, clock=clock)
     request = accounts_module.RateLimitAttempt(operation="concurrent", client_key="shared")
     decisions: list[accounts_module.RateLimitDecision] = []
 
@@ -367,17 +369,17 @@ async def test_store_rate_limiter_serializes_each_multi_bucket_acquire() -> None
     )
 
 
-async def test_store_rate_limiter_budgets_password_verify_by_default() -> None:
-    limiter = memory_limiter()
+async def test_store_rate_limiter_budgets_password_verify_by_default(clock: FakeClock) -> None:
+    limiter = memory_limiter(clock=clock)
     request = accounts_module.RateLimitAttempt(operation="local.password.verify", client_key="1.1.1.1")
     decisions = [await limiter.acquire(request) for _ in range(11)]
 
     assert [decision.allowed for decision in decisions] == [True] * 10 + [False]
 
 
-async def test_store_rate_limiter_fails_closed_on_an_unreadable_counter() -> None:
+async def test_store_rate_limiter_fails_closed_on_an_unreadable_counter(clock: FakeClock) -> None:
     store = MemoryStore()
-    limiter = accounts_module.StoreRateLimiter(store=store)
+    limiter = accounts_module.StoreRateLimiter(store=store, clock=clock)
     request = accounts_module.RateLimitAttempt(operation="local.login", client_key="1.1.1.1")
     await limiter.acquire(request)
     key = next(iter(store._store))  # noqa: SLF001 - assert the stored counter shape directly
@@ -387,8 +389,8 @@ async def test_store_rate_limiter_fails_closed_on_an_unreadable_counter() -> Non
         await limiter.acquire(request)
 
 
-async def test_store_rate_limiter_denies_when_either_bucket_is_exhausted() -> None:
-    limiter = memory_limiter()
+async def test_store_rate_limiter_denies_when_either_bucket_is_exhausted(clock: FakeClock) -> None:
+    limiter = memory_limiter(clock=clock)
     for _ in range(10):
         await limiter.acquire(accounts_module.RateLimitAttempt(operation="local.login", client_key="shared"))
 
