@@ -113,13 +113,13 @@ build:                                              ## Build the wheel and sourc
 	@echo "${OK} Package build complete 📦"
 
 .PHONY: release
-release:                                           ## Bump version and create release tag (bump=major|minor|patch)
+release:                                           ## Bump version and build release artifacts (bump=major|minor|patch)
 	@echo "${INFO} Preparing for release... 📦"
-	@make docs
-	@make clean
-	@make build
+	@$(MAKE) clean
 	@uv run bump-my-version bump $(bump)
 	@uv lock --upgrade-package litestar-security >/dev/null 2>&1
+	@$(MAKE) docs
+	@$(MAKE) build
 	@echo "${OK} Release complete 🎉"
 
 .PHONY: pre-release

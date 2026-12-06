@@ -1,8 +1,8 @@
 Changelog
 =========
 
-Unreleased
-----------
+0.10.0
+------
 
 Added
 ~~~~~
@@ -20,13 +20,6 @@ Fixed
 
 * WebSocket connect-token redemption deadlines no longer expire established
   connections before their issuing credentials expire.
-
-0.9.6
------
-
-Fixed
-~~~~~
-
 * ``FrozenDict`` rejects re-initialization through ``__init__`` with
   ``TypeError`` on both populated and empty instances.
 * :class:`~litestar_security.providers.iap.GoogleIAPRequestAudience` and

@@ -9,7 +9,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 ROOT = Path(__file__).parents[1]
-EXPECTED_VERSION = "0.9.6"
+EXPECTED_VERSION = "0.10.0"
 SUPPORTED_PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14")
 DIRECT_DEPENDENCIES = frozenset({
     "advanced-alchemy",
@@ -49,7 +49,7 @@ for module in walk_packages(litestar_security.__path__, "litestar_security."):
 
 assert "pytest" not in sys.modules
 assert "sqlspec" not in sys.modules and "advanced_alchemy" not in sys.modules
-assert litestar_security.__version__ == "0.9.6"
+assert litestar_security.__version__ == "0.10.0"
 assert files("litestar_security").joinpath("py.typed").is_file()
 assert StoreConformanceFactories is not None
 assert assert_security_backend_conformance is not None
@@ -68,7 +68,7 @@ async def protected(principal: NamedDependency[Principal[object]]) -> dict[str, 
 
 app = Litestar(
     route_handlers=[protected],
-    openapi_config=OpenAPIConfig(title="Release smoke", version="0.9.6"),
+    openapi_config=OpenAPIConfig(title="Release smoke", version="0.10.0"),
     plugins=[SecurityPlugin(SecurityConfig(api_key=api_key))],
 )
 with TestClient(app) as client:
