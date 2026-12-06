@@ -581,9 +581,12 @@ def test_provider_package_declares_crypto_dependency_without_duplicates() -> Non
 def test_root_import_has_no_optional_integration_dependencies() -> None:
     script = """
 import sys
+import litestar
+
+litestar_modules = set(sys.modules)
 import litestar_security
 
-for module_name in sys.modules:
+for module_name in set(sys.modules) - litestar_modules:
     if module_name.startswith("litestar_security.providers") or module_name.split(".", maxsplit=1)[0] in {
         "advanced_alchemy", "authlib", "cryptography", "jwt", "redis", "sqlalchemy", "sqlspec"
     }:

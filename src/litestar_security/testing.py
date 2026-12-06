@@ -3447,6 +3447,7 @@ def _conformance_connect_token_record(
         policy_fingerprint="f" * 64,
         issued_at=_DEFAULT_NOW,
         expires_at=expires_at if expires_at is not None else _DEFAULT_NOW + timedelta(seconds=30),
+        credential_expires_at=_DEFAULT_NOW + timedelta(hours=1),
     )
 
 

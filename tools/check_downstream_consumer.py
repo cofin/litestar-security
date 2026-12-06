@@ -1,9 +1,4 @@
-"""Build and verify the isolated downstream-consumer fixture.
-
-``FORBIDDEN_DEPENDENCIES`` mirrors the 13 adapter roots listed under
-``[tool.ruff.lint.flake8-tidy-imports.banned-api]`` in ``pyproject.toml`` in
-distribution spelling so they never enter the built wheel's ``Requires-Dist``.
-"""
+"""Build and verify the isolated downstream-consumer fixture."""
 
 import os
 import subprocess
@@ -13,7 +8,6 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 FIXTURE = ROOT / "src" / "tests" / "fixtures" / "downstream_consumer"
 FORBIDDEN_DEPENDENCIES = (
-    "advanced-alchemy",
     "aioboto3",
     "aiomysql",
     "aiosqlite",
@@ -25,8 +19,8 @@ FORBIDDEN_DEPENDENCIES = (
     "pymongo",
     "redis",
     "sqlalchemy",
-    "sqlspec",
 )
+OPTIONAL_ADAPTERS = ("advanced-alchemy", "sqlspec")
 
 
 def run(*command: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
@@ -63,11 +57,15 @@ def main() -> None:
         run(str(python), "-m", "pyright", cwd=FIXTURE, env=clean_environment)
         metadata_check = (
             "from importlib.metadata import distributions, metadata;"
+            "from packaging.requirements import Requirement;"
             "d=[x.metadata['Name'] for x in distributions() "
             "if x.metadata['Name'].lower().startswith('litestar-security')];"
             "assert d == ['litestar-security'], d;"
-            "r=metadata('litestar-security').get_all('Requires-Dist') or [];"
-            f"assert not any(x.lower().startswith({FORBIDDEN_DEPENDENCIES!r}) for x in r), r"
+            "r=[Requirement(value) for value in metadata('litestar-security').get_all('Requires-Dist') or []];"
+            f"assert not any(x.name.lower().startswith({FORBIDDEN_DEPENDENCIES!r}) for x in r), r;"
+            "assert all(str(x.marker) == 'extra == ' + chr(34) + x.name + chr(34) "
+            f"for x in r if x.name in {OPTIONAL_ADAPTERS!r}), r;"
+            f"assert not any(x.metadata['Name'].lower() in {OPTIONAL_ADAPTERS!r} for x in distributions())"
         )
         run(str(python), "-I", "-c", metadata_check, cwd=workspace, env=clean_environment)
 

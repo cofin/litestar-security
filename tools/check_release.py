@@ -11,7 +11,16 @@ from zipfile import ZipFile
 ROOT = Path(__file__).parents[1]
 EXPECTED_VERSION = "0.9.6"
 SUPPORTED_PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14")
-DIRECT_DEPENDENCIES = frozenset({"argon2-cffi", "httpx", "litestar", "pyotp", "pyjwt", "webauthn"})
+DIRECT_DEPENDENCIES = frozenset({
+    "advanced-alchemy",
+    "argon2-cffi",
+    "httpx",
+    "litestar",
+    "pyotp",
+    "pyjwt",
+    "sqlspec",
+    "webauthn",
+})
 SMOKE_SCRIPT = r"""
 import asyncio
 import importlib
@@ -33,11 +42,13 @@ from litestar_security.testing import (
     assert_security_backend_conformance,
 )
 
+optional_adapters = {"litestar_security.accounts.advanced_alchemy", "litestar_security.accounts.sqlspec"}
 for module in walk_packages(litestar_security.__path__, "litestar_security."):
-    if not any(part.startswith("_") for part in module.name.split(".")):
+    if module.name not in optional_adapters and not any(part.startswith("_") for part in module.name.split(".")):
         importlib.import_module(module.name)
 
 assert "pytest" not in sys.modules
+assert "sqlspec" not in sys.modules and "advanced_alchemy" not in sys.modules
 assert litestar_security.__version__ == "0.9.6"
 assert files("litestar_security").joinpath("py.typed").is_file()
 assert StoreConformanceFactories is not None

@@ -34,6 +34,27 @@ services, before hashing.
 What is limited
 ===============
 
+Custom controllers can use the same keys as the built-in routes. Import them
+from ``litestar_security.accounts.operations``, where
+``RATE_LIMITED_OPERATIONS`` lists the keys in ``DEFAULT_RATE_LIMIT_POLICIES``.
+For example, a custom registration handler can check the budget before any
+credential work. ``guard`` is the application's configured ``RateLimitGuard``.
+
+.. code-block:: python
+
+   from litestar_security.accounts import normalize_identifier, trusted_client_key
+   from litestar_security.accounts.operations import REGISTRATION
+
+
+   decision = await guard.check(
+       REGISTRATION,
+       client_key=trusted_client_key(request),
+       identifier=normalize_identifier(data.identifier),
+   )
+
+Proceed on ``None``. Return HTTP ``429`` with ``Retry-After`` for ``RateLimited``
+and HTTP ``503`` for ``VerificationUnavailable``.
+
 .. list-table::
    :header-rows: 1
    :widths: 40 20 40

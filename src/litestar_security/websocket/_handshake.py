@@ -8,12 +8,7 @@ if TYPE_CHECKING:
 
 from litestar_security.websocket._bindings import WebSocketHandshake
 from litestar_security.websocket._config import WebSocketSecurityConfig
-from litestar_security.websocket._internal import (
-    RESERVED_QUERY_PARAMETERS,
-    canonical_origin,
-    transport_error,
-    valid_percent_encoding,
-)
+from litestar_security.websocket._internal import RESERVED_QUERY_PARAMETERS, transport_error, valid_percent_encoding
 
 __all__ = ("extract_websocket_handshake",)
 
@@ -74,10 +69,9 @@ def _validated_request_origin(
         value = values[0].decode("ascii")
     except (AttributeError, UnicodeDecodeError):
         transport_error(config.close_codes.unauthorized, "WebSocket Origin is not trusted")
-    origin = canonical_origin(value, configuration=False, invalid_close_code=config.close_codes.unauthorized)
-    if origin not in config.allowed_origins:
+    if value not in config.allowed_origins and value not in config.allowed_native_origins:
         transport_error(config.close_codes.unauthorized, "WebSocket Origin is not trusted")
-    return origin
+    return value
 
 
 def _extract_connect_token(query_string: bytes, *, config: WebSocketSecurityConfig) -> str | None:

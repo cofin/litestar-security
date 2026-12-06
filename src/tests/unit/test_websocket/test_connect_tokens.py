@@ -16,7 +16,13 @@ import litestar_security.websocket as websocket_module
 import litestar_security.websocket._connect_tokens as connect_tokens_module
 from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
 from litestar_security.authentication import SecurityRuntimePlan
-from litestar_security.context import CredentialRestrictions, NullSessionHandle, Principal, SecurityContext
+from litestar_security.context import (
+    AuthenticationEvidence,
+    CredentialRestrictions,
+    NullSessionHandle,
+    Principal,
+    SecurityContext,
+)
 from litestar_security.websocket import (
     InMemoryWebSocketConnectTokenStore,
     IssuedWebSocketConnectToken,
@@ -60,11 +66,59 @@ def _connect_token_record(**changes: object) -> WebSocketConnectAuthorization:
         {"policy_fingerprint": ""},
         {"expires_at": _NOW},
         {"expires_at": _NOW + timedelta(minutes=3)},
+        {"credential_expires_at": _NOW + timedelta(seconds=29)},
     ],
 )
 def test_websocket_connect_token_record_rejects_invalid_storage_values(changes: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="record is invalid"):
         _connect_token_record(**changes)
+
+
+def test_legacy_connect_token_record_retains_its_redemption_deadline() -> None:
+    record = _connect_token_record()
+    assert record.credential_expires_at == record.expires_at
+
+
+@pytest.mark.parametrize("remaining", [None, timedelta(hours=1), timedelta(seconds=3)])
+async def test_websocket_connect_token_redemption_and_credential_deadlines(remaining: timedelta | None) -> None:
+    store = InMemoryWebSocketConnectTokenStore()
+    service = WebSocketConnectTokenService(store=store, clock=lambda: _NOW)
+    expiry = _NOW + remaining if remaining is not None else None
+    context = SecurityContext(
+        session=NullSessionHandle(),
+        evidence=(AuthenticationEvidence("bearer", "authorization.bearer", _NOW, expires_at=expiry),),
+    )
+    issued = await service.issue(
+        principal=Principal(id="subject-1"),
+        context=context,
+        route_name="reports.socket",
+        origin="https://trusted.example",
+        policy_fingerprint="f" * 64,
+        security_epoch=7,
+    )
+
+    assert store.records[0].credential_expires_at == expiry
+    assert issued.expires_at == _NOW + min(remaining or service.ttl, service.ttl)
+
+
+async def test_websocket_connect_token_rejects_an_expired_minting_context() -> None:
+    store = InMemoryWebSocketConnectTokenStore()
+    service = WebSocketConnectTokenService(store=store, clock=lambda: _NOW)
+    context = SecurityContext(
+        session=NullSessionHandle(),
+        evidence=(AuthenticationEvidence("bearer", "authorization.bearer", _NOW, expires_at=_NOW),),
+    )
+
+    with pytest.raises(ValueError, match="unexpired security context"):
+        await service.issue(
+            principal=Principal(id="subject-1"),
+            context=context,
+            route_name="reports.socket",
+            origin="https://trusted.example",
+            policy_fingerprint="f" * 64,
+            security_epoch=7,
+        )
+    assert store.records == ()
 
 
 def test_issued_websocket_connect_token_rejects_invalid_value_and_naive_expiry() -> None:
@@ -469,7 +523,16 @@ async def test_websocket_connect_token_epoch_mismatch_is_unauthorized_after_atom
     assert store.records == ()
 
 
-async def test_websocket_connect_token_is_consumed_before_later_binding_failure() -> None:
+@pytest.mark.parametrize(
+    ("origin", "wrong_origin", "wrong_route"),
+    [
+        ("https://trusted.example", "https://trusted.example", "other.socket"),
+        ("tauri://localhost", "capacitor://localhost", "reports.socket"),
+    ],
+)
+async def test_websocket_connect_token_is_consumed_before_later_binding_failure(
+    origin: str, wrong_origin: str, wrong_route: str
+) -> None:
     service = WebSocketConnectTokenService(
         store=InMemoryWebSocketConnectTokenStore(),
         clock=lambda: _NOW,
@@ -479,22 +542,22 @@ async def test_websocket_connect_token_is_consumed_before_later_binding_failure(
         principal=Principal(id="subject-1"),
         context=SecurityContext(session=NullSessionHandle()),
         route_name="reports.socket",
-        origin="https://trusted.example",
+        origin=origin,
         policy_fingerprint="f" * 64,
         security_epoch=7,
     )
 
     mismatch = await service.consume(
         issued.value,
-        route_name="other.socket",
-        origin="https://trusted.example",
+        route_name=wrong_route,
+        origin=wrong_origin,
         policy_fingerprint="f" * 64,
         current_security_epoch=_epoch(7),
     )
     retry = await service.consume(
         issued.value,
         route_name="reports.socket",
-        origin="https://trusted.example",
+        origin=origin,
         policy_fingerprint="f" * 64,
         current_security_epoch=_epoch(7),
     )

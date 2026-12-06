@@ -123,6 +123,7 @@ Litestar Security connects :doc:`local accounts <accounts>`, :doc:`external iden
 
    Composing Plugins <composition>
    Rate Limiting <rate-limiting>
+   SQL Account Backends <sql-backends>
    Hardening & Headers <hardening>
    Custom Stores & Testing <customization>
 

@@ -11,6 +11,7 @@ from warnings import warn
 from click import Group as ClickGroup
 from litestar import Litestar
 from litestar.config.app import AppConfig
+from litestar.config.csrf import CSRFConfig
 from litestar.controller import Controller
 from litestar.di import NamedDependency, Provide
 from litestar.enums import ScopeType
@@ -24,6 +25,7 @@ from litestar.router import Router
 from litestar.routes import BaseRoute
 from litestar.types import Scope
 
+from litestar_security._csrf import SAFE_HTTP_METHODS
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, merge_route_tags
 from litestar_security._openapi import OpenAPISchemeSet, RouteCompiler, merge_openapi_tags, prepare_openapi_config
 from litestar_security.authentication import (
@@ -49,9 +51,6 @@ CurrentUser: TypeAlias = NamedDependency[UserT]
 
 
 _RESERVED_DEPENDENCIES = ("principal", "security_context", "current_user", "websocket_connect_tokens")
-
-
-_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 _SIGNATURE_NAMESPACE: Mapping[str, object] = {
@@ -151,7 +150,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         self._configure_csrf(app_config)
         self._validate_local_session_backend(app_config, native_sessions)
 
-        runtime, middleware = self._get_runtime()
+        native_csrf = app_config.csrf_config if self.config.csrf_exempt_header_credentials else None
+        session_cookie: str | None = None
+        if native_csrf is not None and native_sessions:
+            backend = native_sessions[0][1].kwargs.get("backend")
+            session_cookie = getattr(getattr(backend, "config", None), "key", None)
+        runtime, middleware = self._get_runtime(native_csrf=native_csrf, session_cookie=session_cookie)
         self._configure_api_key_lifespan(app_config)
         openapi_config = app_config.openapi_config
         schemes: OpenAPISchemeSet | None = None
@@ -169,6 +173,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                     app_config.csrf_config.exclude_from_csrf_key if app_config.csrf_config is not None else None
                 ),
                 external_csrf=self.config.external_csrf,
+                csrf_exempt_header_credentials=self.config.csrf_exempt_header_credentials,
                 websocket_config=self.config.websocket,
                 exclude=self.config.exclude,
                 exclude_opt_key=self.config.exclude_opt_key,
@@ -225,7 +230,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if headers is not None:
             self._headers_hooks = configure_security_headers(app_config, headers, self._headers_hooks)
 
-    def _get_runtime(self) -> tuple[SecurityRuntimeConfig[UserT], DefineMiddleware]:
+    def _get_runtime(
+        self, *, native_csrf: CSRFConfig | None = None, session_cookie: str | None = None
+    ) -> tuple[SecurityRuntimeConfig[UserT], DefineMiddleware]:
         if self._runtime_config is None:
             slots = list(self.config.slots)
             mechanisms = list(self.config.mechanisms)
@@ -296,9 +303,19 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 else None
             )
             self._runtime_config = SecurityRuntimeConfig(
-                registry=registry, resource_metadata_url=resource_metadata_url, websocket=self.config.websocket
+                registry=registry,
+                resource_metadata_url=resource_metadata_url,
+                websocket=self.config.websocket,
+                native_csrf=native_csrf,
+                csrf_session_cookie=session_cookie,
             )
             self._middleware = DefineMiddleware(SecurityMiddlewareWrapper, config=self._runtime_config)
+        elif (self._runtime_config.native_csrf, self._runtime_config.csrf_session_cookie) != (
+            native_csrf,
+            session_cookie,
+        ):
+            message = "SecurityPlugin cannot share different native CSRF or session cookie configurations"
+            raise ImproperlyConfiguredException(detail=message)
         return self._runtime_config, cast("DefineMiddleware", self._middleware)
 
     def _build_configured_providers(
@@ -338,6 +355,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             store=connect_token_store,
             clock=websocket_config.clock,
             ttl=websocket_config.connect_token_ttl,
+            allowed_native_origins=websocket_config.allowed_native_origins,
         )
 
     def _configure_api_key_lifespan(self, app_config: AppConfig) -> None:
@@ -440,11 +458,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if existing is not None and self.config.external_csrf is not None:
             message = "Security configuration cannot combine native and external CSRF enforcement"
             raise ImproperlyConfiguredException(detail=message)
+        if existing is None and self.config.csrf_exempt_header_credentials:
+            message = "Header credential CSRF exemption requires native Litestar CSRF"
+            raise ImproperlyConfiguredException(detail=message)
 
     @staticmethod
     def _validate_csrf_config(config: object) -> None:
-        from litestar.config.csrf import CSRFConfig  # noqa: PLC0415 - read only when a policy asks
-
         if not isinstance(config, CSRFConfig):
             message = "Native CSRF configuration must be a Litestar CSRFConfig"
             raise ImproperlyConfiguredException(detail=message)
@@ -458,11 +477,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         except TypeError as exc:
             message = "Native CSRF safe methods must contain only safe HTTP methods"
             raise ImproperlyConfiguredException(detail=message) from exc
-        unsafe_methods = safe_methods.difference(_SAFE_HTTP_METHODS)
+        unsafe_methods = safe_methods.difference(SAFE_HTTP_METHODS)
         if unsafe_methods:
             message = "Native CSRF safe methods cannot include unsafe HTTP methods"
             raise ImproperlyConfiguredException(detail=message)
-        if safe_methods != _SAFE_HTTP_METHODS:
+        if safe_methods != SAFE_HTTP_METHODS:
             message = "Native CSRF safe methods must include GET, HEAD, and OPTIONS"
             raise ImproperlyConfiguredException(detail=message)
         if config.exclude_from_csrf_key.__class__ is not str or not config.exclude_from_csrf_key.strip():

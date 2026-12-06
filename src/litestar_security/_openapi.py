@@ -26,6 +26,7 @@ from litestar.openapi.spec import Components, Reference, SecurityRequirement, Se
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.types import Empty
 
+from litestar_security._csrf import CSRF_INTERNAL_EXCLUDE_KEY, SAFE_HTTP_METHODS
 from litestar_security._docs import converted_denial, describes_raised_denial, restated_denial
 from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, RUNTIME_PLAN_OPT_KEY, FrozenDict
 from litestar_security.authentication import (
@@ -70,6 +71,7 @@ reclassifying schema routes.
 _RESERVED_OPT_KEYS = frozenset({
     AUTH_POLICY_OPT_KEY,
     CSRF_REQUIRED_OPT_KEY,
+    CSRF_INTERNAL_EXCLUDE_KEY,
     _CSRF_COVERAGE_OPT_KEY,
     _OPENAPI_SECURITY_OPT_KEY,
     GENERATED_ROUTE_OPT_KEY,
@@ -322,6 +324,7 @@ class RouteCompiler(Generic[UserT]):
     csrf_exclude_key: str | None = None
     exclude_opt_key: str = _EXCLUDE_FROM_AUTH_OPT_KEY
     external_csrf: ExternalCSRF | None = None
+    csrf_exempt_header_credentials: bool = False
     websocket_config: WebSocketSecurityConfig = field(default_factory=WebSocketSecurityConfig)
     exclude: Sequence[str] | str | None = None
     converts_to_problem_details: bool = False
@@ -375,7 +378,7 @@ class RouteCompiler(Generic[UserT]):
             plan = self._compile_policy(
                 route, route.route_handler, self._resolve_route_policy(route, route.route_handler)
             )
-            if not self.websocket_config.allowed_origins and any(
+            if not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins) and any(
                 self.registry.get_mechanism(name).session_capable for name in plan.participant_names or ()
             ):
                 self._raise_route_error(
@@ -508,7 +511,16 @@ class RouteCompiler(Generic[UserT]):
             if any(requirement.name == name for alternative in base_plan.alternatives for requirement in alternative)
         )
         effective = derived if csrf_override is None else csrf_override
-        return self._compile_policy(route, route_handler, policy, csrf_required=effective)
+        if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie and csrf_override is not False:
+            if self.csrf_exclude_key is None or not route_handler.http_methods <= SAFE_HTTP_METHODS:
+                self._raise_route_error(
+                    route, route_handler, "Public CSRF cookie issuance requires native CSRF and a safe HTTP handler"
+                )
+            effective = True
+        plan = self._compile_policy(route, route_handler, policy, csrf_required=effective)
+        if derived and csrf_override is None and self.csrf_exempt_header_credentials:
+            return replace(plan, csrf_header_exemption=True)
+        return plan
 
     def _apply_csrf_enforcement(
         self, route: HTTPRoute, route_handler: HTTPRouteHandler, policy: AuthenticationPolicy, plan: SecurityRuntimePlan
@@ -517,14 +529,16 @@ class RouteCompiler(Generic[UserT]):
 
         Excluded routes without an explicit ``csrf_required=True`` override are left
         untouched for Litestar's native CSRF middleware without writing exclusion
-        metadata. ``public()`` routes exclude native CSRF unless they explicitly opt
-        in via ``csrf_required=True`` when establishing cookie state.
+        metadata. Public routes can opt in to native CSRF cookie issuance.
         """
         native = self.csrf_exclude_key is not None
         if isinstance(policy, ExcludePolicy) and plan.csrf_required is not True:
             return plan
         desired_exclusion = not bool(plan.csrf_required)
-        self._validate_csrf_metadata(route, route_handler, desired_exclusion=desired_exclusion)
+        native_exclusion = desired_exclusion or plan.csrf_header_exemption
+        self._validate_csrf_metadata(
+            route, route_handler, desired_exclusion=desired_exclusion, native_exclusion=native_exclusion
+        )
         enforcement = self._resolve_csrf_enforcement(route, route_handler, plan, native=native)
         compiled = replace(plan, csrf_enforcement=enforcement)
         existing_plan = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
@@ -533,14 +547,16 @@ class RouteCompiler(Generic[UserT]):
         if enforcement not in {None, "native"}:
             self._validate_external_csrf(route, route_handler, policy)
         if native:
-            if desired_exclusion:
+            if native_exclusion:
                 route_handler.opt[cast("str", self.csrf_exclude_key)] = True
             route_handler.opt[_CSRF_COVERAGE_OPT_KEY] = desired_exclusion
         return compiled
 
     def _validate_csrf_metadata(
-        self, route: HTTPRoute, route_handler: HTTPRouteHandler, *, desired_exclusion: bool
+        self, route: HTTPRoute, route_handler: HTTPRouteHandler, *, desired_exclusion: bool, native_exclusion: bool
     ) -> None:
+        if CSRF_INTERNAL_EXCLUDE_KEY in route_handler.opt:
+            self._raise_route_error(route, route_handler, "Internal CSRF exclusion metadata is reserved")
         marker = route_handler.opt.get(_CSRF_COVERAGE_OPT_KEY)
         existing = (
             route_handler.opt.get(self.csrf_exclude_key, _MISSING) if self.csrf_exclude_key is not None else _MISSING
@@ -552,8 +568,8 @@ class RouteCompiler(Generic[UserT]):
                 self._raise_route_error(route, route_handler, "Session-capable routes cannot exclude native CSRF")
         elif marker is not None and (
             marker != desired_exclusion
-            or (desired_exclusion and existing is not True)
-            or (not desired_exclusion and existing is not _MISSING)
+            or (native_exclusion and existing is not True)
+            or (not native_exclusion and existing is not _MISSING)
         ):
             self._raise_route_error(route, route_handler, "Conflicting compiled native CSRF coverage")
 

@@ -53,6 +53,40 @@ def test_websocket_config_rejects_duplicate_canonical_origins() -> None:
         WebSocketSecurityConfig(allowed_origins=["https://trusted.example", "https://trusted.example"])
 
 
+def test_websocket_config_accepts_exact_native_origins_separately() -> None:
+    native_origins = frozenset({"tauri://localhost", "capacitor://localhost", "my.app+native://app.localhost"})
+    config = WebSocketSecurityConfig(
+        allowed_origins=frozenset({"https://trusted.example"}), allowed_native_origins=native_origins
+    )
+
+    assert config.allowed_native_origins == native_origins
+    assert config.allowed_origins == frozenset({"https://trusted.example"})
+    with pytest.raises(ImproperlyConfiguredException, match="canonical HTTP"):
+        WebSocketSecurityConfig(allowed_origins=native_origins)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "null",
+        "tauri://*",
+        "tauri://localhost/path",
+        "tauri://localhost?",
+        "tauri://localhost#",
+        "tauri://user@localhost",
+        "TAURI://localhost",
+        "tauri://LOCALHOST",
+        "tauri://localhost:1",
+        "tauri://localhost.",
+        "https://localhost",
+        "file://localhost",
+    ],
+)
+def test_native_allowlist_rejects_noncanonical_origins(origin: str) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="native"):
+        WebSocketSecurityConfig(allowed_native_origins=frozenset({origin}))
+
+
 @pytest.mark.parametrize("allowed_origins", ["https://trusted.example", 1, [object()]])
 def test_websocket_config_rejects_malformed_origin_collections(allowed_origins: object) -> None:
     with pytest.raises(ImproperlyConfiguredException, match="allowed origins"):

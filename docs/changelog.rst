@@ -1,6 +1,26 @@
 Changelog
 =========
 
+Unreleased
+----------
+
+Added
+~~~~~
+
+* Optional SQLSpec and Advanced Alchemy persistence for local accounts and
+  shared WebSocket connect tokens on SQLite and PostgreSQL.
+* Public rate-limit operation keys and an optional local access-token
+  revocation lookup for token and hybrid profiles.
+* Native CSRF cookie issuance from safe public handlers and a configurable
+  exemption for requests with verified header credentials and no security cookies.
+* Explicit allowlists for native webview WebSocket origins.
+
+Fixed
+~~~~~
+
+* WebSocket connect-token redemption deadlines no longer expire established
+  connections before their issuing credentials expire.
+
 0.9.6
 -----
 

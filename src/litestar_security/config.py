@@ -247,6 +247,8 @@ class SecurityConfig(Generic[UserT]):
     mechanisms: Sequence[AuthenticationMechanism[Any, Any, UserT]] = ()
     max_openapi_combinations: int = 32
     external_csrf: ExternalCSRF | None = None
+    csrf_exempt_header_credentials: bool = field(default=False, kw_only=True)
+    """Exempt verified header authentication from derived native CSRF when security cookies are absent."""
     exclude_opt_key: str = "exclude_from_auth"
     """Name of the route ``opt`` key that excludes a route from authentication.
 
@@ -337,6 +339,9 @@ class SecurityConfig(Generic[UserT]):
         external_csrf = cast("object | None", self.external_csrf)
         if external_csrf is not None and not isinstance(external_csrf, ExternalCSRF):
             msg = "External CSRF configuration must be an ExternalCSRF assertion"
+            raise ImproperlyConfiguredException(detail=msg)
+        if cast("object", self.csrf_exempt_header_credentials).__class__ is not bool:
+            msg = "Header credential CSRF exemption must be a boolean"
             raise ImproperlyConfiguredException(detail=msg)
         headers = cast("object | None", self.headers)
         if headers is not None and not isinstance(headers, SecurityHeadersConfig):

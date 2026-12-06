@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, cast, runtime_checkable
 from unicodedata import normalize
 
 from litestar.exceptions import ImproperlyConfiguredException
@@ -37,13 +37,22 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
 
-__all__ = ("LocalAccessToken", "LocalAccessTokenIssuer", "LocalBearerIdentityResolver")
+__all__ = ("AccessTokenRevocationStore", "LocalAccessToken", "LocalAccessTokenIssuer", "LocalBearerIdentityResolver")
 
 UserT = TypeVar("UserT")
 DEFAULT_ACCESS_TOKEN_LIFETIME = timedelta(minutes=10)
 DEFAULT_LOCAL_CLIENT_ID = "local"
 _MINIMUM_ACCESS_TOKEN_LIFETIME = timedelta(seconds=30)
 _MAXIMUM_ACCESS_TOKEN_LIFETIME = timedelta(hours=1)
+
+
+@runtime_checkable
+class AccessTokenRevocationStore(Protocol):
+    """Application lookup for revocations of individual local access tokens."""
+
+    async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
+        """Report whether the validated token identifier is revoked for the subject."""
+        ...  # pragma: no cover
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +230,7 @@ class LocalBearerIdentityResolver(Generic[UserT]):
     """Resolve verified local JWT claims through exact account and epoch state."""
 
     accounts: AccountLookup[UserT] = field(repr=False)
+    revocation: AccessTokenRevocationStore | None = field(default=None, repr=False, compare=False)
     _epochs: SecurityEpochValidator = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -228,6 +238,10 @@ class LocalBearerIdentityResolver(Generic[UserT]):
         accounts_value: object = object.__getattribute__(self, "accounts")
         if not isinstance(accounts_value, AccountLookup) or not isinstance(accounts_value, SecurityEpochStore):
             msg = "Local bearer resolver accounts must implement AccountLookup and SecurityEpochStore"
+            raise ImproperlyConfiguredException(detail=msg)
+        revocation: object = object.__getattribute__(self, "revocation")
+        if revocation is not None and not isinstance(revocation, AccessTokenRevocationStore):
+            msg = "Local access-token revocation must implement AccessTokenRevocationStore"
             raise ImproperlyConfiguredException(detail=msg)
         object.__setattr__(self, "_epochs", SecurityEpochValidator(store=cast("SecurityEpochStore", accounts_value)))
 
@@ -259,7 +273,25 @@ class LocalBearerIdentityResolver(Generic[UserT]):
         epoch_result = await self._epochs.validate(claims.subject, cast("int", epoch))
         if epoch_result is not None:
             return epoch_result
+        revocation_result = await self._check_revocation(claims, subject=claims.subject)
+        if revocation_result is not None:
+            return revocation_result
         return Principal(id=account.account_id, display_name=account.display_name, user=account.user)
+
+    async def _check_revocation(
+        self, claims: JWTClaims, *, subject: str
+    ) -> InvalidCredentials | VerificationUnavailable | None:
+        if self.revocation is None:
+            return None
+        if claims.token_id is None:
+            return InvalidCredentials()
+        try:
+            revoked = await self.revocation.is_access_token_revoked(claims.token_id, subject=subject)
+        except Exception:  # noqa: BLE001 - port failures become one sanitized outcome
+            return VerificationUnavailable()
+        if revoked is False:
+            return None
+        return InvalidCredentials() if revoked is True else VerificationUnavailable()
 
 
 def validate_access_token_lifetime(value: object) -> None:

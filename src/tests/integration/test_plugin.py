@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Literal, cast
 
 import anyio.lowlevel
 import click
+import httpx
 import jwt
 import pytest
 from click.testing import CliRunner
@@ -55,7 +56,7 @@ from litestar.openapi.spec import Components, OpenAPIResponse, SecurityScheme
 from litestar.plugins import CLIPlugin, CLIPluginProtocol, InitPlugin, ReceiveRoutePlugin
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_400_BAD_REQUEST
-from litestar.testing import TestClient
+from litestar.testing import AsyncTestClient, TestClient
 from litestar.types import Empty, Receive, Scope, Send
 
 import litestar_security.accounts as accounts_module
@@ -73,6 +74,7 @@ from litestar_security._cli import register, security_group
 from litestar_security._docs import RouteDocs
 from litestar_security._dto import wire_struct
 from litestar_security.accounts import (
+    Argon2PasswordHasher,
     LifecycleAccepted,
     LocalAccount,
     LocalAuth,
@@ -87,9 +89,11 @@ from litestar_security.accounts import (
     RefreshReceiptKey,
     RefreshReceiptSealer,
     RefreshTokenCodec,
+    RegistrationCommand,
     RegistrationPolicy,
     RevokeLoginMethodOutcome,
     RevokeLoginMethodStatus,
+    SecurityEvent,
     SessionBindingConfig,
     SessionSummary,
     StepUpCredential,
@@ -139,6 +143,7 @@ from litestar_security.providers.jwt import (
 )
 from litestar_security.providers.oidc import ServiceTokenConfig
 from litestar_security.schema import RouteError, WirePolicy
+from litestar_security.testing import InMemorySecurityBackend
 from litestar_security.websocket import (
     InMemoryWebSocketConnectTokenStore,
     WebSocketConnectTokenIssuer,
@@ -541,6 +546,7 @@ def _compiler_config(  # noqa: PLR0913
                 ),
             ),
             session_capable=name in session_names,
+            header_credential=name not in session_names,
         )
         for name in names
     )
@@ -2410,6 +2416,160 @@ def test_native_csrf_coverage_marks_public_required_and_public_cookie_routes_dis
     assert marker("/public-cookie") is False
 
 
+def test_public_safe_route_issues_configured_csrf_cookie() -> None:
+    @get("/app", auth=public(issue_csrf_cookie=True))
+    async def shell() -> None:
+        return None
+
+    @post("/login", auth=public(), csrf_required=True)
+    async def login() -> None:
+        return None
+
+    app = Litestar(
+        route_handlers=[shell, login],
+        csrf_config=CSRFConfig(secret=token_hex(), cookie_name="spa-csrf", header_name="x-spa-csrf"),
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig())],
+    )
+    with TestClient(app) as client:
+        assert client.get("/app").status_code == 200
+        token = client.cookies["spa-csrf"]
+        assert client.post("/login").status_code == 403
+        assert client.post("/login", headers={"x-spa-csrf": token}).status_code == 201
+
+
+def test_public_csrf_cookie_option_requires_an_explicit_boolean() -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="must be a boolean"):
+        public(issue_csrf_cookie=cast("Any", "yes"))
+
+
+def test_session_authenticator_cannot_declare_header_credentials() -> None:
+    session = _compiler_config(names=("session",), session_names=frozenset({"session"})).mechanisms[0]
+    with pytest.raises(ImproperlyConfiguredException, match="Session-capable mechanisms"):
+        replace(session, header_credential=True)
+
+
+@pytest.mark.parametrize("cookie", [None, "native-session", "native-session-0", "csrftoken", "preferences"])
+async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presence(cookie: str | None) -> None:
+    @post("/hybrid", auth=any_of("a", "session"))
+    async def hybrid() -> None:
+        return None
+
+    @get("/hybrid", auth=any_of("a", "session"))
+    async def safe_hybrid() -> None:
+        return None
+
+    @post("/explicit", auth=any_of("a", "session"), csrf_required=True)
+    async def explicit() -> None:
+        return None
+
+    _, middleware = _native_session_backend("server", secure=False)
+    config = replace(
+        _compiler_config(names=("a", "session"), session_names=frozenset({"session"})),
+        csrf_exempt_header_credentials=True,
+    )
+    app = Litestar(
+        route_handlers=[hybrid, safe_hybrid, explicit],
+        csrf_config=CSRFConfig(secret=token_hex()),
+        middleware=[middleware] if cookie != "preferences" else [],
+        openapi_config=None,
+        plugins=[SecurityPlugin(config)],
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        assert (await client.get("/hybrid", headers={"x-auth-a": "valid"})).status_code == 200
+        assert "csrftoken" in client.cookies
+        client.cookies.clear()
+        duplicate_cookies = [("x-auth-a", "valid"), ("cookie", "one=1"), ("cookie", "two=2")]
+        assert (await client.post("/hybrid", headers=duplicate_cookies)).status_code == 403
+        client.cookies.clear()
+        assert (await client.post("/hybrid", headers={"x-auth-session": "valid"})).status_code == 403
+        assert (await client.post("/hybrid", headers={"x-auth-a": "invalid"})).status_code == 401
+        assert (await client.post("/explicit", headers={"x-auth-a": "valid"})).status_code == 403
+        client.cookies.clear()
+        if cookie is not None:
+            client.cookies.set(cookie, "present")
+        result = await client.post("/hybrid", headers={"x-auth-a": "valid"})
+        assert result.status_code == (201 if cookie in (None, "preferences") else 403)
+
+
+async def test_hybrid_bearer_csrf_exemption_respects_access_token_revocation(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    state: bool | VerificationUnavailable = False
+    lookups: list[tuple[str, str]] = []
+
+    class Revocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
+            lookups.append((jti, subject))
+            return state
+
+    @post("/hybrid", auth=any_of("session", "bearer"))
+    async def hybrid() -> None:
+        return None
+
+    accounts = InMemorySecurityBackend().accounts
+    now = datetime.now(timezone.utc)
+    password = "test-local-password"  # noqa: S105 - synthetic local account
+    registered = await accounts.register(
+        RegistrationCommand("person@example.com"),
+        await Argon2PasswordHasher().hash(password),
+        invitation_digest=None,
+        verification=None,
+        now=now,
+        event=SecurityEvent("test-registration", now, "registration", "created"),
+    )
+    assert registered.account is not None
+    binding = SessionBindingConfig(pepper=b"b" * 32, max_age=600)
+    private_key, _public_key = jwt_key_material["EdDSA"]
+    local = LocalAuth.hybrid(
+        accounts=accounts,
+        secrets=_local_auth_secrets(refresh=True),
+        binding=binding,
+        key_ring=LocalKeyRing(
+            issuer="https://local.example",
+            active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
+        ),
+        token_audience="test-api",  # noqa: S106 - public JWT audience
+        access_token_revocation=Revocations(),
+    )
+    assert local.access_token_issuer is not None
+    issued = await local.access_token_issuer.issue(registered.account)
+    assert isinstance(issued, accounts_module.LocalAccessToken)
+    headers = {"authorization": f"Bearer {issued.access_token}"}
+    _, middleware = _native_session_backend("server")
+    csrf_secret = token_hex()
+    app = Litestar(
+        route_handlers=[hybrid],
+        csrf_config=CSRFConfig(secret=csrf_secret),
+        middleware=[middleware],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(local_auth=local, csrf_exempt_header_credentials=True))],
+    )
+
+    async with AsyncTestClient(app, base_url="https://testserver") as client:
+        assert (await client.post("/hybrid", headers=headers)).status_code == 201
+        client.cookies.clear()
+        csrf_token = generate_csrf_token(csrf_secret)
+        client.cookies.set("csrftoken", csrf_token)
+        login = await client.post(
+            "/auth/login",
+            headers={"x-csrftoken": csrf_token},
+            json={"identifier": "person@example.com", "password": password},
+        )
+        assert login.status_code == 200
+        assert binding.cookie_name in client.cookies
+        del client.cookies["csrftoken"]
+        assert (await client.post("/hybrid", headers=headers)).status_code == 403
+        client.cookies.clear()
+        state = True
+        assert (await client.post("/hybrid", headers=headers)).status_code == 401
+        client.cookies.clear()
+        state = VerificationUnavailable()
+        assert (await client.post("/hybrid", headers=headers)).status_code == 503
+    assert len(lookups) == 4
+    assert set(lookups) == {(lookups[0][0], registered.account.account_id)}
+
+
 def test_http_methods_and_options_receive_distinct_compiled_plans() -> None:
     @get("/resource", auth=public())
     async def read_resource() -> None:
@@ -2762,7 +2922,17 @@ def test_csrf_required_is_rejected_outside_http_routes() -> None:
         Litestar(route_handlers=[mounted_app], openapi_config=None, plugins=[SecurityPlugin()])
 
 
-def test_session_capable_websocket_requires_trusted_origin_at_startup() -> None:
+@pytest.mark.parametrize(
+    "websocket_config",
+    [
+        WebSocketSecurityConfig(allowed_origins=frozenset({"https://app.example.com"})),
+        WebSocketSecurityConfig(allowed_native_origins=frozenset({"tauri://localhost"})),
+    ],
+    ids=["https", "native"],
+)
+def test_session_capable_websocket_requires_trusted_origin_at_startup(
+    websocket_config: WebSocketSecurityConfig,
+) -> None:
     @websocket("/socket", auth=required("session"))
     async def socket_handler(socket: WebSocket) -> None:
         del socket
@@ -2772,7 +2942,7 @@ def test_session_capable_websocket_requires_trusted_origin_at_startup() -> None:
         Litestar(route_handlers=[socket_handler], openapi_config=None, plugins=[SecurityPlugin(config)])
 
     configured = _compiler_config(names=("session",), session_names=frozenset({"session"}))
-    configured.websocket = WebSocketSecurityConfig(allowed_origins=frozenset({"https://app.example.com"}))
+    configured.websocket = websocket_config
     app = Litestar(route_handlers=[socket_handler], openapi_config=None, plugins=[SecurityPlugin(configured)])
     socket_route = next(route_value for route_value in app.routes if isinstance(route_value, WebSocketRoute))
 

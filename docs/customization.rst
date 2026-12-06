@@ -7,6 +7,9 @@ protocols needed by the selected feature, then run the matching helpers from
 provider transports are references for tests and examples, not production
 persistence.
 
+The optional :doc:`SQL account adapters <sql-backends>` implement common local
+account, session, and connect-token storage contracts on PostgreSQL and SQLite.
+
 Verify your backend
 ===================
 

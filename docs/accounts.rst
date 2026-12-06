@@ -12,6 +12,16 @@ or factor changes advance the authoritative security epoch so old sessions and
 tokens fail closed. Idempotency receipts never store or reveal a recoverable
 refresh token.
 
+Token and hybrid profiles accept ``access_token_revocation=store`` to enforce
+per-token revocations before expiry. Implement
+:class:`~litestar_security.accounts.AccessTokenRevocationStore` on an
+application store. Its async ``is_access_token_revoked(jti, *, subject)``
+method receives the verified local token identifier and account ID. Return
+``True`` to deny the token with HTTP ``401`` or ``False`` to admit it after the
+normal account and epoch checks. An unavailable lookup fails closed with
+HTTP ``503``. Applications record per-token revocations in their store and
+can expire those entries when the corresponding JWTs expire.
+
 TOTP enrollment is pending until verified. Recovery codes are reveal-once,
 peppered digests. Passkey challenges and step-up grants are short-lived,
 purpose-bound, and one-time. Removing a password, provider identity, TOTP
