@@ -11,9 +11,9 @@ from uuid import UUID
 from litestar_security.accounts._internal import aware_utc_time
 
 __all__ = (
+    "AccountColumns",
     "Connection",
     "Execute",
-    "SQLAccountColumns",
     "Tables",
     "boolean",
     "date",
@@ -75,7 +75,7 @@ def boolean(value: object) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class SQLAccountColumns:
+class AccountColumns:
     """Names of the security columns on an app-owned account table."""
 
     account_id: str = "account_id"
@@ -157,7 +157,7 @@ def _index(prefix: str, suffix: str, table: str, columns: str) -> str:
     return f"CREATE INDEX IF NOT EXISTS {identifier(prefix + suffix)} ON {table} ({columns})"
 
 
-def schema(tables: Tables, columns: SQLAccountColumns, dialect: Dialect, *, include_account: bool) -> tuple[str, ...]:
+def schema(tables: Tables, columns: AccountColumns, dialect: Dialect, *, include_account: bool) -> tuple[str, ...]:
     """Render the migrations shared by the two integrations."""
     account_id = "UUID" if columns.uuid_ids and dialect == "postgresql" else "TEXT"
     blob = "BYTEA" if dialect == "postgresql" else "BLOB"

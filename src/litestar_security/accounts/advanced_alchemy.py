@@ -11,13 +11,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from litestar_security.accounts._internal import utc_now
 from litestar_security.accounts._mfa import SecretProtector
 from litestar_security.accounts._sql.backend import Backend
-from litestar_security.accounts._sql.core import Execute, Row, SQLAccountColumns, SQLValue
+from litestar_security.accounts._sql.core import AccountColumns, Execute, Row, SQLValue
 from litestar_security.accounts._sql.storage import UserT
 
-__all__ = ("AdvancedAlchemySecurityBackend", "SQLAccountColumns", "SQLAlchemySecurityAccountMixin")
+__all__ = ("AccountColumns", "AccountMixin", "SecurityBackend")
 
 
-class SQLAlchemySecurityAccountMixin:
+class AccountMixin:
     """Provide the default security columns on an app-owned mapped user model."""
 
     account_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -29,7 +29,7 @@ class SQLAlchemySecurityAccountMixin:
     password_hash: Mapped[str | None] = mapped_column(Text)
 
 
-class AdvancedAlchemySecurityBackend(Backend[UserT]):
+class SecurityBackend(Backend[UserT]):
     """Persist local auth using an application-owned Advanced Alchemy config."""
 
     def __init__(  # noqa: PLR0913 - explicit SQL backend configuration
@@ -39,7 +39,7 @@ class AdvancedAlchemySecurityBackend(Backend[UserT]):
         table_prefix: str = "litestar_security_",
         user_table: str | None = None,
         session_table: str | None = None,
-        user_columns: SQLAccountColumns | None = None,
+        user_columns: AccountColumns | None = None,
         to_user: Callable[[Mapping[str, object]], UserT | None] | None = None,
         notification_protector: SecretProtector | None = None,
         clock: Callable[[], datetime] = utc_now,

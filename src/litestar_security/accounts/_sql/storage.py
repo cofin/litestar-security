@@ -13,9 +13,9 @@ from litestar_security.accounts._mfa import ProtectedSecret, SecretProtector
 from litestar_security.accounts._purpose_tokens import NotificationCommand, TokenIssue
 from litestar_security.accounts._records import SecurityEvent
 from litestar_security.accounts._sql.core import (
+    AccountColumns,
     Dialect,
     Execute,
-    SQLAccountColumns,
     Tables,
     date,
     identifier,
@@ -39,14 +39,14 @@ class Storage(ABC, Generic[UserT]):
         table_prefix: str = "litestar_security_",
         user_table: str | None = None,
         session_table: str | None = None,
-        user_columns: SQLAccountColumns | None = None,
+        user_columns: AccountColumns | None = None,
         to_user: Callable[[Mapping[str, object]], UserT | None] | None = None,
         notification_protector: SecretProtector | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._dialect: Dialect = dialect
         self._tables = Tables.resolve(table_prefix, user_table, session_table)
-        self._columns = user_columns or SQLAccountColumns()
+        self._columns = user_columns or AccountColumns()
         self._to_user = to_user
         self._protector = notification_protector
         self._clock = clock

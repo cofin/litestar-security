@@ -21,10 +21,10 @@ Use ``sqlspec[aiosqlite]`` with ``AiosqliteConfig`` for file-backed SQLite.
 
    from sqlspec.adapters.asyncpg import AsyncpgConfig
 
-   from litestar_security.accounts.sqlspec import SQLSpecSecurityBackend
+   from litestar_security.accounts.sqlspec import SecurityBackend
 
-   def make_backend(dsn: str) -> SQLSpecSecurityBackend[object]:
-       return SQLSpecSecurityBackend(AsyncpgConfig(connection_config={"dsn": dsn}))
+   def make_backend(dsn: str) -> SecurityBackend[object]:
+       return SecurityBackend(AsyncpgConfig(connection_config={"dsn": dsn}))
 
 Advanced Alchemy
 ----------------
@@ -40,11 +40,10 @@ the ``aiosqlite`` driver and a ``sqlite+aiosqlite:///`` connection string.
 
    from advanced_alchemy.config import SQLAlchemyAsyncConfig
 
-   from litestar_security.accounts.advanced_alchemy import AdvancedAlchemySecurityBackend
+   from litestar_security.accounts.advanced_alchemy import SecurityBackend
 
-   def make_backend(dsn: str) -> AdvancedAlchemySecurityBackend[object]:
-       config = SQLAlchemyAsyncConfig(connection_string=dsn)
-       return AdvancedAlchemySecurityBackend(config)
+   def make_backend(dsn: str) -> SecurityBackend[object]:
+       return SecurityBackend(SQLAlchemyAsyncConfig(connection_string=dsn))
 
 Use a ``postgresql+asyncpg://`` connection string for this example. Keep the
 pool or engine on the application's event loop and close it at shutdown.
@@ -85,8 +84,8 @@ Existing account tables
 -----------------------
 
 Use ``user_table`` for the account table name and ``session_table`` to rename
-the session table. Set ``SQLAccountColumns`` to map different account field
-names. When migrations already manage the account table, call
+the session table. Use ``AccountColumns`` from either adapter module to map
+different account field names. When migrations already manage the account table, call
 ``schema_statements(include_account=False)`` to generate the companion tables.
 
 The account table needs a primary key, a unique normalized login identifier,
@@ -95,7 +94,7 @@ hash. PostgreSQL native UUID keys and SQLite UUID keys stored as 32 hexadecimal
 characters use ``uuid_ids=True``. Litestar Security carries UUID account IDs as
 canonical strings. Registration generates a UUID for either key mode.
 
-``SQLAlchemySecurityAccountMixin`` supplies the default account columns for
+``AccountMixin`` supplies the default account columns for
 SQLAlchemy models with a text primary key. Supply a synchronous ``to_user``
 function when the application needs to build ``Principal.user`` from the
 account row. The configured password hash column is removed before projection.

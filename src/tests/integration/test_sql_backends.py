@@ -33,13 +33,9 @@ from litestar_security.accounts import (
     SessionBindingConfig,
     TokenPurpose,
     VerificationStatus,
+    advanced_alchemy,
+    sqlspec,
 )
-from litestar_security.accounts.advanced_alchemy import (
-    AdvancedAlchemySecurityBackend,
-    SQLAccountColumns,
-    SQLAlchemySecurityAccountMixin,
-)
-from litestar_security.accounts.sqlspec import SQLSpecSecurityBackend
 from litestar_security.context import CredentialRestrictions, ResourcePermission
 from litestar_security.testing import (
     assert_local_account_store_conformance,
@@ -76,7 +72,7 @@ async def sql_backends(request: pytest.FixtureRequest, tmp_path: Path):
         config = SQLAlchemyAsyncConfig(connection_string=url)
 
     async def make(suffix: str, clock: Callable[[], datetime] = lambda: FIXED_NOW, **options):
-        adapter = SQLSpecSecurityBackend if integration == "sqlspec" else AdvancedAlchemySecurityBackend
+        adapter = sqlspec.SecurityBackend if integration == "sqlspec" else advanced_alchemy.SecurityBackend
         backend = adapter(
             config, table_prefix=f"{prefix}{suffix}_", notification_protector=protector, clock=clock, **options
         )
@@ -198,7 +194,8 @@ async def test_persistent_local_auth_login_and_logout(sql_backends) -> None:
 
 
 async def test_configured_user_projection_and_durable_outbox(sql_backends) -> None:
-    columns = SQLAccountColumns(account_id="id", normalized_identifier="email", display_name="name", uuid_ids=True)
+    assert sqlspec.AccountColumns is advanced_alchemy.AccountColumns
+    columns = sqlspec.AccountColumns(account_id="id", normalized_identifier="email", display_name="name", uuid_ids=True)
     backend = await sql_backends(
         "mapped", user_columns=columns, to_user=lambda row: (row["name"], "password_hash" in row)
     )
@@ -258,7 +255,7 @@ async def test_alchemy_mixin_defaults_project_as_booleans(dialect: str, tmp_path
     class Base(DeclarativeBase):
         pass
 
-    class User(SQLAlchemySecurityAccountMixin, Base):
+    class User(advanced_alchemy.AccountMixin, Base):
         __tablename__ = f"test_user_{token_hex(6)}"
 
     engine = config.get_engine()
@@ -266,7 +263,7 @@ async def test_alchemy_mixin_defaults_project_as_booleans(dialect: str, tmp_path
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
             await connection.execute(insert(User).values(account_id="alice", normalized_identifier="alice@example.com"))
-        backend = AdvancedAlchemySecurityBackend(config, user_table=User.__tablename__)
+        backend = advanced_alchemy.SecurityBackend(config, user_table=User.__tablename__)
         account = await backend.get_by_id("alice")
         assert account is not None
         assert account.active is True

@@ -11,17 +11,17 @@ from sqlspec.config import AsyncDatabaseConfig
 from litestar_security.accounts._internal import utc_now
 from litestar_security.accounts._mfa import SecretProtector
 from litestar_security.accounts._sql.backend import Backend
-from litestar_security.accounts._sql.core import Execute, Row, SQLAccountColumns, SQLValue
+from litestar_security.accounts._sql.core import AccountColumns, Execute, Row, SQLValue
 from litestar_security.accounts._sql.storage import UserT
 
 if TYPE_CHECKING:
     from sqlspec.adapters.aiosqlite import AiosqliteDriver
     from sqlspec.driver import AsyncDriverAdapterBase
 
-__all__ = ("SQLAccountColumns", "SQLSpecSecurityBackend")
+__all__ = ("AccountColumns", "SecurityBackend")
 
 
-class SQLSpecSecurityBackend(Backend[UserT]):
+class SecurityBackend(Backend[UserT]):
     """Persist local auth using an application-owned SQLSpec async config."""
 
     def __init__(  # noqa: PLR0913 - explicit SQL backend configuration
@@ -31,7 +31,7 @@ class SQLSpecSecurityBackend(Backend[UserT]):
         table_prefix: str = "litestar_security_",
         user_table: str | None = None,
         session_table: str | None = None,
-        user_columns: SQLAccountColumns | None = None,
+        user_columns: AccountColumns | None = None,
         to_user: Callable[[Mapping[str, object]], UserT | None] | None = None,
         notification_protector: SecretProtector | None = None,
         clock: Callable[[], datetime] = utc_now,
