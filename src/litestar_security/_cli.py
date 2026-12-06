@@ -109,12 +109,17 @@ def routes_command(app: "Litestar") -> None:
                 if policy == "exclude" and guards
                 else (", ".join(guards) if guards else "-")
             )
+            csrf_text = (
+                f"{plan.csrf_enforcement} (header-exempt)"
+                if plan is not None and plan.csrf_enforcement and plan.csrf_header_exemption
+                else (plan.csrf_enforcement if plan is not None and plan.csrf_enforcement else "-")
+            )
             table.add_row(
                 route.path,
                 method,
                 policy,
                 "yes" if plan is not None and plan.authenticate else "no",
-                (plan.csrf_enforcement if plan is not None and plan.csrf_enforcement else "-"),
+                csrf_text,
                 guard_text,
             )
 

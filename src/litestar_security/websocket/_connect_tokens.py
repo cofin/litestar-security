@@ -22,7 +22,13 @@ from litestar.handlers import WebsocketRouteHandler
 
 from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
 from litestar_security.context import CredentialRestrictions, Principal, SecurityContext
-from litestar_security.websocket._internal import aware_utc, canonical_origin, strict_text
+from litestar_security.websocket._internal import (
+    HTTP_ORIGIN_PREFIXES,
+    aware_utc,
+    normalize_allowed_origins,
+    strict_text,
+    validate_origin,
+)
 from litestar_security.websocket._lifecycle import websocket_policy_fingerprint
 
 __all__ = (
@@ -46,11 +52,16 @@ _CONNECT_TOKEN_DOMAIN = b"litestar-security/websocket-connect-token/v1\x00"
 _CONNECT_TOKEN_COMPONENTS = 3
 _BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 _DIGEST_BYTES = sha256().digest_size
+_UNRECORDED_CREDENTIAL_EXPIRY = cast("datetime", object())
 
 
 @dataclass(frozen=True, slots=True)
 class WebSocketConnectAuthorization:
-    """Storage-safe one-time connect token binding containing no recoverable value."""
+    """Digest-only binding with separate redemption and issuing credential deadlines.
+
+    Stores persist ``credential_expires_at`` including explicit ``None`` for
+    non-expiring credentials. Omitted values retain the legacy redemption deadline.
+    """
 
     connect_token_id: str
     digest: bytes = field(repr=False, metadata={"sensitive": True})
@@ -62,11 +73,17 @@ class WebSocketConnectAuthorization:
     policy_fingerprint: str
     issued_at: datetime
     expires_at: datetime
+    credential_expires_at: datetime | None = _UNRECORDED_CREDENTIAL_EXPIRY
 
     def __post_init__(self) -> None:
         """Validate the immutable connect token binding and exclusive expiry."""
         issued_at = aware_utc(self.issued_at)
         expires_at = aware_utc(self.expires_at)
+        credential_expires_at = self.credential_expires_at
+        if credential_expires_at is _UNRECORDED_CREDENTIAL_EXPIRY:
+            credential_expires_at = expires_at
+        elif credential_expires_at is not None:
+            credential_expires_at = aware_utc(credential_expires_at)
         if (
             _decode_connect_token_segment(
                 self.connect_token_id,
@@ -80,16 +97,19 @@ class WebSocketConnectAuthorization:
             or self.security_epoch.__class__ is not int
             or self.security_epoch < 0
             or not strict_text(self.route_name)
-            or canonical_origin(self.origin, configuration=True) != self.origin
+            or not strict_text(self.origin)
             or self.restrictions.__class__ is not CredentialRestrictions
             or not strict_text(self.policy_fingerprint)
             or expires_at <= issued_at
             or expires_at - issued_at > MAXIMUM_CONNECT_TOKEN_TTL
+            or (credential_expires_at is not None and expires_at > credential_expires_at)
         ):
             message = "WebSocket connect token record is invalid"
             raise ValueError(message)
+        validate_origin(self.origin, native=not self.origin.lower().startswith(HTTP_ORIGIN_PREFIXES))
         object.__setattr__(self, "issued_at", issued_at)
         object.__setattr__(self, "expires_at", expires_at)
+        object.__setattr__(self, "credential_expires_at", credential_expires_at)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -207,6 +227,13 @@ class WebSocketConnectTokenService:
             message = "WebSocket connect tokens require an authenticated security context"
             raise ValueError(message)
         now = aware_utc(self.clock())
+        credential_expires_at = context.expires_at
+        expires_at = now + self.ttl
+        if credential_expires_at is not None:
+            if credential_expires_at <= now:
+                message = "WebSocket connect tokens require an unexpired security context"
+                raise ValueError(message)
+            expires_at = min(expires_at, credential_expires_at)
         connect_token_id = _encode_connect_token_segment(self._entropy(_CONNECT_TOKEN_ID_BYTES))
         secret = _encode_connect_token_segment(self._entropy(_CONNECT_TOKEN_SECRET_BYTES))
         selected_restrictions = restrictions if restrictions is not None else CredentialRestrictions()
@@ -220,7 +247,8 @@ class WebSocketConnectTokenService:
             restrictions=selected_restrictions,
             policy_fingerprint=policy_fingerprint,
             issued_at=now,
-            expires_at=now + self.ttl,
+            expires_at=expires_at,
+            credential_expires_at=credential_expires_at,
         )
         await self.store.create(record)
         return IssuedWebSocketConnectToken(
@@ -285,6 +313,13 @@ class WebSocketConnectTokenIssuer:
     store: WebSocketConnectTokenStore
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc), repr=False, compare=False)
     ttl: timedelta = timedelta(seconds=30)
+    allowed_native_origins: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        """Normalize and validate configured native WebSocket origins."""
+        object.__setattr__(
+            self, "allowed_native_origins", normalize_allowed_origins(self.allowed_native_origins, native=True)
+        )
 
     async def issue(  # noqa: PLR0913 - every security binding remains an explicit keyword
         self,
@@ -333,6 +368,12 @@ class WebSocketConnectTokenIssuer:
         runtime_plan_type = cast("type[object]", import_module("litestar_security.authentication").SecurityRuntimePlan)
         if not isinstance(plan, runtime_plan_type):
             message = f"WebSocket connect token route {route_name!r} has an invalid compiled security runtime plan"
+            raise ImproperlyConfiguredException(detail=message)
+        if not strict_text(origin):
+            message = "WebSocket connect token origin must be non-empty text"
+            raise ImproperlyConfiguredException(detail=message)
+        if not origin.lower().startswith(HTTP_ORIGIN_PREFIXES) and origin not in self.allowed_native_origins:
+            message = "WebSocket connect token native origin must be allowed"
             raise ImproperlyConfiguredException(detail=message)
         service = WebSocketConnectTokenService(
             store=self.store, clock=self.clock, ttl=ttl if ttl is not None else self.ttl

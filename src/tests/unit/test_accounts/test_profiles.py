@@ -644,3 +644,47 @@ async def test_local_auth_service_graph_composes_existing_services_without_handl
     services.password_reauthentication.verify.outcomes.extend((InvalidCredentials(), proof))
     assert isinstance(await services.change_token_password("account-1", password_request), InvalidCredentials)
     assert await services.change_token_password("account-1", password_request) == changed
+
+
+def test_local_auth_profiles_wire_and_validate_access_token_revocation(local_key_ring: LocalKeyRing) -> None:
+    class Revocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool:
+            del jti, subject
+            return False
+
+    revocation = Revocations()
+    audience = "local-client"
+    token_store = _structural_capabilities(*(_BASE_LOCAL_CAPABILITIES | _REFRESH_CAPABILITIES))
+    token_profile = accounts_module.LocalAuth.tokens(
+        accounts=token_store,
+        secrets=_local_auth_secrets(refresh=True),
+        key_ring=local_key_ring,
+        token_audience=audience,
+        access_token_revocation=revocation,
+    )
+    assert token_profile.bearer_resolver is not None
+    assert token_profile.bearer_resolver.revocation is revocation
+
+    hybrid_store = _structural_capabilities(*(_BASE_LOCAL_CAPABILITIES | _SESSION_CAPABILITIES | _REFRESH_CAPABILITIES))
+    hybrid_profile = accounts_module.LocalAuth.hybrid(
+        accounts=hybrid_store,
+        secrets=_local_auth_secrets(refresh=True),
+        binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32),
+        key_ring=local_key_ring,
+        token_audience=audience,
+        access_token_revocation=revocation,
+    )
+    assert hybrid_profile.bearer_resolver is not None
+    assert hybrid_profile.bearer_resolver.revocation is revocation
+
+    session_store = _structural_capabilities(*(_BASE_LOCAL_CAPABILITIES | _SESSION_CAPABILITIES))
+    with pytest.raises(ImproperlyConfiguredException, match="cannot configure access-token revocation"):
+        accounts_module.LocalAuthConfig(
+            mode=accounts_module.LocalAuthMode.SESSION,
+            accounts=session_store,
+            secrets=_local_auth_secrets(),
+            registration=accounts_module.RegistrationPolicy(mode=accounts_module.RegistrationMode.DISABLED),
+            route_prefix="/auth",
+            binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32),
+            access_token_revocation=revocation,
+        )

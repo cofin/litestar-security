@@ -52,10 +52,14 @@ class WebSocketSecurityConfig:
     close_codes: WebSocketCloseCodes = WebSocketCloseCodes()
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc), repr=False, compare=False)
     sleeper: Callable[[float], Awaitable[None]] = field(default=sleep, repr=False, compare=False)
+    allowed_native_origins: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         """Validate and freeze security-sensitive transport settings."""
         object.__setattr__(self, "allowed_origins", normalize_allowed_origins(self.allowed_origins))
+        object.__setattr__(
+            self, "allowed_native_origins", normalize_allowed_origins(self.allowed_native_origins, native=True)
+        )
         self._validate_connect_token_settings()
         self._validate_refresh_settings()
         self._validate_close_codes(self.close_codes)

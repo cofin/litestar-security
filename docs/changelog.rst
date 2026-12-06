@@ -1,12 +1,23 @@
 Changelog
 =========
 
-0.9.6
------
+0.10.0
+------
+
+Added
+~~~~~
+
+* Public rate-limit operation keys and an optional local access-token
+  revocation lookup for token and hybrid profiles.
+* Native CSRF cookie issuance from safe public handlers and a configurable
+  exemption for requests with verified header credentials and no security cookies.
+* Explicit allowlists for native webview WebSocket origins.
 
 Fixed
 ~~~~~
 
+* WebSocket connect-token redemption deadlines no longer expire established
+  connections before their issuing credentials expire.
 * ``FrozenDict`` rejects re-initialization through ``__init__`` with
   ``TypeError`` on both populated and empty instances.
 * :class:`~litestar_security.providers.iap.GoogleIAPRequestAudience` and

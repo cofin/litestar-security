@@ -5,12 +5,13 @@ from pathlib import Path
 from typing import Any, cast
 
 from click.testing import CliRunner
-from litestar import Litestar, Router, get
+from litestar import Litestar, Router, get, post
 from litestar.cli._utils import LitestarEnv
 from litestar.cli.main import litestar_group
+from litestar.config.csrf import CSRFConfig
 from litestar.openapi.spec import SecurityScheme
 
-from litestar_security import SecurityConfig, SecurityPlugin
+from litestar_security import SecurityConfig, SecurityPlugin, any_of
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationEvidence,
@@ -148,3 +149,51 @@ def test_routes_command_receives_the_application_from_the_root_cli_group() -> No
 
     assert result.exit_code == 0, result.output
     assert "/api/me" in result.output
+
+
+def test_routes_command_marks_header_exempt_csrf_routes() -> None:
+    class _SessionSlot:
+        name = "slot-session"
+
+        def extract(self, connection: Any) -> object:
+            del connection
+            return NoCredentials()
+
+    class _SessionAuth(_Authenticator):
+        name = "session"
+        slot = "slot-session"
+
+    @post("/hybrid", auth=any_of("api-key", "session"))
+    async def hybrid() -> None:
+        return None
+
+    app = Litestar(
+        route_handlers=[hybrid],
+        csrf_config=CSRFConfig(secret="s" * 32),
+        openapi_config=None,
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    slots=(_Slot(), _SessionSlot()),  # type: ignore[arg-type]
+                    mechanisms=(
+                        AuthenticationMechanism(
+                            authenticator=_Authenticator(),  # type: ignore[arg-type]
+                            resolver=_Resolver(),
+                            header_credential=True,
+                        ),
+                        AuthenticationMechanism(
+                            authenticator=_SessionAuth(),  # type: ignore[arg-type]
+                            resolver=_Resolver(),
+                            session_capable=True,
+                        ),
+                    ),
+                    csrf_exempt_header_credentials=True,
+                )
+            )
+        ],
+    )
+
+    result = _run(app, "routes")
+
+    assert result.exit_code == 0, result.output
+    assert "native (header-exempt)" in result.output

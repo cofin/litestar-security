@@ -23,7 +23,9 @@ DEFAULT_UNAUTHORIZED_CLOSE = 4403
 DEFAULT_UNAVAILABLE_CLOSE = 1013
 _ASCII_CONTROL_LIMIT = 32
 RESERVED_QUERY_PARAMETERS = frozenset({"access_token", "authorization", "bearer", "jwt", "token"})
+HTTP_ORIGIN_PREFIXES = ("http://", "https://")
 _HTTP_DEFAULT_PORTS = {"http": 80, "https": 443}
+_SPECIAL_SCHEMES = frozenset({"file", "ftp", "http", "https", "ws", "wss"})
 _MAXIMUM_HOST_LENGTH = 253
 _MAXIMUM_HOST_LABEL_LENGTH = 63
 
@@ -54,7 +56,7 @@ def duration(value: object, name: str) -> timedelta:
     return duration
 
 
-def normalize_allowed_origins(value: object) -> frozenset[str]:
+def normalize_allowed_origins(value: object, *, native: bool = False) -> frozenset[str]:
     if isinstance(value, str):
         configuration_error("WebSocket allowed origins must be a collection")
     try:
@@ -63,16 +65,18 @@ def normalize_allowed_origins(value: object) -> frozenset[str]:
         configuration_error("WebSocket allowed origins must be a collection")
     if any(origin.__class__ is not str for origin in origins):
         configuration_error("WebSocket allowed origins must contain text")
-    canonical = tuple(canonical_origin(cast("str", origin), configuration=True) for origin in origins)
-    if len(canonical) != len(set(canonical)):
+    serialized = cast("tuple[str, ...]", origins)
+    for origin in serialized:
+        validate_origin(origin, native=native)
+    if len(serialized) != len(set(serialized)):
         configuration_error("WebSocket allowed origins contain a duplicate")
-    return frozenset(canonical)
+    return frozenset(serialized)
 
 
-def invalid_origin(*, configuration: bool, close_code: int) -> NoReturn:
-    if configuration:
-        configuration_error("WebSocket allowed origins must be canonical HTTP(S) origins")
-    raise WebSocketException(code=close_code, detail="WebSocket Origin is not trusted")
+def validate_origin(value: str, *, native: bool = False) -> None:
+    if not _is_canonical_origin(value, native=native):
+        origin_kind = "native scheme://host" if native else "HTTP(S)"
+        configuration_error(f"WebSocket allowed origins must be canonical {origin_kind} origins")
 
 
 def configuration_error(detail: str) -> NoReturn:
@@ -83,15 +87,14 @@ def transport_error(code: int, detail: str) -> NoReturn:
     raise WebSocketException(code=code, detail=detail)
 
 
-def canonical_origin(value: str, *, configuration: bool, invalid_close_code: int = DEFAULT_UNAUTHORIZED_CLOSE) -> str:
+def _is_canonical_origin(value: str, *, native: bool) -> bool:
     try:
         parsed = urlsplit(value)
         port = parsed.port
     except (UnicodeError, ValueError):
-        return invalid_origin(configuration=configuration, close_code=invalid_close_code)
+        return False
     if (
         not value.isascii()
-        or parsed.scheme not in _HTTP_DEFAULT_PORTS
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
@@ -102,16 +105,18 @@ def canonical_origin(value: str, *, configuration: bool, invalid_close_code: int
         or "*" in parsed.hostname
         or "%" in parsed.hostname
     ):
-        return invalid_origin(configuration=configuration, close_code=invalid_close_code)
+        return False
+    if native:
+        if not parsed.scheme or parsed.scheme in _SPECIAL_SCHEMES or port is not None:
+            return False
+    elif parsed.scheme not in _HTTP_DEFAULT_PORTS:
+        return False
     hostname = canonical_hostname(parsed.hostname)
     if hostname is None:
-        return invalid_origin(configuration=configuration, close_code=invalid_close_code)
+        return False
     serialized_host = f"[{hostname}]" if ":" in hostname else hostname
     serialized_port = "" if port is None or port == _HTTP_DEFAULT_PORTS[parsed.scheme] else f":{port}"
-    canonical = f"{parsed.scheme}://{serialized_host}{serialized_port}"
-    if canonical != value:
-        return invalid_origin(configuration=configuration, close_code=invalid_close_code)
-    return canonical
+    return value == f"{parsed.scheme}://{serialized_host}{serialized_port}"
 
 
 def valid_percent_encoding(value: str) -> bool:
@@ -125,7 +130,10 @@ def valid_percent_encoding(value: str) -> bool:
 
 def canonical_hostname(value: str) -> str | None:
     if ":" in value:
-        return IPv6Address(value).compressed
+        try:
+            return IPv6Address(value).compressed
+        except AddressValueError:
+            return None
     try:
         return str(IPv4Address(value))
     except AddressValueError:

@@ -96,6 +96,45 @@ The ``principal`` and ``security_context`` dependencies remain typed on public
 and protected routes. ``current_user`` is the explicit narrowing dependency
 that rejects anonymous and userless service principals.
 
+CSRF for cookie-session SPAs
+----------------------------
+
+Use a safe public route on the application's origin to issue the CSRF cookie
+before the first login or other state-changing request.
+
+.. code-block:: python
+
+   from litestar import Litestar, get
+   from litestar.config.csrf import CSRFConfig
+   from litestar_security import SecurityPlugin, public
+
+
+   @get("/auth/csrf", auth=public(issue_csrf_cookie=True), status_code=204)
+   async def issue_csrf_cookie() -> None:
+       return None
+
+
+   app = Litestar(
+       route_handlers=[issue_csrf_cookie],
+       csrf_config=CSRFConfig(secret=csrf_signing_secret, cookie_secure=True, cookie_samesite="lax"),
+       plugins=[SecurityPlugin(security_config)],
+   )
+
+Fetch ``/auth/csrf`` before posting to the login endpoint. For a same-origin
+SPA, keep the CSRF cookie readable by JavaScript and read ``csrftoken`` from
+``document.cookie``. Send its value in the ``x-csrftoken`` header on unsafe
+requests. These are Litestar's default names. Keep the session and binding
+cookies HttpOnly and use HTTPS in production. ``SameSite=Lax`` suits a
+same-site deployment. Cross-site requests require an explicit credentialed
+CORS policy and cookies configured for cross-site use.
+
+On hybrid routes, ``SecurityConfig(csrf_exempt_header_credentials=True)``
+exempts unsafe requests authenticated exclusively through explicit bearer or
+API-key headers when they have no session, binding, or CSRF cookie. A custom
+mechanism can declare ``header_credential=True`` if its credential slot reads
+only explicit headers. An explicit ``csrf_required=True`` preserves validation
+for every request to the route. The option requires native Litestar CSRF.
+
 Where this differs from plain Litestar
 ======================================
 

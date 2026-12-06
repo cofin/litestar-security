@@ -11,8 +11,8 @@ close codes. Long-lived sockets may use a bounded detached authorization
 snapshot refresher and an application revocation event source. The runtime does
 not retain a request database transaction for the socket lifetime.
 
-One-time WebSocket connect tokens are short-lived, HMAC-digested,
-route/origin/policy bound, and atomically consumed. They are useful when a
+One-time WebSocket connect tokens are short-lived, stored by digest, bound to
+their route, Origin, and policy, and atomically consumed. They are useful when a
 browser cannot present the normal credential transport. This is the pattern
 often called a WebSocket *ticket*; it is named for what it authorizes here,
 because the library already issues access and refresh tokens to users and
@@ -57,7 +57,7 @@ will open the connection:
        return {"connect_token": issued.value}
 
 The application-owned ``security_epoch`` dependency must return the account's
-current authoritative epoch; password resets and other security changes then
+current authoritative epoch. Password resets and other security changes then
 invalidate outstanding connect tokens. Local-auth configuration automatically
 wires its account store for handshake-time epoch revalidation.
 
@@ -65,6 +65,37 @@ The client supplies ``connect_token`` to the WebSocket handshake and presents
 that exact Origin. ``issue_websocket_connect_token()`` and
 ``WebSocketConnectTokenService`` remain available when an application needs
 manual control of the connect-token bindings or storage service.
+
+The redemption deadline is the earlier of the connect-token TTL and the
+issuing credential's expiry. After redemption, the socket follows the issuing
+credential's expiry and the earliest deadline of any other authenticated
+credential on the connection. Non-expiring credentials can open sockets with
+no scheduled expiry. A revocation source closes active sockets on application
+events, and a snapshot refresher rechecks authorization during the connection.
+Custom stores persist ``WebSocketConnectAuthorization.credential_expires_at``
+as an optional UTC timestamp. Explicit ``None`` represents a non-expiring
+credential. If a legacy record omits the field, the socket retains the
+record's redemption deadline.
+
+Native webview origins
+----------------------
+
+Use ``allowed_native_origins`` to opt in to exact custom-scheme webview origins.
+Keep HTTP and HTTPS origins in ``allowed_origins``.
+
+.. code-block:: python
+
+   from litestar_security import WebSocketSecurityConfig
+
+   websocket = WebSocketSecurityConfig(
+       allowed_origins=frozenset({"https://browser.example"}),
+       allowed_native_origins=frozenset({"tauri://localhost", "capacitor://localhost"}),
+   )
+
+Configure the Origin your target webview sends in its handshake and use that
+same value when minting a connect token. Native entries use lowercase
+``scheme://host`` and reject ports, paths, user information, wildcards, and
+opaque origins such as ``null``.
 
 Run the tested mode:
 

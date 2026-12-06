@@ -19,12 +19,17 @@ def _connection(*, headers: tuple[tuple[bytes, bytes], ...] = (), query_string: 
     return SimpleNamespace(scope={"headers": list(headers), "query_string": query_string})
 
 
+@pytest.mark.parametrize("origin", ["https://trusted.example", "tauri://localhost", "capacitor://localhost"])
 @pytest.mark.parametrize("uses_cookie_credentials", [True, False])
 def test_exact_allowed_origin_is_preserved_for_cookie_and_header_transports(
+    origin: str,
     uses_cookie_credentials: bool,  # noqa: FBT001 - parametrized transport-state matrix
 ) -> None:
-    config = WebSocketSecurityConfig(allowed_origins=frozenset({"https://trusted.example"}))
-    headers = [(b"origin", b"https://trusted.example")]
+    config = WebSocketSecurityConfig(
+        allowed_origins=frozenset({"https://trusted.example"}),
+        allowed_native_origins=frozenset({"tauri://localhost", "capacitor://localhost"}),
+    )
+    headers = [(b"origin", origin.encode("ascii"))]
     if not uses_cookie_credentials:
         headers.append((b"authorization", b"Bearer secret"))
 
@@ -33,7 +38,7 @@ def test_exact_allowed_origin_is_preserved_for_cookie_and_header_transports(
     )
 
     assert handshake == WebSocketHandshake(
-        origin="https://trusted.example",
+        origin=origin,
         uses_cookie_credentials=uses_cookie_credentials,
         uses_authorization_header=not uses_cookie_credentials,
         connect_token=None,
@@ -50,11 +55,15 @@ def test_exact_allowed_origin_is_preserved_for_cookie_and_header_transports(
         ((b"origin", b"https://trusted.example"), (b"Origin", b"https://trusted.example")),
         ((b"origin", b"HTTPS://trusted.example"),),
         ((b"origin", b"https://trusted.example:443"),),
+        ((b"origin", b"capacitor://localhost"),),
+        ((b"origin", b"TAURI://localhost"),),
         ((b"origin", b"\xff"),),
     ],
 )
 def test_cookie_credentials_require_one_exact_trusted_origin(headers: tuple[tuple[bytes, bytes], ...]) -> None:
-    config = WebSocketSecurityConfig(allowed_origins=frozenset({"https://trusted.example"}))
+    config = WebSocketSecurityConfig(
+        allowed_origins=frozenset({"https://trusted.example"}), allowed_native_origins=frozenset({"tauri://localhost"})
+    )
 
     with pytest.raises(WebSocketException) as captured:
         extract_websocket_handshake(_connection(headers=headers), config=config, uses_cookie_credentials=True)

@@ -15,6 +15,7 @@ from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, resolve_tags
 from litestar_security.accounts._access_tokens import (
     DEFAULT_ACCESS_TOKEN_LIFETIME,
     DEFAULT_LOCAL_CLIENT_ID,
+    AccessTokenRevocationStore,
     LocalAccessTokenIssuer,
     LocalAccessVerifier,
     LocalBearerIdentityResolver,
@@ -186,6 +187,7 @@ class LocalAuthConfig(Generic[UserT]):
         default=trusted_client_key, repr=False, compare=False
     )
     docs: RouteDocs = field(default_factory=RouteDocs, repr=False)
+    access_token_revocation: AccessTokenRevocationStore | None = field(default=None, repr=False, compare=False)
     rate_limits: RateLimitGuard = field(init=False, repr=False, compare=False)
     password_login: PasswordLoginService[UserT] = field(init=False, repr=False, compare=False)
     access_token_issuer: LocalAccessTokenIssuer[UserT] | None = field(
@@ -412,6 +414,9 @@ class LocalAuthConfig(Generic[UserT]):
 
     def _configure_token_auth(self) -> None:
         if self.mode not in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}:
+            if self.access_token_revocation is not None:
+                msg = "Session-only local authentication cannot configure access-token revocation"
+                raise ImproperlyConfiguredException(detail=msg)
             if self.secrets.refresh_codec is not None or self.secrets.refresh_receipts is not None:
                 msg = "Session-only local authentication cannot configure refresh-token secrets"
                 raise ImproperlyConfiguredException(detail=msg)
@@ -451,7 +456,11 @@ class LocalAuthConfig(Generic[UserT]):
                 verifier=verifier,
             ),
         )
-        object.__setattr__(self, "bearer_resolver", LocalBearerIdentityResolver(accounts=self.accounts))
+        object.__setattr__(
+            self,
+            "bearer_resolver",
+            LocalBearerIdentityResolver(accounts=self.accounts, revocation=self.access_token_revocation),
+        )
 
     def _configure_services(self) -> None:
         session_registry = (
@@ -663,6 +672,7 @@ class LocalAuth:
         token_audience: str,
         token_client_id: str = DEFAULT_LOCAL_CLIENT_ID,
         access_token_lifetime: timedelta = DEFAULT_ACCESS_TOKEN_LIFETIME,
+        access_token_revocation: AccessTokenRevocationStore | None = None,
         password_hasher: PasswordHasher | None = None,
         password_policy: PasswordPolicy | None = None,
         registration: RegistrationPolicy = _DISABLED_REGISTRATION,
@@ -680,6 +690,7 @@ class LocalAuth:
             token_audience: The audience claim local access tokens are issued for.
             token_client_id: The client identifier recorded on issued tokens.
             access_token_lifetime: How long an issued access token stays valid.
+            access_token_revocation: Optional lookup for revoked local access-token identifiers.
             accounts: The application store implementing every local account capability.
             secrets: The stable cryptographic inputs for purpose tokens and, in
                 token profiles, refresh tokens and receipts.
@@ -714,6 +725,7 @@ class LocalAuth:
             token_audience=token_audience,
             token_client_id=token_client_id,
             access_token_lifetime=access_token_lifetime,
+            access_token_revocation=access_token_revocation,
             password_hasher=(
                 Argon2PasswordHasher(worker_limits=key_ring.worker_limits)
                 if password_hasher is None
@@ -740,6 +752,7 @@ class LocalAuth:
         token_audience: str,
         token_client_id: str = DEFAULT_LOCAL_CLIENT_ID,
         access_token_lifetime: timedelta = DEFAULT_ACCESS_TOKEN_LIFETIME,
+        access_token_revocation: AccessTokenRevocationStore | None = None,
         session_auth: NativeSessionAuth[UserT] | None = None,
         session_resolver: UserAuthSessionResolver[UserT] | None = None,
         password_hasher: PasswordHasher | None = None,
@@ -762,6 +775,7 @@ class LocalAuth:
             token_audience: The audience claim local access tokens are issued for.
             token_client_id: The client identifier recorded on issued tokens.
             access_token_lifetime: How long an issued access token stays valid.
+            access_token_revocation: Optional lookup for revoked local access-token identifiers.
             accounts: The application store implementing every local account capability.
             secrets: The stable cryptographic inputs for purpose tokens and, in
                 token profiles, refresh tokens and receipts.
@@ -799,6 +813,7 @@ class LocalAuth:
             token_audience=token_audience,
             token_client_id=token_client_id,
             access_token_lifetime=access_token_lifetime,
+            access_token_revocation=access_token_revocation,
             session_auth=session_auth,
             session_resolver=session_resolver,
             password_hasher=(

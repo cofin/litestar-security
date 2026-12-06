@@ -63,6 +63,9 @@ Local accounts
 .. automodule:: litestar_security.accounts
    :members:
 
+.. automodule:: litestar_security.accounts.operations
+   :members:
+
 Testing helpers
 ---------------
 

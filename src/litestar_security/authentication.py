@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, is_dataclass, replace
 from secrets import token_urlsafe
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
+from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
 from litestar.enums import ScopeType
 from litestar.exceptions import (
@@ -17,12 +18,13 @@ from litestar.exceptions import (
 )
 from litestar.middleware import DefineMiddleware
 from litestar.middleware._internal.exceptions import ExceptionHandlerMiddleware
+from litestar.middleware.csrf import CSRFMiddleware
 from litestar.openapi.spec import SecurityScheme
 from litestar.routes import HTTPRoute
 from litestar.types import ASGIApp, HTTPScope, Message, Receive, Scope, Send
 from typing_extensions import Self
 
-from litestar_security._internal import RUNTIME_PLAN_OPT_KEY, FrozenDict
+from litestar_security._internal import CSRF_INTERNAL_EXCLUDE_KEY, RUNTIME_PLAN_OPT_KEY, SAFE_HTTP_METHODS, FrozenDict
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -165,7 +167,7 @@ class AuthenticationPolicy:
 
 @dataclass(frozen=True, slots=True)
 class PublicPolicy(AuthenticationPolicy):
-    pass
+    issue_csrf_cookie: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,13 +193,19 @@ def mechanism(name: str, *scopes: str) -> "MechanismRequirement":
     return MechanismRequirement(name=name, scopes=tuple(scopes))
 
 
-def public() -> AuthenticationPolicy:
+def public(*, issue_csrf_cookie: bool = False) -> AuthenticationPolicy:
     """Deliberately skip request credential verification.
+
+    Args:
+        issue_csrf_cookie: Issue the native CSRF cookie on a safe HTTP handler.
 
     Returns:
         A policy that authenticates nothing, leaving the anonymous principal in place.
     """
-    return PublicPolicy()
+    if cast("object", issue_csrf_cookie).__class__ is not bool:
+        message = "Public CSRF cookie issuance must be a boolean"
+        raise ImproperlyConfiguredException(detail=message)
+    return PublicPolicy(issue_csrf_cookie=issue_csrf_cookie)
 
 
 def exclude() -> AuthenticationPolicy:
@@ -477,9 +485,18 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
         default_factory=lambda: FrozenDict({}), hash=False
     )
     session_capable: bool = False
+    header_credential: bool = field(default=False, kw_only=True)
+    """This mechanism extracts credentials exclusively from explicit request headers."""
 
     def __post_init__(self) -> None:
         """Validate the optional native OpenAPI scheme pair."""
+        header_credential: object = self.header_credential
+        if header_credential.__class__ is not bool:
+            message = "Header credential declaration must be a boolean"
+            raise ImproperlyConfiguredException(detail=message)
+        if self.header_credential and self.session_capable:
+            message = "Session-capable mechanisms cannot declare explicit header credentials"
+            raise ImproperlyConfiguredException(detail=message)
         if (self.scheme_name is None) is not (self.security_scheme is None) or (
             self.additional_security_schemes and self.scheme_name is None
         ):
@@ -497,6 +514,12 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
                 message = f"OpenAPI security scheme {normalized_extra} must be a SecurityScheme"
                 raise ImproperlyConfiguredException(detail=message)
             additional[normalized_extra] = extra_scheme
+        if self.header_credential and any(
+            scheme is not None and scheme.security_scheme_in == "cookie"
+            for scheme in (self.security_scheme, *additional.values())
+        ):
+            message = "Cookie-scheme mechanisms cannot declare explicit header credentials"
+            raise ImproperlyConfiguredException(detail=message)
         object.__setattr__(self, "additional_security_schemes", FrozenDict(additional))
 
 
@@ -707,6 +730,7 @@ class SecurityRuntimePlan:
     allow_anonymous: bool = False
     csrf_required: bool | None = None
     csrf_enforcement: str | None = None
+    csrf_header_exemption: bool = False
 
     def __post_init__(self) -> None:
         """Freeze explicit participant names."""
@@ -743,10 +767,20 @@ class SecurityRuntimeConfig(Generic[UserT]):
     owned_session_backend: OwnedSessionBackend | None = None
     websocket: WebSocketSecurityConfig = field(default_factory=WebSocketSecurityConfig)
     plan_lookup: Callable[[Scope], SecurityRuntimePlan] | None = field(default=None, repr=False)
+    native_csrf: CSRFConfig | None = field(default=None, repr=False)
+    csrf_session_cookie: str | None = None
+    csrf_cookie_names: frozenset[str] = field(init=False, repr=False)
     _default_plan: SecurityRuntimePlan = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Compile the implicit route plan once."""
+        csrf_cookie = self.native_csrf.cookie_name if self.native_csrf is not None else None
+        cookie_names = {name for name in (csrf_cookie, self.csrf_session_cookie) if name is not None}
+        for mechanism in self.registry.mechanisms:
+            for scheme in (mechanism.security_scheme, *mechanism.additional_security_schemes.values()):
+                if scheme is not None and scheme.security_scheme_in == "cookie" and scheme.name is not None:
+                    cookie_names.add(scheme.name)
+        object.__setattr__(self, "csrf_cookie_names", frozenset(cookie_names))
         participants = frozenset(self.registry.default_mechanism_names)
         object.__setattr__(
             self,
@@ -782,13 +816,18 @@ class SecurityRuntimeConfig(Generic[UserT]):
 class SecurityMiddleware(Generic[UserT]):
     """Initialize typed anonymous state, then evaluate the compiled route plan."""
 
-    __slots__ = ("app", "config", "evaluator")
+    __slots__ = ("_csrf", "app", "config", "evaluator")
 
     def __init__(self, app: ASGIApp, config: SecurityRuntimeConfig[UserT]) -> None:
         """Initialize security evaluation for the next ASGI app."""
         self.app = app
         self.config = config
         self.evaluator = config.registry.evaluator()
+        self._csrf = (
+            CSRFMiddleware(app=app, config=replace(config.native_csrf, exclude_from_csrf_key=CSRF_INTERNAL_EXCLUDE_KEY))
+            if config.native_csrf is not None
+            else None
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Populate connection identity/context before every bypass or failure."""
@@ -799,18 +838,44 @@ class SecurityMiddleware(Generic[UserT]):
         if scope["type"] == ScopeType.WEBSOCKET:
             await self._handle_websocket(scope, receive, send, session=session, plan=plan)
             return
+        exempt_from_csrf = False
         if plan.authenticate:
             connection = ASGIConnection[Any, Principal[UserT], SecurityContext, Any](
                 scope=scope, receive=receive, send=send
             )
             try:
-                principal, context = await self.evaluator.evaluate(connection, session, plan=plan)
+                extracted = self.evaluator.extract(connection) if plan.csrf_header_exemption else None
+                principal, context = await self.evaluator.evaluate(connection, session, plan=plan, extracted=extracted)
             except NotAuthorizedException as exc:
                 self._advertise_resource_metadata(exc, config=self.config, plan=plan)
                 raise
             scope["user"] = principal
             scope["auth"] = context
-        await self.app(scope, receive, send)
+            exempt_from_csrf = bool(extracted and context.evidence and self._can_exempt_csrf(connection, extracted))
+        app = self.app if self._csrf is None or not plan.csrf_header_exemption or exempt_from_csrf else self._csrf
+        await app(scope, receive, send)
+
+    def _can_exempt_csrf(
+        self, connection: ASGIConnection[Any, Any, Any, Any], extracted: Sequence[tuple[str, CredentialExtraction[Any]]]
+    ) -> bool:
+        scope = cast("HTTPScope", connection.scope)
+        if scope["method"] in SAFE_HTTP_METHODS or cast("Mapping[str, object]", scope).get("session"):
+            return False
+        if sum(name.lower() == b"cookie" for name, _value in scope["headers"]) > 1:
+            return False
+        cookies = connection.cookies
+        if not self.config.csrf_cookie_names.isdisjoint(cookies):
+            return False
+        if self.config.csrf_session_cookie is not None:
+            chunk_prefix = f"{self.config.csrf_session_cookie}-"
+            if any(name.startswith(chunk_prefix) for name in cookies):
+                return False
+        registry = self.config.registry
+        return all(
+            (mechanism := registry.get_mechanism_for_slot(slot)) is not None and mechanism.header_credential
+            for slot, extraction in extracted
+            if isinstance(extraction, PresentedCredential)
+        )
 
     async def _handle_websocket(  # noqa: C901, PLR0915 - handshake, hook, and close phases remain explicit
         self, scope: Scope, receive: Receive, send: Send, *, session: SessionHandle, plan: SecurityRuntimePlan
@@ -998,7 +1063,7 @@ class SecurityMiddleware(Generic[UserT]):
             mechanism="websocket-connect-token",
             slot=self.config.websocket.connect_token_query_parameter,
             authenticated_at=connect_token.issued_at,
-            expires_at=connect_token.expires_at,
+            expires_at=getattr(connect_token, "credential_expires_at", connect_token.expires_at),
             methods=frozenset({"websocket-connect-token"}),
         )
         return principal, SecurityContext(

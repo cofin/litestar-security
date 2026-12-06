@@ -128,6 +128,7 @@ def extend_composite_bearer(
         scheme_name=mechanism.scheme_name,
         security_scheme=mechanism.security_scheme,
         session_capable=mechanism.session_capable,
+        header_credential=mechanism.header_credential,
     )
 
 
@@ -194,6 +195,7 @@ class CompositeBearerConfig:
             resolver=resolver,
             scheme_name=self.mechanism_name if scheme_name is None else scheme_name,
             security_scheme=SecurityScheme(type="http", scheme="bearer", bearer_format="JWT"),
+            header_credential=True,
         )
         return credential_slot, mechanism
 

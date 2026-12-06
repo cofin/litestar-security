@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -10,6 +11,7 @@ from litestar.exceptions import ImproperlyConfiguredException
 
 import litestar_security.accounts as accounts_module
 import litestar_security.accounts._access_tokens as access_tokens_module
+from litestar_security.accounts.operations import LOGIN, RATE_LIMITED_OPERATIONS, REGISTRATION
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence, AuthorizationSnapshot, Principal
 from litestar_security.providers.jwt import JWTClaims, JWTValidationConfig, LocalKeyRing, build_access_token_claims
@@ -276,6 +278,63 @@ async def test_local_bearer_identity_resolution_checks_account_and_exact_epoch(
             "Local Person",
             {"safe": "application object"},
         )
+
+
+@pytest.mark.parametrize(
+    ("revoked", "expected"),
+    [(False, Principal), (True, InvalidCredentials), (VerificationUnavailable(), VerificationUnavailable)],
+)
+async def test_local_bearer_checks_access_token_revocation(local_key_ring: LocalKeyRing, revoked, expected) -> None:
+    seen = []
+
+    class Revocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
+            seen.append((jti, subject))
+            return revoked
+
+    _, verified = await _issue_and_verify_minimal_access_token(local_key_ring)
+    resolver = accounts_module.LocalBearerIdentityResolver(
+        accounts=_LocalAccessStore(_local_access_account()), revocation=Revocations()
+    )
+
+    assert isinstance(await resolver.resolve(verified.claims), expected)
+    assert seen == [("access-token-1", "account-1")]
+
+
+async def test_local_bearer_revocation_fails_closed_on_errors_and_missing_jti(local_key_ring: LocalKeyRing) -> None:
+    _, verified = await _issue_and_verify_minimal_access_token(local_key_ring)
+
+    with pytest.raises(ImproperlyConfiguredException, match="AccessTokenRevocationStore"):
+        accounts_module.LocalBearerIdentityResolver(
+            accounts=_LocalAccessStore(_local_access_account()), revocation=cast("Any", object())
+        )
+
+    class FailingRevocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
+            del jti, subject
+            msg = "store offline"
+            raise RuntimeError(msg)
+
+    class NonBoolRevocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> Any:
+            del jti, subject
+            return 1
+
+    failing_resolver = accounts_module.LocalBearerIdentityResolver(
+        accounts=_LocalAccessStore(_local_access_account()), revocation=FailingRevocations()
+    )
+    assert isinstance(await failing_resolver.resolve(verified.claims), VerificationUnavailable)
+    assert isinstance(await failing_resolver.resolve(replace(verified.claims, token_id=None)), InvalidCredentials)
+
+    non_bool_resolver = accounts_module.LocalBearerIdentityResolver(
+        accounts=_LocalAccessStore(_local_access_account()), revocation=NonBoolRevocations()
+    )
+    assert isinstance(await non_bool_resolver.resolve(verified.claims), VerificationUnavailable)
+
+
+def test_standard_rate_limit_operations_are_public() -> None:
+    assert {LOGIN, REGISTRATION} <= RATE_LIMITED_OPERATIONS
+    assert accounts_module.DEFAULT_RATE_LIMIT_POLICIES.keys() == RATE_LIMITED_OPERATIONS
 
 
 @pytest.mark.parametrize(

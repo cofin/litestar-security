@@ -4,6 +4,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from litestar_security.accounts._access_tokens import (
+    AccessTokenRevocationStore,
     LocalAccessToken,
     LocalAccessTokenIssuer,
     LocalBearerIdentityResolver,
@@ -207,6 +208,7 @@ __all__ = (
     "RATE_LIMIT_STORE_NAME",
     "REFRESH_RESPONSE_HEADERS",
     "AESGCMSecretProtector",
+    "AccessTokenRevocationStore",
     "AccountLookup",
     "Argon2PasswordHasher",
     "AssuranceRequirement",
