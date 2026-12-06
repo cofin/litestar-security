@@ -25,8 +25,8 @@ from litestar.router import Router
 from litestar.routes import BaseRoute
 from litestar.types import Scope
 
-from litestar_security._csrf import SAFE_HTTP_METHODS
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, merge_route_tags
+from litestar_security._internal import SAFE_HTTP_METHODS
 from litestar_security._openapi import OpenAPISchemeSet, RouteCompiler, merge_openapi_tags, prepare_openapi_config
 from litestar_security.authentication import (
     AuthenticationMechanism,

@@ -18,13 +18,13 @@ from litestar.exceptions import (
 )
 from litestar.middleware import DefineMiddleware
 from litestar.middleware._internal.exceptions import ExceptionHandlerMiddleware
+from litestar.middleware.csrf import CSRFMiddleware
 from litestar.openapi.spec import SecurityScheme
 from litestar.routes import HTTPRoute
 from litestar.types import ASGIApp, HTTPScope, Message, Receive, Scope, Send
 from typing_extensions import Self
 
-from litestar_security._csrf import SAFE_HTTP_METHODS, bind_native_csrf
-from litestar_security._internal import RUNTIME_PLAN_OPT_KEY, FrozenDict
+from litestar_security._internal import CSRF_INTERNAL_EXCLUDE_KEY, RUNTIME_PLAN_OPT_KEY, SAFE_HTTP_METHODS, FrozenDict
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -490,7 +490,11 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
 
     def __post_init__(self) -> None:
         """Validate the optional native OpenAPI scheme pair."""
-        if self.header_credential.__class__ is not bool or (self.header_credential and self.session_capable):
+        header_credential: object = self.header_credential
+        if header_credential.__class__ is not bool:
+            message = "Header credential declaration must be a boolean"
+            raise ImproperlyConfiguredException(detail=message)
+        if self.header_credential and self.session_capable:
             message = "Session-capable mechanisms cannot declare explicit header credentials"
             raise ImproperlyConfiguredException(detail=message)
         if (self.scheme_name is None) is not (self.security_scheme is None) or (
@@ -510,6 +514,12 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
                 message = f"OpenAPI security scheme {normalized_extra} must be a SecurityScheme"
                 raise ImproperlyConfiguredException(detail=message)
             additional[normalized_extra] = extra_scheme
+        if self.header_credential and any(
+            scheme is not None and scheme.security_scheme_in == "cookie"
+            for scheme in (self.security_scheme, *additional.values())
+        ):
+            message = "Cookie-scheme mechanisms cannot declare explicit header credentials"
+            raise ImproperlyConfiguredException(detail=message)
         object.__setattr__(self, "additional_security_schemes", FrozenDict(additional))
 
 
@@ -767,9 +777,9 @@ class SecurityRuntimeConfig(Generic[UserT]):
         csrf_cookie = self.native_csrf.cookie_name if self.native_csrf is not None else None
         cookie_names = {name for name in (csrf_cookie, self.csrf_session_cookie) if name is not None}
         for mechanism in self.registry.mechanisms:
-            scheme = mechanism.security_scheme
-            if scheme is not None and scheme.security_scheme_in == "cookie" and scheme.name is not None:
-                cookie_names.add(scheme.name)
+            for scheme in (mechanism.security_scheme, *mechanism.additional_security_schemes.values()):
+                if scheme is not None and scheme.security_scheme_in == "cookie" and scheme.name is not None:
+                    cookie_names.add(scheme.name)
         object.__setattr__(self, "csrf_cookie_names", frozenset(cookie_names))
         participants = frozenset(self.registry.default_mechanism_names)
         object.__setattr__(
@@ -813,7 +823,11 @@ class SecurityMiddleware(Generic[UserT]):
         self.app = app
         self.config = config
         self.evaluator = config.registry.evaluator()
-        self._csrf = bind_native_csrf(app, config.native_csrf) if config.native_csrf is not None else None
+        self._csrf = (
+            CSRFMiddleware(app=app, config=replace(config.native_csrf, exclude_from_csrf_key=CSRF_INTERNAL_EXCLUDE_KEY))
+            if config.native_csrf is not None
+            else None
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Populate connection identity/context before every bypass or failure."""

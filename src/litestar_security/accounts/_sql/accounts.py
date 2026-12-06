@@ -7,7 +7,7 @@ from secrets import token_bytes
 from typing import Literal, cast
 from uuid import uuid4
 
-from litestar_security.accounts._internal import MAXIMUM_SECURITY_EPOCH
+from litestar_security.accounts._internal import MAXIMUM_SECURITY_EPOCH, aware_utc_time
 from litestar_security.accounts._purpose_tokens import (
     NotificationCommand,
     PurposeTokenCodec,
@@ -62,11 +62,14 @@ class Accounts(Storage[UserT]):
         )
 
     async def _account_row(self, execute: Execute, account_id: str, *, lock: bool = False) -> Row | None:
+        parameter = self._try_account_parameter(account_id)
+        if parameter is None:
+            return None
         clause = self._row_lock if lock else ""
         return first(
             await execute(
                 f"SELECT * FROM {self._tables.account} WHERE {self._column('account_id')} = :account_id{clause}",  # noqa: S608 - identifiers are validated
-                account_id=self._account_parameter(account_id),
+                account_id=parameter,
             )
         )
 
@@ -89,12 +92,15 @@ class Accounts(Storage[UserT]):
 
     async def current_epoch(self, account_id: str) -> int | None:
         """Read the authoritative security epoch."""
+        parameter = self._try_account_parameter(account_id)
+        if parameter is None:
+            return None
         async with self._connection() as execute:
             row = first(
                 await execute(
                     f"""SELECT {self._column("security_epoch")} FROM {self._tables.account}
                     WHERE {self._column("account_id")} = :account_id""",  # noqa: S608 - identifiers are validated
-                    account_id=self._account_parameter(account_id),
+                    account_id=parameter,
                 )
             )
             return None if row is None else cast("int", row[self._columns.security_epoch])
@@ -117,18 +123,21 @@ class Accounts(Storage[UserT]):
         self, account_id: str, expected_hash: str, password_hash: str, *, event: SecurityEvent
     ) -> bool:
         """Replace only an unchanged password hash."""
+        parameter = self._try_account_parameter(account_id)
+        if parameter is None:
+            return False
         password = self._column("password_hash")
         async with self._connection(write=True) as execute:
             changed = await execute(
                 f"""UPDATE {self._tables.account} SET {password} = :new_hash
                     WHERE {self._column("account_id")} = :account_id AND {password} = :expected_hash
                     RETURNING {self._column("account_id")}""",  # noqa: S608 - identifiers are validated
-                account_id=self._account_parameter(account_id),
+                account_id=parameter,
                 new_hash=password_hash,
                 expected_hash=expected_hash,
             )
             if changed:
-                await self._event(execute, self._tables.audit, event)
+                await self._event(execute, event)
             return bool(changed)
 
     async def replace_password_and_bump_epoch(
@@ -145,7 +154,7 @@ class Accounts(Storage[UserT]):
                 return PasswordChangeOutcome(PasswordChangeStatus.EPOCH_EXHAUSTED)
             next_epoch = expected_epoch + 1
             await self._write_password(execute, account_id, password_hash, next_epoch)
-            await self._event(execute, self._tables.audit, event)
+            await self._event(execute, event)
             return PasswordChangeOutcome(PasswordChangeStatus.CHANGED, next_epoch)
 
     async def _write_password(self, execute: Execute, account_id: str, password_hash: str, epoch: int) -> None:
@@ -160,11 +169,14 @@ class Accounts(Storage[UserT]):
 
     async def list_methods(self, account_id: str) -> tuple[LoginMethod, ...]:
         """Return the account's viable login methods."""
+        parameter = self._try_account_parameter(account_id)
+        if parameter is None:
+            return ()
         async with self._connection() as execute:
             rows = await execute(
                 f"""SELECT method_id, kind, created_at, display_name FROM {self._tables.login_method}
                     WHERE account_id = :account_id ORDER BY created_at, method_id""",  # noqa: S608 - validated identifier
-                account_id=self._account_parameter(account_id),
+                account_id=parameter,
             )
         return tuple(
             LoginMethod(
@@ -178,6 +190,7 @@ class Accounts(Storage[UserT]):
 
     async def register_login_method(self, account_id: str, method: LoginMethod, *, event: SecurityEvent) -> None:
         """Record one viable method under its owning account's write lock."""
+        account = self._account_parameter(account_id)
         async with self._connection(write=True) as execute:
             if await self._account_row(execute, account_id, lock=True) is None:
                 message = "Cannot add a login method to an absent account"
@@ -187,13 +200,13 @@ class Accounts(Storage[UserT]):
                     VALUES (:account_id, :method_id, :kind, :created_at, :display_name)
                     ON CONFLICT (account_id, method_id) DO UPDATE SET
                     kind = EXCLUDED.kind, created_at = EXCLUDED.created_at, display_name = EXCLUDED.display_name""",  # noqa: S608 - validated identifier
-                account_id=self._account_parameter(account_id),
+                account_id=account,
                 method_id=method.method_id,
                 kind=method.kind,
                 created_at=timestamp(method.created_at),
                 display_name=method.display_name,
             )
-            await self._event(execute, self._tables.audit, event)
+            await self._event(execute, event)
 
     async def revoke_login_method(
         self, account_id: str, method_id: str, *, require_remaining: bool = True, event: SecurityEvent
@@ -216,7 +229,7 @@ class Accounts(Storage[UserT]):
                 account_id=account,
                 method_id=method_id,
             )
-            await self._event(execute, self._tables.audit, event)
+            await self._event(execute, event)
             return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.REVOKED)
 
     async def register(  # noqa: PLR0913 - mirrors the public atomic registration port
@@ -254,7 +267,7 @@ class Accounts(Storage[UserT]):
             if invitation is not None:
                 await self._mark_token_used(execute, str(invitation["token_id"]))
             if verification is None:
-                await self._event(execute, self._tables.audit, event)
+                await self._event(execute, event)
             else:
                 issue, notification = verification.bind(account.account_id)
                 await self._issue(execute, issue, notification, event)
@@ -321,6 +334,7 @@ class Accounts(Storage[UserT]):
     async def _token(
         self, execute: Execute, token_id: str, digest: bytes, now: datetime, purpose: TokenPurpose
     ) -> Row | TokenFailure:
+        checked_at = aware_utc_time(now)
         row = first(
             await execute(
                 f"""SELECT * FROM {self._tables.purpose_token}
@@ -333,15 +347,22 @@ class Accounts(Storage[UserT]):
             return "invalid"
         if row["used"]:
             return "used"
-        if date(row, "expires_at") <= now:
+        if date(row, "expires_at") <= checked_at:
             return "expired"
         if not compare_digest(cast("bytes", row["digest"]), digest):
-            await execute(
-                f"""UPDATE {self._tables.purpose_token}
-                    SET attempts = attempts + 1, used = (attempts + 1 >= maximum_attempts)
-                    WHERE token_id = :token_id""",  # noqa: S608 - validated identifier
-                token_id=token_id,
+            updated = first(
+                await execute(
+                    f"""UPDATE {self._tables.purpose_token}
+                        SET attempts = attempts + 1, used = (attempts + 1 >= maximum_attempts)
+                        WHERE token_id = :token_id RETURNING used""",  # noqa: S608 - validated identifier
+                    token_id=token_id,
+                )
             )
+            if updated is not None and boolean(updated["used"]):
+                await execute(
+                    f"DELETE FROM {self._tables.notification} WHERE token_id = :token_id",  # noqa: S608 - validated identifier
+                    token_id=token_id,
+                )
             return "invalid"
         return row
 
@@ -364,17 +385,20 @@ class Accounts(Storage[UserT]):
             if isinstance(token, str):
                 return VerificationOutcome(VerificationStatus(token))
             account_id = str(token["account_id"])
+            parameter = self._try_account_parameter(account_id)
+            if parameter is None:
+                return VerificationOutcome(VerificationStatus.INVALID)
             changed = first(
                 await execute(
                     f"""UPDATE {self._tables.account} SET {self._column("verified")} = TRUE
                     WHERE {self._column("account_id")} = :account_id RETURNING {self._column("security_epoch")}""",  # noqa: S608 - identifiers are validated
-                    account_id=self._account_parameter(account_id),
+                    account_id=parameter,
                 )
             )
             if changed is None:
                 return VerificationOutcome(VerificationStatus.INVALID)
             await self._mark_token_used(execute, token_id)
-            await self._event(execute, self._tables.audit, event)
+            await self._event(execute, event)
             return VerificationOutcome(
                 VerificationStatus.CONSUMED, account_id, cast("int", changed[self._columns.security_epoch])
             )
@@ -396,5 +420,5 @@ class Accounts(Storage[UserT]):
                 return PasswordResetOutcome(PasswordResetStatus.EPOCH_EXHAUSTED)
             await self._write_password(execute, account_id, new_password_hash, epoch + 1)
             await self._mark_token_used(execute, token_id)
-            await self._event(execute, self._tables.audit, event)
+            await self._event(execute, event)
             return PasswordResetOutcome(PasswordResetStatus.RESET, account_id, epoch + 1)

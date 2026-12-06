@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import anyio
 import anyio.lowlevel
 import pytest
+from litestar import Litestar, WebSocket, websocket
 from litestar.enums import HttpMethod
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.handlers import WebsocketRouteHandler
@@ -14,6 +15,7 @@ from litestar.handlers.http_handlers import HTTPRouteHandler
 
 import litestar_security.websocket as websocket_module
 import litestar_security.websocket._connect_tokens as connect_tokens_module
+from litestar_security import SecurityConfig, SecurityPlugin, WebSocketSecurityConfig
 from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
 from litestar_security.authentication import SecurityRuntimePlan
 from litestar_security.context import (
@@ -630,3 +632,65 @@ async def test_websocket_connect_token_expiry_boundary_is_exclusive_and_deletes_
 
     assert consumed is None
     assert store.records == ()
+
+
+async def test_websocket_connect_token_issuer_validates_native_allowlist_and_origin() -> None:
+    @websocket("/ws", name="reports.socket")
+    async def socket_handler(socket: WebSocket) -> None:
+        del socket
+
+    store = InMemoryWebSocketConnectTokenStore()
+    app = Litestar(
+        route_handlers=[socket_handler],
+        openapi_config=None,
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    websocket=WebSocketSecurityConfig(
+                        allowed_origins=frozenset({"https://trusted.example"}),
+                        allowed_native_origins=frozenset({"tauri://localhost"}),
+                        connect_token_store=store,
+                    )
+                )
+            )
+        ],
+    )
+    with pytest.raises(ImproperlyConfiguredException, match="allowed origins"):
+        WebSocketConnectTokenIssuer(app=app, store=store, allowed_native_origins="tauri://localhost")  # type: ignore[arg-type]
+    with pytest.raises(ImproperlyConfiguredException, match="native"):
+        WebSocketConnectTokenIssuer(app=app, store=store, allowed_native_origins=["tauri://*"])  # type: ignore[arg-type]
+
+    issuer = WebSocketConnectTokenIssuer(
+        app=app,
+        store=store,
+        clock=lambda: _NOW,
+        allowed_native_origins=["tauri://localhost"],  # type: ignore[arg-type]
+    )
+    assert issuer.allowed_native_origins == frozenset({"tauri://localhost"})
+    context = SecurityContext(session=NullSessionHandle())
+    with pytest.raises(ImproperlyConfiguredException, match="origin must be non-empty text"):
+        await issuer.issue(
+            "reports.socket",
+            principal=Principal(id="subject-1"),
+            context=context,
+            origin=None,  # type: ignore[arg-type]
+            security_epoch=1,
+        )
+    with pytest.raises(ImproperlyConfiguredException, match="canonical HTTP"):
+        await issuer.issue(
+            "reports.socket",
+            principal=Principal(id="subject-1"),
+            context=context,
+            origin="HTTPS://trusted.example",
+            security_epoch=1,
+        )
+    with pytest.raises(ImproperlyConfiguredException, match="canonical HTTP"):
+        _connect_token_record(origin="HTTPS://trusted.example")
+    with pytest.raises(ImproperlyConfiguredException, match="native origin must be allowed"):
+        await issuer.issue(
+            "reports.socket",
+            principal=Principal(id="subject-1"),
+            context=context,
+            origin="capacitor://localhost",
+            security_epoch=1,
+        )

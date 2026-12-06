@@ -2726,6 +2726,21 @@ async def assert_websocket_connect_token_store_conformance(
         is not None
     ):
         raise AssertionError("WebSocketConnectTokenStore expiry deletion invariant: expired records must be removed")
+    unbounded = _conformance_connect_token_record(
+        "dW5ib3VuZGVkX3Rva2VuMQ", b"u" * 32, subject_id=ids.subject, credential_expires_at=None
+    )
+    await store.create(unbounded)
+    consumed_unbounded = await store.consume(
+        connect_token_id=unbounded.connect_token_id, digest=unbounded.digest, now=_DEFAULT_NOW
+    )
+    if (
+        consumed_unbounded is None
+        or consumed_unbounded != unbounded
+        or consumed_unbounded.credential_expires_at is not None
+    ):
+        raise AssertionError(
+            "WebSocketConnectTokenStore credential expiry invariant: explicit None must round-trip without fallback"
+        )
 
 
 async def assert_passkey_store_conformance(
@@ -3433,7 +3448,12 @@ def _conformance_oauth_transaction(digest: bytes, *, expires_at: datetime | None
 
 
 def _conformance_connect_token_record(
-    connect_token_id: str, digest: bytes, *, expires_at: datetime | None = None, subject_id: str = "conformance-subject"
+    connect_token_id: str,
+    digest: bytes,
+    *,
+    expires_at: datetime | None = None,
+    subject_id: str = "conformance-subject",
+    credential_expires_at: datetime | None = _DEFAULT_NOW + timedelta(hours=1),
 ) -> WebSocketConnectAuthorization:
     """Build one fixed valid WebSocket connect-token record."""
     return WebSocketConnectAuthorization(
@@ -3447,7 +3467,7 @@ def _conformance_connect_token_record(
         policy_fingerprint="f" * 64,
         issued_at=_DEFAULT_NOW,
         expires_at=expires_at if expires_at is not None else _DEFAULT_NOW + timedelta(seconds=30),
-        credential_expires_at=_DEFAULT_NOW + timedelta(hours=1),
+        credential_expires_at=credential_expires_at,
     )
 
 

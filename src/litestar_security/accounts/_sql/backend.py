@@ -8,6 +8,9 @@ from json import dumps, loads
 from math import ceil
 from typing import cast
 
+from litestar.exceptions import ImproperlyConfiguredException
+
+from litestar_security.accounts._internal import aware_utc_time, strict_text
 from litestar_security.accounts._rate_limits import (
     DEFAULT_RATE_LIMIT_POLICIES,
     RateLimitAttempt,
@@ -21,48 +24,6 @@ from litestar_security.context import CredentialRestrictions, ResourcePermission
 from litestar_security.websocket import WebSocketConnectAuthorization
 
 __all__ = ("Backend", "SQLConnectTokenStore", "SQLRateLimiter")
-
-
-def _encode_restrictions(value: CredentialRestrictions) -> str:
-    resources = None if value.resources is None else sorted((p.resource, sorted(p.scopes)) for p in value.resources)
-    return dumps({
-        "scopes": None if value.scopes is None else sorted(value.scopes),
-        "roles": None if value.roles is None else sorted(value.roles),
-        "capabilities": None if value.capabilities is None else sorted(value.capabilities),
-        "tenant_ids": None if value.tenant_ids is None else sorted(value.tenant_ids),
-        "resources": resources,
-    })
-
-
-def _decode_restrictions(raw: str) -> CredentialRestrictions:
-    data = loads(raw)
-    resources = data["resources"]
-    return CredentialRestrictions(
-        scopes=None if data["scopes"] is None else frozenset(data["scopes"]),
-        roles=None if data["roles"] is None else frozenset(data["roles"]),
-        capabilities=None if data["capabilities"] is None else frozenset(data["capabilities"]),
-        tenant_ids=None if data["tenant_ids"] is None else frozenset(data["tenant_ids"]),
-        resources=None
-        if resources is None
-        else frozenset(ResourcePermission(resource, frozenset(scopes)) for resource, scopes in resources),
-    )
-
-
-def _connect_authorization(row: Row) -> WebSocketConnectAuthorization:
-    credential_expires = row["credential_expires_at"]
-    return WebSocketConnectAuthorization(
-        connect_token_id=str(row["connect_token_id"]),
-        digest=cast("bytes", row["digest"]),
-        subject_id=str(row["subject_id"]),
-        security_epoch=cast("int", row["security_epoch"]),
-        route_name=str(row["route_name"]),
-        origin=str(row["origin"]),
-        restrictions=_decode_restrictions(str(row["restrictions"])),
-        policy_fingerprint=str(row["policy_fingerprint"]),
-        issued_at=date(row, "issued_at"),
-        expires_at=date(row, "expires_at"),
-        credential_expires_at=None if credential_expires is None else date(row, "credential_expires_at"),
-    )
 
 
 class SQLConnectTokenStore:
@@ -91,7 +52,7 @@ class SQLConnectTokenStore:
                 epoch=record.security_epoch,
                 route_name=record.route_name,
                 origin=record.origin,
-                restrictions=_encode_restrictions(record.restrictions),
+                restrictions=self._encode_restrictions(record.restrictions),
                 policy_fingerprint=record.policy_fingerprint,
                 issued_at=timestamp(record.issued_at),
                 expires_at=timestamp(record.expires_at),
@@ -105,6 +66,7 @@ class SQLConnectTokenStore:
         self, *, connect_token_id: str, digest: bytes, now: datetime
     ) -> WebSocketConnectAuthorization | None:
         """Atomically consume a matching live token and remove expired records."""
+        checked_at = aware_utc_time(now)
         table = self._table
         async with self._connection(write=True) as execute:
             row = first(
@@ -115,11 +77,50 @@ class SQLConnectTokenStore:
             )
             if row is None:
                 return None
-            expired = date(row, "expires_at") <= now
+            expired = date(row, "expires_at") <= checked_at
             matched = compare_digest(cast("bytes", row["digest"]), digest)
             if expired or matched:
                 await execute(f"DELETE FROM {table} WHERE connect_token_id = :token_id", token_id=connect_token_id)  # noqa: S608 - validated identifier
-            return None if expired or not matched else _connect_authorization(row)
+            return None if expired or not matched else self._connect_authorization(row)
+
+    @staticmethod
+    def _encode_restrictions(value: CredentialRestrictions) -> str:
+        resources = None if value.resources is None else sorted((p.resource, sorted(p.scopes)) for p in value.resources)
+        return dumps({
+            "scopes": None if value.scopes is None else sorted(value.scopes),
+            "roles": None if value.roles is None else sorted(value.roles),
+            "capabilities": None if value.capabilities is None else sorted(value.capabilities),
+            "tenant_ids": None if value.tenant_ids is None else sorted(value.tenant_ids),
+            "resources": resources,
+        })
+
+    @staticmethod
+    def _connect_authorization(row: Row) -> WebSocketConnectAuthorization:
+        data = loads(str(row["restrictions"]))
+        resources = data["resources"]
+        restrictions = CredentialRestrictions(
+            scopes=None if data["scopes"] is None else frozenset(data["scopes"]),
+            roles=None if data["roles"] is None else frozenset(data["roles"]),
+            capabilities=None if data["capabilities"] is None else frozenset(data["capabilities"]),
+            tenant_ids=None if data["tenant_ids"] is None else frozenset(data["tenant_ids"]),
+            resources=None
+            if resources is None
+            else frozenset(ResourcePermission(resource, frozenset(scopes)) for resource, scopes in resources),
+        )
+        credential_expires = row["credential_expires_at"]
+        return WebSocketConnectAuthorization(
+            connect_token_id=str(row["connect_token_id"]),
+            digest=cast("bytes", row["digest"]),
+            subject_id=str(row["subject_id"]),
+            security_epoch=cast("int", row["security_epoch"]),
+            route_name=str(row["route_name"]),
+            origin=str(row["origin"]),
+            restrictions=restrictions,
+            policy_fingerprint=str(row["policy_fingerprint"]),
+            issued_at=date(row, "issued_at"),
+            expires_at=date(row, "expires_at"),
+            credential_expires_at=None if credential_expires is None else date(row, "credential_expires_at"),
+        )
 
 
 class SQLRateLimiter:
@@ -128,10 +129,14 @@ class SQLRateLimiter:
     def __init__(
         self, connection: Connection, table: str, clock: Callable[[], datetime], policies: Mapping[str, RateLimitPolicy]
     ) -> None:
+        normalized = dict(policies)
+        if any(not strict_text(name) or policy.__class__ is not RateLimitPolicy for name, policy in normalized.items()):
+            message = "Rate limit policies must map operation names to RateLimitPolicy values"
+            raise ImproperlyConfiguredException(detail=message)
         self._connection = connection
         self._table = table
         self._clock = clock
-        self._policies = dict(policies)
+        self._policies = normalized
 
     async def acquire(self, request: RateLimitAttempt) -> RateLimitDecision:
         """Charge every present bucket in one durable transaction."""
@@ -141,7 +146,7 @@ class SQLRateLimiter:
         keys = [("c", request.client_key), ("s", request.subject_digest)]
         if all(value is None for _, value in keys):
             return RateLimitDecision(allowed=True)
-        elapsed = self._clock().timestamp()
+        elapsed = aware_utc_time(self._clock()).timestamp()
         window = int(policy.window.total_seconds())
         window_end = (int(elapsed // window) + 1) * window
         table = self._table

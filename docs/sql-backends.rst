@@ -60,7 +60,8 @@ Pass the backend to ``LocalAuth.session()`` as ``accounts``. Use
 ``backend.rate_limiter()`` as the profile's ``rate_limiter`` for shared counters.
 The session profile uses the same backend for login, session rebinding, logout,
 and revocation. It still requires native Litestar session middleware and CSRF
-configuration.
+configuration. Configure ``notification_protector`` on ``SecurityBackend`` when
+enabling the built-in verification or password-recovery delivery flows.
 
 .. code-block:: python
 

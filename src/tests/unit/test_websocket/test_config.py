@@ -40,6 +40,7 @@ def test_websocket_config_accepts_only_canonical_serialized_origins(origin: str)
         "https://trusted_.example",
         "https://not an origin",
         "https://trusted.example:invalid",
+        "https://[not:ipv6]",
         "not an origin",
     ],
 )
@@ -78,6 +79,7 @@ def test_websocket_config_accepts_exact_native_origins_separately() -> None:
         "tauri://LOCALHOST",
         "tauri://localhost:1",
         "tauri://localhost.",
+        "tauri://[not:ipv6]",
         "https://localhost",
         "file://localhost",
     ],

@@ -97,6 +97,15 @@ class AccountColumns:
             raise ValueError(message)
 
 
+_INDEX_SUFFIXES = (
+    "session_owner_idx",
+    "purpose_digest_idx",
+    "notification_expiry_idx",
+    "rate_limit_expiry_idx",
+    "connect_token_expiry_idx",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Tables:
     """Resolved names shared by the two optional integrations."""
@@ -104,40 +113,34 @@ class Tables:
     prefix: str
     account: str
     session: str
+    login_method: str
+    purpose_token: str
+    notification: str
+    audit: str
+    rate_limit: str
+    connect_token: str
 
     @classmethod
     def resolve(cls, prefix: str, account: str | None, session: str | None) -> "Tables":
         """Build and validate the complete SQL namespace."""
-        tables = cls(prefix, identifier(account or f"{prefix}account"), identifier(session or f"{prefix}session"))
+        for suffix in _INDEX_SUFFIXES:
+            identifier(f"{prefix}{suffix}")
+        tables = cls(
+            prefix=prefix,
+            account=identifier(account if account is not None else f"{prefix}account"),
+            session=identifier(session if session is not None else f"{prefix}session"),
+            login_method=identifier(f"{prefix}login_method"),
+            purpose_token=identifier(f"{prefix}purpose_token"),
+            notification=identifier(f"{prefix}notification"),
+            audit=identifier(f"{prefix}audit"),
+            rate_limit=identifier(f"{prefix}rate_limit"),
+            connect_token=identifier(f"{prefix}connect_token"),
+        )
         names = tables.names
         if len({name.lower() for name in names}) != len(names):
             message = "Security tables must have distinct names"
             raise ValueError(message)
         return tables
-
-    @property
-    def login_method(self) -> str:
-        return identifier(f"{self.prefix}login_method")
-
-    @property
-    def purpose_token(self) -> str:
-        return identifier(f"{self.prefix}purpose_token")
-
-    @property
-    def notification(self) -> str:
-        return identifier(f"{self.prefix}notification")
-
-    @property
-    def audit(self) -> str:
-        return identifier(f"{self.prefix}audit")
-
-    @property
-    def rate_limit(self) -> str:
-        return identifier(f"{self.prefix}rate_limit")
-
-    @property
-    def connect_token(self) -> str:
-        return identifier(f"{self.prefix}connect_token")
 
     @property
     def names(self) -> tuple[str, ...]:

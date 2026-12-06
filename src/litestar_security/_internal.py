@@ -4,12 +4,20 @@ from typing import TYPE_CHECKING, NoReturn, TypeVar
 
 from typing_extensions import Self
 
-__all__ = ("GENERATED_ROUTE_OPT_KEY", "RUNTIME_PLAN_OPT_KEY", "FrozenDict")
+__all__ = (
+    "CSRF_INTERNAL_EXCLUDE_KEY",
+    "GENERATED_ROUTE_OPT_KEY",
+    "RUNTIME_PLAN_OPT_KEY",
+    "SAFE_HTTP_METHODS",
+    "FrozenDict",
+)
 
 _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
 
 RUNTIME_PLAN_OPT_KEY = "litestar_security_plan"
+CSRF_INTERNAL_EXCLUDE_KEY = "litestar_security_internal_csrf_exclude"
+SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 GENERATED_ROUTE_OPT_KEY = "litestar_security_generated_route"
 """Marks a route this plugin generated, so checks about generated routes skip the application's own."""

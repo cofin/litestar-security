@@ -37,6 +37,9 @@ class SecurityBackend(Backend[UserT]):
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         """Select a SQLite or PostgreSQL SQLSpec driver and a security table layout."""
+        if not isinstance(cast("object", config), AsyncDatabaseConfig):
+            message = "The SQLSpec security backend supports asynchronous SQLite and PostgreSQL configs"
+            raise TypeError(message)
         name = getattr(config.driver_type, "dialect", None)
         if name not in ("sqlite", "postgres", "postgresql"):
             message = "The SQLSpec security backend supports asynchronous SQLite and PostgreSQL configs"

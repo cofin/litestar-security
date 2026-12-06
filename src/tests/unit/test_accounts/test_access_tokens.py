@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -298,6 +299,37 @@ async def test_local_bearer_checks_access_token_revocation(local_key_ring: Local
 
     assert isinstance(await resolver.resolve(verified.claims), expected)
     assert seen == [("access-token-1", "account-1")]
+
+
+async def test_local_bearer_revocation_fails_closed_on_errors_and_missing_jti(local_key_ring: LocalKeyRing) -> None:
+    _, verified = await _issue_and_verify_minimal_access_token(local_key_ring)
+
+    with pytest.raises(ImproperlyConfiguredException, match="AccessTokenRevocationStore"):
+        accounts_module.LocalBearerIdentityResolver(
+            accounts=_LocalAccessStore(_local_access_account()), revocation=cast("Any", object())
+        )
+
+    class FailingRevocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
+            del jti, subject
+            msg = "store offline"
+            raise RuntimeError(msg)
+
+    class NonBoolRevocations:
+        async def is_access_token_revoked(self, jti: str, *, subject: str) -> Any:
+            del jti, subject
+            return 1
+
+    failing_resolver = accounts_module.LocalBearerIdentityResolver(
+        accounts=_LocalAccessStore(_local_access_account()), revocation=FailingRevocations()
+    )
+    assert isinstance(await failing_resolver.resolve(verified.claims), VerificationUnavailable)
+    assert isinstance(await failing_resolver.resolve(replace(verified.claims, token_id=None)), InvalidCredentials)
+
+    non_bool_resolver = accounts_module.LocalBearerIdentityResolver(
+        accounts=_LocalAccessStore(_local_access_account()), revocation=NonBoolRevocations()
+    )
+    assert isinstance(await non_bool_resolver.resolve(verified.claims), VerificationUnavailable)
 
 
 def test_standard_rate_limit_operations_are_public() -> None:

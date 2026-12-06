@@ -51,6 +51,12 @@ Install an extra only for the optional capability your application uses:
    * - ``litestar-security[oauth]``
      - The OAuth and OIDC provider tree. This is a capability marker and does
        not add another distribution dependency.
+   * - ``litestar-security[sqlspec]``
+     - Optional SQLSpec local-account and WebSocket connect-token persistence
+       (``litestar_security.accounts.sqlspec``).
+   * - ``litestar-security[advanced-alchemy]``
+     - Optional Advanced Alchemy local-account and WebSocket connect-token
+       persistence (``litestar_security.accounts.advanced_alchemy``).
 
 Extras are additive, so install the ones a deployment actually uses:
 

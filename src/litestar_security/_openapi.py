@@ -26,9 +26,14 @@ from litestar.openapi.spec import Components, Reference, SecurityRequirement, Se
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.types import Empty
 
-from litestar_security._csrf import CSRF_INTERNAL_EXCLUDE_KEY, SAFE_HTTP_METHODS
 from litestar_security._docs import converted_denial, describes_raised_denial, restated_denial
-from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, RUNTIME_PLAN_OPT_KEY, FrozenDict
+from litestar_security._internal import (
+    CSRF_INTERNAL_EXCLUDE_KEY,
+    GENERATED_ROUTE_OPT_KEY,
+    RUNTIME_PLAN_OPT_KEY,
+    SAFE_HTTP_METHODS,
+    FrozenDict,
+)
 from litestar_security.authentication import (
     AUTH_POLICY_OPT_KEY,
     CSRF_REQUIRED_OPT_KEY,
@@ -375,9 +380,12 @@ class RouteCompiler(Generic[UserT]):
             return
         if isinstance(route, WebSocketRoute):
             self._reject_csrf_metadata(route, route.route_handler)
-            plan = self._compile_policy(
-                route, route.route_handler, self._resolve_route_policy(route, route.route_handler)
-            )
+            policy = self._resolve_route_policy(route, route.route_handler)
+            if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
+                self._raise_route_error(
+                    route, route.route_handler, "Public CSRF cookie issuance is supported only on safe HTTP routes"
+                )
+            plan = self._compile_policy(route, route.route_handler, policy)
             if not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins) and any(
                 self.registry.get_mechanism(name).session_capable for name in plan.participant_names or ()
             ):
@@ -388,12 +396,15 @@ class RouteCompiler(Generic[UserT]):
             return
         asgi_route = cast("ASGIRoute", route)
         self._reject_csrf_metadata(asgi_route, asgi_route.route_handler)
+        policy = self._resolve_route_policy(asgi_route, asgi_route.route_handler)
+        if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
+            self._raise_route_error(
+                asgi_route,
+                asgi_route.route_handler,
+                "Public CSRF cookie issuance is supported only on safe HTTP routes",
+            )
         self._attach_plan(
-            asgi_route,
-            asgi_route.route_handler,
-            self._compile_policy(
-                asgi_route, asgi_route.route_handler, self._resolve_route_policy(asgi_route, asgi_route.route_handler)
-            ),
+            asgi_route, asgi_route.route_handler, self._compile_policy(asgi_route, asgi_route.route_handler, policy)
         )
 
     def unmatched_exclusions(self) -> tuple[str, ...]:
@@ -518,7 +529,18 @@ class RouteCompiler(Generic[UserT]):
                 )
             effective = True
         plan = self._compile_policy(route, route_handler, policy, csrf_required=effective)
-        if derived and csrf_override is None and self.csrf_exempt_header_credentials:
+        header_only_alternative = any(
+            bool(alternative)
+            and all(self.registry.get_mechanism(requirement.name).header_credential for requirement in alternative)
+            for alternative in base_plan.alternatives
+        )
+        if (
+            derived
+            and csrf_override is None
+            and self.csrf_exempt_header_credentials
+            and header_only_alternative
+            and not (route_handler.http_methods <= SAFE_HTTP_METHODS)
+        ):
             return replace(plan, csrf_header_exemption=True)
         return plan
 

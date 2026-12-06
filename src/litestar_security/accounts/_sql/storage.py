@@ -76,6 +76,15 @@ class Storage(ABC, Generic[UserT]):
     def _column(self, name: str) -> str:
         return identifier(str(getattr(self._columns, name)))
 
+    def _try_account_parameter(self, account_id: str) -> str | UUID | None:
+        if not self._columns.uuid_ids:
+            return account_id
+        try:
+            value = UUID(account_id)
+        except ValueError:
+            return None
+        return value if self._dialect == "postgresql" else value.hex
+
     def _account_parameter(self, account_id: str) -> str | UUID:
         if not self._columns.uuid_ids:
             return account_id
@@ -85,8 +94,7 @@ class Storage(ABC, Generic[UserT]):
     def _account_id(self, value: object) -> str:
         return str(UUID(str(value))) if self._columns.uuid_ids else str(value)
 
-    @staticmethod
-    async def _event(execute: Execute, table: str, event: SecurityEvent) -> None:
+    async def _event(self, execute: Execute, event: SecurityEvent) -> None:
         payload = dumps({
             "operation": event.operation,
             "outcome": event.outcome,
@@ -98,7 +106,8 @@ class Storage(ABC, Generic[UserT]):
             "correlation": dict(event.correlation),
         })
         await execute(
-            f"INSERT INTO {table} (row_id, event_id, occurred_at, payload) VALUES (:row_id, :event_id, :at, :payload)",  # noqa: S608 - identifiers are validated
+            f"""INSERT INTO {self._tables.audit} (row_id, event_id, occurred_at, payload)
+                VALUES (:row_id, :event_id, :at, :payload)""",  # noqa: S608 - identifiers are validated
             row_id=str(uuid4()),
             event_id=event.event_id,
             at=timestamp(event.occurred_at),
@@ -153,7 +162,7 @@ class Storage(ABC, Generic[UserT]):
             key_version=protected.key_version,
             ciphertext=protected.ciphertext,
         )
-        await self._event(execute, self._tables.audit, event)
+        await self._event(execute, event)
 
     async def pending_notifications(self, *, limit: int = 100) -> tuple[tuple[str, NotificationCommand], ...]:
         """Read a batch of unexpired deliveries for an application outbox worker."""

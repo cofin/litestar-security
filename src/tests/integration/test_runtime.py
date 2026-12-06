@@ -2134,6 +2134,156 @@ async def test_connect_token_socket_uses_issuing_credential_deadline(credential_
         assert messages[-1] == {"type": "websocket.close", "code": 4401, "reason": "credential_expired"}
 
 
+async def test_connect_token_socket_combines_credential_deadlines() -> None:
+    current = [_NOW]
+    store = InMemoryWebSocketConnectTokenStore()
+    sleeper_delays: list[float] = []
+    messages: list[Message] = []
+    accepted = anyio.Event()
+    expire = anyio.Event()
+    origin = "https://browser.example"
+    bearer_expiry = _NOW + timedelta(minutes=15)
+
+    async def current_security_epoch(_subject_id: str) -> int:
+        return 7
+
+    async def sleeper(delay: float) -> None:
+        sleeper_delays.append(delay)
+        await expire.wait()
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    async def app(scope: Scope, _receive: Receive, send: Send) -> None:
+        assert scope["auth"].expires_at == bearer_expiry
+        await send({"type": "websocket.accept", "subprotocol": None, "headers": []})
+        accepted.set()
+        await anyio.sleep_forever()
+
+    runtime, _, _ = _runtime(
+        outcome=Authenticated(
+            claims="subject-1",
+            evidence=AuthenticationEvidence("bearer", "authorization.bearer", _NOW, expires_at=bearer_expiry),
+        ),
+        extraction=PresentedCredential("token"),
+    )
+    runtime = replace(
+        runtime,
+        websocket=WebSocketSecurityConfig(
+            allowed_origins=frozenset({origin}),
+            connect_token_store=store,
+            current_security_epoch=current_security_epoch,
+            clock=lambda: current[0],
+            sleeper=sleeper,
+        ),
+    )
+    scope = _scope("websocket", route_handler=_WebSocketRouteHandler())
+    scope["headers"] = [(b"origin", origin.encode("ascii"))]
+    issued = await WebSocketConnectTokenService(store=store, clock=lambda: current[0]).issue(
+        principal=Principal(id="subject-1"),
+        context=SecurityContext(session=NullSessionHandle()),
+        route_name="socket",
+        origin=origin,
+        policy_fingerprint=websocket_policy_fingerprint(runtime.resolve_plan(scope)),
+        security_epoch=7,
+    )
+    scope["query_string"] = f"connect_token={issued.value}".encode("ascii")
+    middleware = SecurityMiddleware(app=app, config=runtime)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(middleware, scope, _receive, send)
+            await accepted.wait()
+            current[0] = bearer_expiry
+            expire.set()
+
+    assert sleeper_delays == [900.0]
+    assert messages[-1] == {"type": "websocket.close", "code": 4401, "reason": "credential_expired"}
+
+
+async def test_connect_token_socket_legacy_record_retains_redemption_deadline() -> None:
+    legacy_delays: list[float] = []
+    legacy_messages: list[Message] = []
+    legacy_accepted = anyio.Event()
+    legacy_expire = anyio.Event()
+    origin = "https://browser.example"
+
+    class LegacyConnectTokenStore:
+        def __init__(self) -> None:
+            self._inner = InMemoryWebSocketConnectTokenStore()
+
+        async def create(self, record: WebSocketConnectAuthorization) -> None:
+            legacy = WebSocketConnectAuthorization(
+                connect_token_id=record.connect_token_id,
+                digest=record.digest,
+                subject_id=record.subject_id,
+                security_epoch=record.security_epoch,
+                route_name=record.route_name,
+                origin=record.origin,
+                restrictions=record.restrictions,
+                policy_fingerprint=record.policy_fingerprint,
+                issued_at=record.issued_at,
+                expires_at=record.expires_at,
+            )
+            await self._inner.create(legacy)
+
+        async def consume(
+            self, *, connect_token_id: str, digest: bytes, now: datetime
+        ) -> WebSocketConnectAuthorization | None:
+            return await self._inner.consume(connect_token_id=connect_token_id, digest=digest, now=now)
+
+    legacy_store = LegacyConnectTokenStore()
+
+    async def current_security_epoch(_subject_id: str) -> int:
+        return 7
+
+    async def legacy_sleeper(delay: float) -> None:
+        legacy_delays.append(delay)
+        await legacy_expire.wait()
+
+    async def legacy_send(message: Message) -> None:
+        legacy_messages.append(message)
+
+    async def legacy_app(scope: Scope, _receive: Receive, send: Send) -> None:
+        assert scope["auth"].expires_at == _NOW + timedelta(seconds=30)
+        await send({"type": "websocket.accept", "subprotocol": None, "headers": []})
+        legacy_accepted.set()
+        await anyio.sleep_forever()
+
+    legacy_runtime, _, _ = _runtime()
+    legacy_runtime = replace(
+        legacy_runtime,
+        websocket=WebSocketSecurityConfig(
+            allowed_origins=frozenset({origin}),
+            connect_token_store=legacy_store,
+            current_security_epoch=current_security_epoch,
+            clock=lambda: _NOW,
+            sleeper=legacy_sleeper,
+        ),
+    )
+    legacy_scope = _scope("websocket", route_handler=_WebSocketRouteHandler())
+    legacy_scope["headers"] = [(b"origin", origin.encode("ascii"))]
+    legacy_issued = await WebSocketConnectTokenService(store=legacy_store, clock=lambda: _NOW).issue(
+        principal=Principal(id="subject-1"),
+        context=SecurityContext(session=NullSessionHandle()),
+        route_name="socket",
+        origin=origin,
+        policy_fingerprint=websocket_policy_fingerprint(legacy_runtime.resolve_plan(legacy_scope)),
+        security_epoch=7,
+    )
+    legacy_scope["query_string"] = f"connect_token={legacy_issued.value}".encode("ascii")
+    legacy_middleware = SecurityMiddleware(app=legacy_app, config=legacy_runtime)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(legacy_middleware, legacy_scope, _receive, legacy_send)
+            await legacy_accepted.wait()
+            legacy_expire.set()
+
+    assert legacy_delays == [30.0]
+    assert legacy_messages[-1] == {"type": "websocket.close", "code": 4401, "reason": "credential_expired"}
+
+
 async def test_websocket_revocation_hook_receives_secret_free_session_binding() -> None:
     observed: list[object] = []
     success = Authenticated(

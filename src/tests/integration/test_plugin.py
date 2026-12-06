@@ -2447,9 +2447,89 @@ def test_session_authenticator_cannot_declare_header_credentials() -> None:
     session = _compiler_config(names=("session",), session_names=frozenset({"session"})).mechanisms[0]
     with pytest.raises(ImproperlyConfiguredException, match="Session-capable mechanisms"):
         replace(session, header_credential=True)
+    header = _compiler_config(names=("a",)).mechanisms[0]
+    with pytest.raises(ImproperlyConfiguredException, match="must be a boolean"):
+        replace(header, header_credential=cast("Any", "yes"))
+    with pytest.raises(ImproperlyConfiguredException, match="Cookie-scheme mechanisms"):
+        replace(
+            header,
+            scheme_name="PrimaryCookie",
+            security_scheme=SecurityScheme(type="apiKey", name="primary-cookie", security_scheme_in="cookie"),
+            header_credential=True,
+        )
+    with pytest.raises(ImproperlyConfiguredException, match="Cookie-scheme mechanisms"):
+        replace(
+            header,
+            scheme_name="PrimaryHeader",
+            security_scheme=SecurityScheme(type="apiKey", name="x-primary", security_scheme_in="header"),
+            additional_security_schemes={
+                "ExtraCookie": SecurityScheme(type="apiKey", name="extra-cookie", security_scheme_in="cookie")
+            },
+            header_credential=True,
+        )
 
 
-@pytest.mark.parametrize("cookie", [None, "native-session", "native-session-0", "csrftoken", "preferences"])
+def test_public_csrf_cookie_and_header_exemption_validation_boundaries() -> None:
+    @post("/unsafe-public", auth=public(issue_csrf_cookie=True))
+    async def unsafe_public() -> None:
+        return None
+
+    with pytest.raises(ImproperlyConfiguredException, match="safe HTTP handler"):
+        Litestar(
+            route_handlers=[unsafe_public],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin(SecurityConfig())],
+        )
+
+    @get("/no-native-csrf", auth=public(issue_csrf_cookie=True))
+    async def no_native_csrf() -> None:
+        return None
+
+    with pytest.raises(ImproperlyConfiguredException, match="native CSRF"):
+        Litestar(route_handlers=[no_native_csrf], openapi_config=None, plugins=[SecurityPlugin(SecurityConfig())])
+
+    with pytest.raises(ImproperlyConfiguredException, match="must be a boolean"):
+        SecurityConfig(csrf_exempt_header_credentials=cast("Any", "yes"))
+
+    with pytest.raises(ImproperlyConfiguredException, match="requires native Litestar CSRF"):
+        Litestar(
+            route_handlers=[],
+            openapi_config=None,
+            plugins=[SecurityPlugin(SecurityConfig(csrf_exempt_header_credentials=True))],
+        )
+
+    shared_plugin = SecurityPlugin(SecurityConfig(csrf_exempt_header_credentials=True))
+    Litestar(
+        route_handlers=[],
+        csrf_config=CSRFConfig(secret=token_hex(), cookie_name="csrf-a"),
+        openapi_config=None,
+        plugins=[shared_plugin],
+    )
+    with pytest.raises(ImproperlyConfiguredException, match="cannot share different native CSRF"):
+        Litestar(
+            route_handlers=[],
+            csrf_config=CSRFConfig(secret=token_hex(), cookie_name="csrf-b"),
+            openapi_config=None,
+            plugins=[shared_plugin],
+        )
+
+    @get("/reserved", auth=public(), opt={"litestar_security_internal_csrf_exclude": True})
+    async def reserved() -> None:
+        return None
+
+    with pytest.raises(ImproperlyConfiguredException, match="reserved"):
+        Litestar(
+            route_handlers=[reserved],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin(SecurityConfig())],
+        )
+
+
+@pytest.mark.parametrize(
+    "cookie", [None, "native-session", "native-session-0", "csrftoken", "aux-cookie", "preferences"]
+)
 async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presence(cookie: str | None) -> None:
     @post("/hybrid", auth=any_of("a", "session"))
     async def hybrid() -> None:
@@ -2459,22 +2539,54 @@ async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presen
     async def safe_hybrid() -> None:
         return None
 
+    @post("/session-only", auth=required("session"))
+    async def session_only() -> None:
+        return None
+
+    @post("/both", auth=all_of("a", "session"))
+    async def both() -> None:
+        return None
+
+    @post("/optional-hybrid", auth=optional(any_of("a", "session")))
+    async def optional_hybrid() -> None:
+        return None
+
     @post("/explicit", auth=any_of("a", "session"), csrf_required=True)
     async def explicit() -> None:
         return None
 
     _, middleware = _native_session_backend("server", secure=False)
+    base_config = _compiler_config(names=("a", "session"), session_names=frozenset({"session"}))
+    session_mechanism = replace(
+        base_config.mechanisms[1],
+        additional_security_schemes={
+            "AuxCookie": SecurityScheme(type="apiKey", name="aux-cookie", security_scheme_in="cookie")
+        },
+    )
     config = replace(
-        _compiler_config(names=("a", "session"), session_names=frozenset({"session"})),
-        csrf_exempt_header_credentials=True,
+        base_config, mechanisms=(base_config.mechanisms[0], session_mechanism), csrf_exempt_header_credentials=True
     )
     app = Litestar(
-        route_handlers=[hybrid, safe_hybrid, explicit],
+        route_handlers=[hybrid, safe_hybrid, session_only, both, optional_hybrid, explicit],
         csrf_config=CSRFConfig(secret=token_hex()),
         middleware=[middleware] if cookie != "preferences" else [],
         openapi_config=None,
         plugins=[SecurityPlugin(config)],
     )
+    assert _http_plan(app, "/hybrid", "POST").csrf_header_exemption is True
+    assert _http_plan(app, "/hybrid", "GET").csrf_header_exemption is False
+    assert _http_plan(app, "/session-only", "POST").csrf_header_exemption is False
+    assert _http_plan(app, "/both", "POST").csrf_header_exemption is False
+    assert _http_plan(app, "/explicit", "POST").csrf_header_exemption is False
+    for path, method in (("/hybrid", "GET"), ("/session-only", "POST"), ("/both", "POST")):
+        handler = next(
+            h
+            for route in app.routes
+            if isinstance(route, HTTPRoute) and route.path == path
+            for h in route.route_handlers
+            if method in h.http_methods
+        )
+        assert "exclude_from_csrf" not in handler.opt
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         assert (await client.get("/hybrid", headers={"x-auth-a": "valid"})).status_code == 200
         assert "csrftoken" in client.cookies
@@ -2483,6 +2595,10 @@ async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presen
         assert (await client.post("/hybrid", headers=duplicate_cookies)).status_code == 403
         client.cookies.clear()
         assert (await client.post("/hybrid", headers={"x-auth-session": "valid"})).status_code == 403
+        mixed_headers = {"x-auth-a": "valid", "x-auth-session": "valid"}
+        assert (await client.post("/hybrid", headers=mixed_headers)).status_code == 403
+        assert (await client.post("/optional-hybrid")).status_code == 403
+        assert (await client.post("/session-only", headers={"x-auth-session": "valid"})).status_code == 403
         assert (await client.post("/hybrid", headers={"x-auth-a": "invalid"})).status_code == 401
         assert (await client.post("/explicit", headers={"x-auth-a": "valid"})).status_code == 403
         client.cookies.clear()
@@ -2920,6 +3036,30 @@ def test_csrf_required_is_rejected_outside_http_routes() -> None:
 
     with pytest.raises(ImproperlyConfiguredException, match=r"only on HTTP routes.*asgi /mount"):
         Litestar(route_handlers=[mounted_app], openapi_config=None, plugins=[SecurityPlugin()])
+
+    @websocket("/socket-csrf", auth=public(issue_csrf_cookie=True))
+    async def socket_csrf(socket: WebSocket) -> None:
+        del socket
+
+    with pytest.raises(ImproperlyConfiguredException, match=r"only on safe HTTP routes.*websocket /socket-csrf"):
+        Litestar(
+            route_handlers=[socket_csrf],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin()],
+        )
+
+    @asgi("/mount-csrf", auth=public(issue_csrf_cookie=True), copy_scope=True)
+    async def mounted_csrf(scope: Scope, receive: Receive, send: Send) -> None:
+        del scope, receive, send
+
+    with pytest.raises(ImproperlyConfiguredException, match=r"only on safe HTTP routes.*asgi /mount-csrf"):
+        Litestar(
+            route_handlers=[mounted_csrf],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin()],
+        )
 
 
 @pytest.mark.parametrize(

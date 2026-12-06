@@ -66,11 +66,12 @@ class Sessions(Accounts[UserT]):
         if not inserted:
             message = "Duplicate session identifier"
             raise ValueError(message)
-        await self._event(execute, self._tables.audit, event)
+        await self._event(execute, event)
         return record
 
     async def create(self, command: CreateSessionCommand, *, event: SecurityEvent) -> UserAuthSession:
         """Create one session and its event atomically."""
+        self._account_parameter(command.account_id)
         async with self._connection(write=True) as execute:
             await self._account_row(execute, command.account_id, lock=True)
             return await self._create_session(execute, command, event)
@@ -89,11 +90,14 @@ class Sessions(Accounts[UserT]):
 
     async def list_for_account(self, account_id: str) -> tuple[UserAuthSession, ...]:
         """List current sessions for one account."""
+        parameter = self._try_account_parameter(account_id)
+        if parameter is None:
+            return ()
         async with self._connection() as execute:
             rows = await execute(
                 f"""SELECT * FROM {self._tables.session} WHERE account_id = :account_id AND expires_at > :now
                     ORDER BY created_at, session_id""",  # noqa: S608 - validated identifier
-                account_id=self._account_parameter(account_id),
+                account_id=parameter,
                 now=timestamp(self._clock()),
             )
             return tuple(self._session(row) for row in rows)
@@ -128,6 +132,9 @@ class Sessions(Accounts[UserT]):
     async def _revoke_sessions(
         self, account_id: str, event: SecurityEvent, *, only: str | None = None, except_id: str | None = None
     ) -> int:
+        parameter = self._try_account_parameter(account_id)
+        if parameter is None:
+            return 0
         parameters: dict[str, str] = {}
         clause = ""
         if only is not None:
@@ -141,18 +148,19 @@ class Sessions(Accounts[UserT]):
             rows = await execute(
                 f"""DELETE FROM {self._tables.session} WHERE account_id = :account_id AND expires_at > :now
                     {clause} RETURNING session_id""",  # noqa: S608 - validated identifier and fixed clauses
-                account_id=self._account_parameter(account_id),
+                account_id=parameter,
                 now=timestamp(self._clock()),
                 **parameters,
             )
             if rows:
-                await self._event(execute, self._tables.audit, event)
+                await self._event(execute, event)
             return len(rows)
 
     async def rebind(
         self, prior_session_id: str, command: CreateSessionCommand, *, event: SecurityEvent
     ) -> UserAuthSession | None:
         """Replace a prior browser session with a newly authenticated session."""
+        self._account_parameter(command.account_id)
         async with self._connection(write=True) as execute:
             await self._account_row(execute, command.account_id, lock=True)
             row = first(

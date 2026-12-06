@@ -130,7 +130,10 @@ def valid_percent_encoding(value: str) -> bool:
 
 def canonical_hostname(value: str) -> str | None:
     if ":" in value:
-        return IPv6Address(value).compressed
+        try:
+            return IPv6Address(value).compressed
+        except AddressValueError:
+            return None
     try:
         return str(IPv4Address(value))
     except AddressValueError:

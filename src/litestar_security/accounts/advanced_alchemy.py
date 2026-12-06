@@ -3,8 +3,10 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import cast
 
 from advanced_alchemy.config import SQLAlchemyAsyncConfig
+from anyio import CancelScope
 from sqlalchemy import BigInteger, Text, false, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -45,6 +47,9 @@ class SecurityBackend(Backend[UserT]):
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         """Select the async engine dialect and a security table layout."""
+        if not isinstance(cast("object", config), SQLAlchemyAsyncConfig):
+            message = "The Advanced Alchemy security backend supports asynchronous SQLite and PostgreSQL engines"
+            raise TypeError(message)
         self._engine = config.get_engine()
         dialect = self._engine.dialect.name
         if dialect not in ("sqlite", "postgresql"):
@@ -69,8 +74,18 @@ class SecurityBackend(Backend[UserT]):
                 result = await connection.execute(text(statement), parameters)
                 return [dict(row) for row in result.mappings()] if result.returns_rows else []
 
-            if write and self._dialect == "sqlite":
-                await connection.exec_driver_sql("BEGIN IMMEDIATE")
-            yield execute
-            if write:
+            if not write:
+                yield execute
+                return
+            await connection.begin()
+            if self._dialect == "sqlite":
+                raw = await connection.get_raw_connection()
+                if not getattr(raw.driver_connection, "in_transaction", False):
+                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                yield execute
                 await connection.commit()
+            except BaseException:
+                with CancelScope(shield=True):
+                    await connection.rollback()
+                raise

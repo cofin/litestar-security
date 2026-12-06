@@ -22,7 +22,13 @@ from litestar.handlers import WebsocketRouteHandler
 
 from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
 from litestar_security.context import CredentialRestrictions, Principal, SecurityContext
-from litestar_security.websocket._internal import HTTP_ORIGIN_PREFIXES, aware_utc, strict_text, validate_origin
+from litestar_security.websocket._internal import (
+    HTTP_ORIGIN_PREFIXES,
+    aware_utc,
+    normalize_allowed_origins,
+    strict_text,
+    validate_origin,
+)
 from litestar_security.websocket._lifecycle import websocket_policy_fingerprint
 
 __all__ = (
@@ -100,7 +106,7 @@ class WebSocketConnectAuthorization:
         ):
             message = "WebSocket connect token record is invalid"
             raise ValueError(message)
-        validate_origin(self.origin, native=not self.origin.startswith(HTTP_ORIGIN_PREFIXES))
+        validate_origin(self.origin, native=not self.origin.lower().startswith(HTTP_ORIGIN_PREFIXES))
         object.__setattr__(self, "issued_at", issued_at)
         object.__setattr__(self, "expires_at", expires_at)
         object.__setattr__(self, "credential_expires_at", credential_expires_at)
@@ -309,6 +315,12 @@ class WebSocketConnectTokenIssuer:
     ttl: timedelta = timedelta(seconds=30)
     allowed_native_origins: frozenset[str] = frozenset()
 
+    def __post_init__(self) -> None:
+        """Normalize and validate configured native WebSocket origins."""
+        object.__setattr__(
+            self, "allowed_native_origins", normalize_allowed_origins(self.allowed_native_origins, native=True)
+        )
+
     async def issue(  # noqa: PLR0913 - every security binding remains an explicit keyword
         self,
         route_name: str,
@@ -357,7 +369,10 @@ class WebSocketConnectTokenIssuer:
         if not isinstance(plan, runtime_plan_type):
             message = f"WebSocket connect token route {route_name!r} has an invalid compiled security runtime plan"
             raise ImproperlyConfiguredException(detail=message)
-        if not origin.startswith(HTTP_ORIGIN_PREFIXES) and origin not in self.allowed_native_origins:
+        if not strict_text(origin):
+            message = "WebSocket connect token origin must be non-empty text"
+            raise ImproperlyConfiguredException(detail=message)
+        if not origin.lower().startswith(HTTP_ORIGIN_PREFIXES) and origin not in self.allowed_native_origins:
             message = "WebSocket connect token native origin must be allowed"
             raise ImproperlyConfiguredException(detail=message)
         service = WebSocketConnectTokenService(
