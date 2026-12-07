@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from ipaddress import AddressValueError, IPv6Address
 from typing import Any, Generic, Literal, TypeAlias, TypeVar, cast
 from urllib.parse import urlsplit
 
@@ -629,7 +630,13 @@ def _https_url(value: object, *, origin_only: bool = False) -> bool:
     hostname = parts.hostname
     if not hostname or parts.username is not None or parts.password is not None or (port is not None and port < 1):
         return False
-    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+    if ":" in hostname:
+        try:
+            formatted_host = f"[{IPv6Address(hostname).compressed}]"
+        except AddressValueError:
+            return False
+    else:
+        formatted_host = hostname
     canonical_netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
     if parts.netloc != canonical_netloc:
         return False

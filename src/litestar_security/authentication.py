@@ -769,6 +769,7 @@ class SecurityRuntimeConfig(Generic[UserT]):
     plan_lookup: Callable[[Scope], SecurityRuntimePlan] | None = field(default=None, repr=False)
     native_csrf: CSRFConfig | None = field(default=None, repr=False)
     csrf_session_cookie: str | None = None
+    csrf_extra_cookies: frozenset[str] = frozenset()
     csrf_cookie_names: frozenset[str] = field(init=False, repr=False)
     _default_plan: SecurityRuntimePlan = field(init=False, repr=False)
 
@@ -776,6 +777,7 @@ class SecurityRuntimeConfig(Generic[UserT]):
         """Compile the implicit route plan once."""
         csrf_cookie = self.native_csrf.cookie_name if self.native_csrf is not None else None
         cookie_names = {name for name in (csrf_cookie, self.csrf_session_cookie) if name is not None}
+        cookie_names.update(self.csrf_extra_cookies)
         for mechanism in self.registry.mechanisms:
             for scheme in (mechanism.security_scheme, *mechanism.additional_security_schemes.values()):
                 if scheme is not None and scheme.security_scheme_in == "cookie" and scheme.name is not None:

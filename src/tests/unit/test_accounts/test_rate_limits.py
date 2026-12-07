@@ -349,11 +349,12 @@ def test_process_rate_limit_lock_supports_separate_event_loop_threads() -> None:
     assert second_entered.is_set()
 
 
-async def test_store_rate_limiter_serializes_each_multi_bucket_acquire() -> None:
+async def test_store_rate_limiter_serializes_each_multi_bucket_acquire(clock: FakeClock) -> None:
     consumed: list[str] = []
     limiter = ObservingLimiter(
         policies={"concurrent": accounts_module.RateLimitPolicy(limit=5, window=timedelta(minutes=1))},
         store=InterleavingStore(),
+        clock=clock,
         consumed=consumed,
     )
     first = accounts_module.RateLimitAttempt(operation="concurrent", client_key="client-a", subject_digest="subject-a")

@@ -25,7 +25,19 @@ _ASCII_CONTROL_LIMIT = 32
 RESERVED_QUERY_PARAMETERS = frozenset({"access_token", "authorization", "bearer", "jwt", "token"})
 HTTP_ORIGIN_PREFIXES = ("http://", "https://")
 _HTTP_DEFAULT_PORTS = {"http": 80, "https": 443}
-_SPECIAL_SCHEMES = frozenset({"file", "ftp", "http", "https", "ws", "wss"})
+_DISALLOWED_NATIVE_SCHEMES = frozenset({
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "http",
+    "https",
+    "javascript",
+    "vbscript",
+    "ws",
+    "wss",
+})
 _MAXIMUM_HOST_LENGTH = 253
 _MAXIMUM_HOST_LABEL_LENGTH = 63
 
@@ -107,9 +119,9 @@ def _is_canonical_origin(value: str, *, native: bool) -> bool:
     ):
         return False
     if native:
-        if not parsed.scheme or parsed.scheme in _SPECIAL_SCHEMES or port is not None:
+        if not parsed.scheme or parsed.scheme in _DISALLOWED_NATIVE_SCHEMES or port is not None:
             return False
-    elif parsed.scheme not in _HTTP_DEFAULT_PORTS:
+    elif parsed.scheme not in _HTTP_DEFAULT_PORTS or (port is not None and port < 1):
         return False
     hostname = canonical_hostname(parsed.hostname)
     if hostname is None:

@@ -33,6 +33,8 @@ def test_websocket_config_accepts_only_canonical_serialized_origins(origin: str)
         "https://TRUSTED.example",
         "https://trusted.example:443",
         "http://trusted.example:80",
+        "http://trusted.example:0",
+        "https://trusted.example:0",
         "https://trusted.example/",
         "https://trusted.example.",
         "https://trusted..example",
@@ -82,6 +84,11 @@ def test_websocket_config_accepts_exact_native_origins_separately() -> None:
         "tauri://[not:ipv6]",
         "https://localhost",
         "file://localhost",
+        "about://localhost",
+        "blob://localhost",
+        "data://localhost",
+        "javascript://localhost",
+        "vbscript://localhost",
     ],
 )
 def test_native_allowlist_rejects_noncanonical_origins(origin: str) -> None:
