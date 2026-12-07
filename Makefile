@@ -135,10 +135,11 @@ pre-release:                                       ## Start a pre-release: make 
 		exit 1; \
 	fi
 	@echo "${INFO} Preparing pre-release $(version)... 🧪"
-	@make clean
-	@make build
+	@$(MAKE) clean
 	@uv run bump-my-version bump --new-version $(version) pre
 	@uv lock --upgrade-package litestar-security >/dev/null 2>&1
+	@$(MAKE) docs
+	@$(MAKE) build
 	@echo "${OK} Pre-release $(version) complete 🧪"
 	@echo ""
 	@echo "${INFO} Next steps:"

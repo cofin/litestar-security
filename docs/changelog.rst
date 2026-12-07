@@ -1,6 +1,29 @@
 Changelog
 =========
 
+0.10.1
+------
+
+Fixed
+~~~~~
+
+* Header-credential CSRF exemption (``csrf_exempt_header_credentials=True``)
+  now preserves CSRF validation when the OAuth browser-binding cookie
+  (``__Host-litestar-security-oauth``) is present on an OAuth-enabled app.
+* ``litestar security routes`` marks ``native (header-exempt)`` only on unsafe
+  HTTP methods of multi-method hybrid handlers rather than on safe methods that
+  still issue the CSRF cookie.
+* :class:`~litestar_security.providers.iap.GoogleIAPConfig` and
+  :class:`~litestar_security.providers.iap.GoogleIAPRequestAudience` validate
+  bracketed IPv6 hostnames with ``ipaddress.IPv6Address`` and require
+  compressed canonical form.
+* :class:`~litestar_security.websocket.WebSocketSecurityConfig` rejects port
+  ``0`` in HTTP(S) ``allowed_origins`` and rejects opaque or script schemes
+  (``about``, ``blob``, ``data``, ``javascript``, ``vbscript``) in
+  ``allowed_native_origins``.
+* ``make pre-release`` bumps the version and updates ``uv.lock`` before
+  building documentation and distributions, matching ``make release``.
+
 0.10.0
 ------
 

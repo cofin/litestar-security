@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from click.testing import CliRunner
-from litestar import Litestar, Router, get, post
+from litestar import Litestar, Router, get, post, route
 from litestar.cli._utils import LitestarEnv
 from litestar.cli.main import litestar_group
 from litestar.config.csrf import CSRFConfig
@@ -167,8 +167,12 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
     async def hybrid() -> None:
         return None
 
+    @route("/multi", http_method=["GET", "POST"], auth=any_of("api-key", "session"))
+    async def multi() -> None:
+        return None
+
     app = Litestar(
-        route_handlers=[hybrid],
+        route_handlers=[hybrid, multi],
         csrf_config=CSRFConfig(secret="s" * 32),
         openapi_config=None,
         plugins=[
@@ -196,4 +200,11 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
     result = _run(app, "routes")
 
     assert result.exit_code == 0, result.output
-    assert "native (header-exempt)" in result.output
+    lines = result.output.splitlines()
+    hybrid_line = next(line for line in lines if "/hybrid" in line)
+    multi_get_line = next(line for line in lines if "/multi" in line and "GET" in line)
+    multi_post_line = next(line for line in lines if "/multi" in line and "POST" in line)
+    assert "native (header-exempt)" in hybrid_line
+    assert "native (header-exempt)" in multi_post_line
+    assert "native" in multi_get_line
+    assert "header-exempt" not in multi_get_line

@@ -6,7 +6,7 @@ import click
 from litestar.routes import HTTPRoute
 
 from litestar_security.__metadata__ import __project__, __version__
-from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
+from litestar_security._internal import RUNTIME_PLAN_OPT_KEY, SAFE_HTTP_METHODS
 from litestar_security.authentication import is_generated_options_handler
 from litestar_security.guards import AuthorizationPredicate
 
@@ -111,7 +111,10 @@ def routes_command(app: "Litestar") -> None:
             )
             csrf_text = (
                 f"{plan.csrf_enforcement} (header-exempt)"
-                if plan is not None and plan.csrf_enforcement and plan.csrf_header_exemption
+                if plan is not None
+                and plan.csrf_enforcement
+                and plan.csrf_header_exemption
+                and method not in SAFE_HTTP_METHODS
                 else (plan.csrf_enforcement if plan is not None and plan.csrf_enforcement else "-")
             )
             table.add_row(

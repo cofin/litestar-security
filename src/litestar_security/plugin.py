@@ -150,12 +150,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         self._configure_csrf(app_config)
         self._validate_local_session_backend(app_config, native_sessions)
 
-        native_csrf = app_config.csrf_config if self.config.csrf_exempt_header_credentials else None
-        session_cookie: str | None = None
-        if native_csrf is not None and native_sessions:
-            backend = native_sessions[0][1].kwargs.get("backend")
-            session_cookie = getattr(getattr(backend, "config", None), "key", None)
-        runtime, middleware = self._get_runtime(native_csrf=native_csrf, session_cookie=session_cookie)
+        native_csrf, session_cookie, csrf_extra_cookies = self._csrf_runtime_cookies(app_config, native_sessions)
+        runtime, middleware = self._get_runtime(
+            native_csrf=native_csrf, session_cookie=session_cookie, csrf_extra_cookies=csrf_extra_cookies
+        )
         self._configure_api_key_lifespan(app_config)
         openapi_config = app_config.openapi_config
         schemes: OpenAPISchemeSet | None = None
@@ -231,7 +229,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             self._headers_hooks = configure_security_headers(app_config, headers, self._headers_hooks)
 
     def _get_runtime(
-        self, *, native_csrf: CSRFConfig | None = None, session_cookie: str | None = None
+        self,
+        *,
+        native_csrf: CSRFConfig | None = None,
+        session_cookie: str | None = None,
+        csrf_extra_cookies: frozenset[str] = frozenset(),
     ) -> tuple[SecurityRuntimeConfig[UserT], DefineMiddleware]:
         if self._runtime_config is None:
             slots = list(self.config.slots)
@@ -308,12 +310,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 websocket=self.config.websocket,
                 native_csrf=native_csrf,
                 csrf_session_cookie=session_cookie,
+                csrf_extra_cookies=csrf_extra_cookies,
             )
             self._middleware = DefineMiddleware(SecurityMiddlewareWrapper, config=self._runtime_config)
-        elif (self._runtime_config.native_csrf, self._runtime_config.csrf_session_cookie) != (
-            native_csrf,
-            session_cookie,
-        ):
+        elif (
+            self._runtime_config.native_csrf,
+            self._runtime_config.csrf_session_cookie,
+            self._runtime_config.csrf_extra_cookies,
+        ) != (native_csrf, session_cookie, csrf_extra_cookies):
             message = "SecurityPlugin cannot share different native CSRF or session cookie configurations"
             raise ImproperlyConfiguredException(detail=message)
         return self._runtime_config, cast("DefineMiddleware", self._middleware)
@@ -450,6 +454,23 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                     owner = SecurityPlugin._owner_name(layer).title()
                     message = f"{owner} contains competing native Litestar security declarations"
                     raise ImproperlyConfiguredException(detail=message)
+
+    def _csrf_runtime_cookies(
+        self, app_config: AppConfig, native_sessions: Sequence[tuple[int, DefineMiddleware]]
+    ) -> tuple[CSRFConfig | None, str | None, frozenset[str]]:
+        native_csrf = app_config.csrf_config if self.config.csrf_exempt_header_credentials else None
+        if native_csrf is None:
+            return None, None, frozenset()
+        session_cookie: str | None = None
+        if native_sessions:
+            backend = native_sessions[0][1].kwargs.get("backend")
+            session_cookie = getattr(getattr(backend, "config", None), "key", None)
+        extra_cookies: frozenset[str] = frozenset()
+        if self.config.oauth is not None:
+            from litestar_security.providers.oauth import OAUTH_BINDING_COOKIE_NAME  # noqa: PLC0415 - the OAuth tree loads only when configured
+
+            extra_cookies = frozenset({OAUTH_BINDING_COOKIE_NAME})
+        return native_csrf, session_cookie, extra_cookies
 
     def _configure_csrf(self, app_config: AppConfig) -> None:
         existing = app_config.csrf_config

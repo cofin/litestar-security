@@ -6,8 +6,9 @@ from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from litestar import Litestar, Request, Response
+from litestar import Litestar, Request, Response, post
 from litestar.config.app import AppConfig
+from litestar.config.csrf import CSRFConfig
 from litestar.datastructures import Cookie
 from litestar.di import Provide
 from litestar.exceptions import (
@@ -21,7 +22,7 @@ from litestar.exceptions import (
 from litestar.stores.memory import MemoryStore
 from litestar.testing import AsyncTestClient
 
-from litestar_security import SecurityConfig, SecurityPlugin
+from litestar_security import SecurityConfig, SecurityPlugin, any_of
 from litestar_security.accounts import (
     LocalAccount,
     PasswordReauthenticationProof,
@@ -33,9 +34,18 @@ from litestar_security.accounts import (
     TokenPair,
     build_mfa_routes,
 )
-from litestar_security.authentication import AuthenticationEvidence, InvalidCredentials, VerificationUnavailable
+from litestar_security.authentication import (
+    Authenticated,
+    AuthenticationEvidence,
+    AuthenticationMechanism,
+    InvalidCredentials,
+    NoCredentials,
+    PresentedCredential,
+    VerificationUnavailable,
+)
 from litestar_security.context import Principal
 from litestar_security.providers.oauth import (
+    OAUTH_BINDING_COOKIE_NAME,
     AccountLinkError,
     InvalidOAuthCallback,
     InvalidProviderGrantError,
@@ -2227,3 +2237,73 @@ async def test_from_step_up_service_rejects_wrong_purpose_missing_transport_and_
             "/auth/oauth/example/link", json={"step_up_grant": issued_for_link.json()["grant"]}, follow_redirects=False
         )
         assert missing_headers.status_code == 401
+
+
+async def test_header_csrf_exemption_enforces_csrf_when_oauth_binding_cookie_is_present() -> None:
+    class _HeaderSlot:
+        name = "slot-header"
+
+        def extract(self, connection: Any) -> object:
+            value = connection.headers.get("x-auth-token")
+            return PresentedCredential(value) if value is not None else NoCredentials()
+
+    class _SessionSlot:
+        name = "slot-session"
+
+        def extract(self, connection: Any) -> object:
+            del connection
+            return NoCredentials()
+
+    class _Auth:
+        def __init__(self, name: str, slot: str) -> None:
+            self.name = name
+            self.slot = slot
+            self.participates_by_default = True
+
+        async def authenticate(self, credential: object, connection: Any) -> object:
+            del connection
+            if credential != "valid":
+                return InvalidCredentials()
+            return Authenticated(
+                claims="account-1",
+                evidence=AuthenticationEvidence(mechanism=self.name, slot=self.slot, authenticated_at=NOW),
+            )
+
+    class _Resolver:
+        async def resolve(self, claims: object) -> Principal[object]:
+            return Principal(id=str(claims))
+
+    @post("/hybrid", auth=any_of("header", "session"))
+    async def hybrid() -> None:
+        return None
+
+    app = Litestar(
+        route_handlers=[hybrid],
+        csrf_config=CSRFConfig(secret="s" * 32),
+        openapi_config=None,
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    oauth=oauth_config(register_routes=False),
+                    slots=(_HeaderSlot(), _SessionSlot()),  # type: ignore[arg-type]
+                    mechanisms=(
+                        AuthenticationMechanism(
+                            authenticator=_Auth("header", "slot-header"),  # type: ignore[arg-type]
+                            resolver=_Resolver(),
+                            header_credential=True,
+                        ),
+                        AuthenticationMechanism(
+                            authenticator=_Auth("session", "slot-session"),  # type: ignore[arg-type]
+                            resolver=_Resolver(),
+                            session_capable=True,
+                        ),
+                    ),
+                    csrf_exempt_header_credentials=True,
+                )
+            )
+        ],
+    )
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        assert (await client.post("/hybrid", headers={"x-auth-token": "valid"})).status_code == 201
+        client.cookies.set(OAUTH_BINDING_COOKIE_NAME, "binding-value")
+        assert (await client.post("/hybrid", headers={"x-auth-token": "valid"})).status_code == 403
