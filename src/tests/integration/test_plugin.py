@@ -34,6 +34,7 @@ from litestar import (
 )
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
+from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency, Provide
 from litestar.enums import HttpMethod, ScopeType
 from litestar.exceptions import (
@@ -44,7 +45,7 @@ from litestar.exceptions import (
     ServiceUnavailableException,
     TooManyRequestsException,
 )
-from litestar.middleware import DefineMiddleware
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.middleware.csrf import generate_csrf_token
 from litestar.middleware.session.base import BaseSessionBackend, SessionMiddleware
 from litestar.middleware.session.client_side import CookieBackendConfig
@@ -57,7 +58,7 @@ from litestar.plugins import CLIPlugin, CLIPluginProtocol, InitPlugin, ReceiveRo
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_400_BAD_REQUEST
 from litestar.testing import AsyncTestClient, TestClient
-from litestar.types import Empty, Receive, Scope, Send
+from litestar.types import ASGIApp, Empty, Receive, Scope, Send
 
 import litestar_security.accounts as accounts_module
 from litestar_security import (
@@ -1973,6 +1974,23 @@ def _local_session_accounts() -> Any:
     return SimpleNamespace(**{name: lambda *_args, **_kwargs: None for name in capability_names})
 
 
+class _BareSessionMiddleware(ASGIMiddleware, SessionMiddleware[Any]):
+    """Bare ``ASGIMiddleware``-style session middleware matching Litestar 3's contract."""
+
+    def __init__(self, *, backend: BaseSessionBackend[Any]) -> None:
+        self.backend = backend
+        self.scopes = tuple(backend.config.scopes or (ScopeType.HTTP, ScopeType.WEBSOCKET))
+        self.exclude_opt_key = backend.config.exclude_opt_key
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+        connection = ASGIConnection[Any, Any, Any, Any](scope, receive=receive, send=send)
+        scope["session"] = await self.backend.load_from_connection(connection)
+        await next_app(scope, receive, self.create_send_wrapper(connection))
+
+
+_BareSessionMiddleware.__call__ = ASGIMiddleware.__call__  # type: ignore[method-assign]
+
+
 def _native_session_backend(  # noqa: PLR0913
     kind: Literal["client", "server"],
     *,
@@ -1981,7 +1999,7 @@ def _native_session_backend(  # noqa: PLR0913
     scopes: set[ScopeType] | None = None,
     secure: bool = True,
     httponly: bool = True,
-) -> tuple[BaseSessionBackend[Any], DefineMiddleware]:
+) -> tuple[BaseSessionBackend[Any], DefineMiddleware | SessionMiddleware[Any]]:
     configured_scopes = scopes if scopes is not None else {ScopeType.HTTP, ScopeType.WEBSOCKET}
     if kind == "client":
         config = CookieBackendConfig(
@@ -1997,7 +2015,8 @@ def _native_session_backend(  # noqa: PLR0913
             key=key, max_age=max_age, scopes=configured_scopes, secure=secure, httponly=httponly
         )
     middleware = config.middleware
-    return cast("BaseSessionBackend[Any]", middleware.kwargs["backend"]), middleware
+    backend = middleware.kwargs["backend"] if isinstance(middleware, DefineMiddleware) else middleware.backend
+    return cast("BaseSessionBackend[Any]", backend), middleware
 
 
 def _local_session_auth(*, binding: SessionBindingConfig | None = None) -> Any:
@@ -3464,7 +3483,7 @@ def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa
         "registration": registration,
         "route_prefix": "/identity",
     }
-    session_middleware: DefineMiddleware | None = None
+    session_middleware: DefineMiddleware | SessionMiddleware[Any] | None = None
     csrf_config: CSRFConfig | None = None
     if mode in {"session", "hybrid"}:
         config_kwargs["binding"] = SessionBindingConfig(pepper=b"b" * 32, max_age=600)
@@ -3914,11 +3933,29 @@ def test_csrf_required_rejects_non_true_values(value: object) -> None:
 
 
 @pytest.mark.parametrize(
+    "safe_methods",
+    [{"GET", "HEAD", "OPTIONS"}, {"GET", "HEAD", "OPTIONS", "QUERY"}],
+    ids=["baseline-safe-methods", "with-query-safe-method"],
+)
+def test_native_csrf_accepts_default_safe_methods_with_and_without_query(safe_methods: set[str]) -> None:
+    csrf = CSRFConfig(secret=token_hex(), safe_methods=cast("Any", set(safe_methods)))
+
+    result = SecurityPlugin().on_app_init(AppConfig(csrf_config=csrf))
+
+    assert result.csrf_config is csrf
+
+
+@pytest.mark.parametrize(
     ("csrf_config", "match"),
     [
         (CSRFConfig(secret=token_hex(), exclude="/unsafe"), "route policy"),
         (CSRFConfig(secret=token_hex(), safe_methods={"GET", "POST"}), "unsafe HTTP methods"),
         (CSRFConfig(secret=token_hex(), safe_methods={"GET", "HEAD"}), "GET, HEAD, and OPTIONS"),
+        (CSRFConfig(secret=token_hex(), safe_methods=cast("Any", {"GET", "HEAD", "QUERY"})), "GET, HEAD, and OPTIONS"),
+        (
+            CSRFConfig(secret=token_hex(), safe_methods=cast("Any", {"GET", "HEAD", "OPTIONS", "QUERY", "POST"})),
+            "unsafe HTTP methods",
+        ),
         (CSRFConfig(secret=token_hex(), exclude_from_csrf_key=" "), "opt key"),
         (CSRFConfig(secret=token_hex(), exclude_from_csrf_key="auth"), "reserved"),
         (CSRFConfig(secret=token_hex(), exclude_from_csrf_key="csrf_required"), "reserved"),
@@ -3929,6 +3966,8 @@ def test_csrf_required_rejects_non_true_values(value: object) -> None:
         "path-exclusion",
         "unsafe-safe-method",
         "missing-safe-method",
+        "query-without-options",
+        "query-with-unsafe-method",
         "blank-opt-key",
         "policy-opt-key",
         "csrf-required-opt-key",
@@ -4518,9 +4557,12 @@ def test_local_session_native_backends_have_registry_and_openapi_parity(
     registry = runtime.registry
     session_mechanism = registry.get_mechanism("session")
     native_middleware_count = sum(
-        isinstance(item, DefineMiddleware)
-        and isinstance(item.middleware, type)
-        and issubclass(item.middleware, SessionMiddleware)
+        isinstance(item, SessionMiddleware)
+        or (
+            isinstance(item, DefineMiddleware)
+            and isinstance(item.middleware, type)
+            and issubclass(item.middleware, SessionMiddleware)
+        )
         for item in app.middleware
     )
 
@@ -4701,14 +4743,100 @@ def test_local_token_profile_rejects_a_second_bearer_owner(
         )
 
 
-def test_duplicate_native_sessions_fail_startup() -> None:
-    sessions = [
-        DefineMiddleware(SessionMiddleware, backend=object()),
-        DefineMiddleware(SessionMiddleware, backend=object()),
-    ]
-
+@pytest.mark.parametrize(
+    "sessions",
+    [
+        [DefineMiddleware(SessionMiddleware, backend=object()), DefineMiddleware(SessionMiddleware, backend=object())],
+        [
+            _BareSessionMiddleware(backend=_native_session_backend("client")[0]),
+            _BareSessionMiddleware(backend=_native_session_backend("client")[0]),
+        ],
+        [
+            DefineMiddleware(SessionMiddleware, backend=object()),
+            _BareSessionMiddleware(backend=_native_session_backend("client")[0]),
+        ],
+    ],
+    ids=["define-and-define", "bare-and-bare", "define-and-bare"],
+)
+def test_duplicate_native_sessions_fail_startup(sessions: list[object]) -> None:
     with pytest.raises(ImproperlyConfiguredException, match="multiple native Litestar session"):
-        SecurityPlugin().on_app_init(AppConfig(middleware=sessions))
+        SecurityPlugin().on_app_init(AppConfig(middleware=cast("Any", sessions)))
+
+
+def test_bare_asgi_session_middleware_integrates_with_local_session_and_ordering() -> None:
+    csrf = CSRFConfig(secret=token_hex())
+    binding = SessionBindingConfig(
+        pepper=b"binding-pepper-for-plugin-tests!",
+        cookie_name="bare-binding",
+        secure=False,
+        allow_insecure=True,
+        max_age=600,
+    )
+    local_auth = _local_session_auth(binding=binding)
+    backend, _ = _native_session_backend("client", key="bare-session", secure=False)
+    bare_middleware = _BareSessionMiddleware(backend=backend)
+
+    @get("/session", auth=public())
+    async def session_handler(request: Request) -> dict[str, str]:
+        return {"session_type": type(request.auth.session).__name__}
+
+    app = Litestar(
+        route_handlers=[session_handler],
+        csrf_config=csrf,
+        middleware=[bare_middleware],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
+    )
+    security_middleware = next(
+        item
+        for item in app.middleware
+        if isinstance(item, DefineMiddleware) and item.middleware is SecurityMiddlewareWrapper
+    )
+
+    assert app.middleware.index(bare_middleware) < app.middleware.index(security_middleware)
+    with TestClient(app) as client:
+        response = client.get("/session")
+    assert response.status_code == HTTP_200_OK
+    assert response.json() == {"session_type": "LitestarSessionHandle"}
+
+    http_only_backend, _ = _native_session_backend("client", key="bare-session", scopes={ScopeType.HTTP}, secure=False)
+    with pytest.raises(ImproperlyConfiguredException, match="HTTP and WebSocket"):
+        SecurityPlugin(SecurityConfig(local_auth=local_auth)).on_app_init(
+            AppConfig(csrf_config=csrf, middleware=[_BareSessionMiddleware(backend=http_only_backend)])
+        )
+
+    with pytest.raises(ImproperlyConfiguredException, match="requires one native"):
+        SecurityPlugin(SecurityConfig(local_auth=local_auth)).on_app_init(
+            AppConfig(csrf_config=csrf, middleware=[cast("Any", SessionMiddleware)])
+        )
+
+
+@pytest.mark.parametrize("cookie", [None, "bare-session", "bare-session-0", "preferences"])
+async def test_header_csrf_exemption_detects_bare_asgi_session_middleware_cookie(cookie: str | None) -> None:
+    @post("/hybrid", auth=any_of("a", "session"))
+    async def hybrid() -> None:
+        return None
+
+    backend, _ = _native_session_backend("client", key="bare-session", secure=False)
+    bare_middleware = _BareSessionMiddleware(backend=backend)
+    config = replace(
+        _compiler_config(names=("a", "session"), session_names=frozenset({"session"})),
+        csrf_exempt_header_credentials=True,
+    )
+    app = Litestar(
+        route_handlers=[hybrid],
+        csrf_config=CSRFConfig(secret=token_hex()),
+        middleware=[bare_middleware],
+        openapi_config=None,
+        plugins=[SecurityPlugin(config)],
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        if cookie is not None:
+            client.cookies.set(cookie, "present")
+        response = await client.post("/hybrid", headers={"x-auth-a": "valid"})
+
+    assert response.status_code == (HTTP_201_CREATED if cookie in (None, "preferences") else 403)
 
 
 def test_foreign_security_wrapper_fails_startup() -> None:

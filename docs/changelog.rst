@@ -1,6 +1,21 @@
 Changelog
 =========
 
+0.10.2
+------
+
+Fixed
+~~~~~
+
+* ``SAFE_HTTP_METHODS`` now includes ``"QUERY"`` so default ``CSRFConfig``
+  configurations with ``QUERY`` pass startup validation while keeping ``GET``,
+  ``HEAD``, and ``OPTIONS`` required across Litestar 2.15+ and Litestar 3.
+* :class:`~litestar_security.SecurityPlugin` and the security middleware stack
+  now detect bare ``ASGIMiddleware`` ``SessionMiddleware`` instances alongside
+  ``DefineMiddleware``-wrapped ones for duplicate detection, middleware
+  ordering, local-session validation, CSRF session-cookie checks, and owned
+  session stacking.
+
 0.10.1
 ------
 

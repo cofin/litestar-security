@@ -22,7 +22,7 @@ from litestar.exceptions import (
     ServiceUnavailableException,
     WebSocketDisconnect,
 )
-from litestar.middleware import DefineMiddleware
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.middleware.session.base import BaseSessionBackend, SessionMiddleware
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.middleware.session.server_side import ServerSideSessionConfig
@@ -449,11 +449,35 @@ async def test_native_exception_dispatch_and_hooks_observe_anonymous_scope(
     assert isinstance(hook_observations[0][1], SecurityContext)
 
 
-async def test_owned_native_session_loads_before_security_and_persists_through_401() -> None:
+class _BareRuntimeSessionMiddleware(ASGIMiddleware):
+    """Bare ``ASGIMiddleware`` wrapper around a ``BaseSessionBackend``."""
+
+    def __init__(self, *, backend: BaseSessionBackend[Any]) -> None:
+        self.backend = backend
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+        connection = ASGIConnection[Any, Any, Any, Any](scope, receive=receive, send=send)
+        scope["session"] = await self.backend.load_from_connection(connection)
+
+        async def wrapped_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                await self.backend.store_in_message(scope.get("session"), message, connection)
+            await send(message)
+
+        await next_app(scope, receive, wrapped_send)
+
+
+@pytest.mark.parametrize("middleware_kind", ["define", "asgi"])
+async def test_owned_native_session_loads_before_security_and_persists_through_401(
+    middleware_kind: Literal["define", "asgi"],
+) -> None:
     backend = _MemorySessionBackend()
-    owned_session = OwnedSessionBackend(
-        middleware=DefineMiddleware(SessionMiddleware, backend=backend), backend=backend
+    session_middleware: DefineMiddleware | ASGIMiddleware = (
+        DefineMiddleware(SessionMiddleware, backend=backend)
+        if middleware_kind == "define"
+        else _BareRuntimeSessionMiddleware(backend=backend)
     )
+    owned_session = OwnedSessionBackend(middleware=session_middleware, backend=backend)
     config, _, _ = _runtime(
         InvalidCredentials(),
         mutate_session=True,
@@ -486,7 +510,10 @@ async def test_owned_native_session_loads_before_security_and_persists_through_4
     assert persisted.json() == {"failure_seen": True}
 
 
-async def test_wrapper_runtime_order_and_native_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("middleware_kind", ["define", "asgi"])
+async def test_wrapper_runtime_order_and_native_boundary(
+    monkeypatch: pytest.MonkeyPatch, middleware_kind: Literal["define", "asgi"]
+) -> None:
     events: list[str] = []
     builds = 0
 
@@ -511,6 +538,12 @@ async def test_wrapper_runtime_order_and_native_boundary(monkeypatch: pytest.Mon
             scope["session"] = {}
             await self.app(scope, receive, send)
 
+    class _BareSessionProbe(ASGIMiddleware):
+        async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+            events.append("session")
+            scope["session"] = {}
+            await next_app(scope, receive, send)
+
     async def route(_scope: Scope, _receive: Receive, _send: Send) -> None:
         events.append("route")
 
@@ -519,11 +552,12 @@ async def test_wrapper_runtime_order_and_native_boundary(monkeypatch: pytest.Mon
         await route(scope, receive, send)
 
     monkeypatch.setattr(authentication, "ExceptionHandlerMiddleware", _ExceptionProbe)
-    session_middleware = DefineMiddleware(_SessionProbe, backend=object())
+    backend = object()
+    session_middleware: DefineMiddleware | ASGIMiddleware = (
+        DefineMiddleware(_SessionProbe, backend=backend) if middleware_kind == "define" else _BareSessionProbe()
+    )
     config, _, _ = _runtime(
-        owned_session_backend=OwnedSessionBackend(
-            middleware=session_middleware, backend=session_middleware.kwargs["backend"]
-        ),
+        owned_session_backend=OwnedSessionBackend(middleware=session_middleware, backend=backend),
         plan_lookup=lambda _scope: events.append("security") or SecurityRuntimePlan(authenticate=False),
     )
     wrapper = SecurityMiddlewareWrapper(app=csrf, config=config)

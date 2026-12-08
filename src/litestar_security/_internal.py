@@ -17,7 +17,7 @@ _VT = TypeVar("_VT")
 
 RUNTIME_PLAN_OPT_KEY = "litestar_security_plan"
 CSRF_INTERNAL_EXCLUDE_KEY = "litestar_security_internal_csrf_exclude"
-SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "QUERY"})
 
 GENERATED_ROUTE_OPT_KEY = "litestar_security_generated_route"
 """Marks a route this plugin generated, so checks about generated routes skip the application's own."""

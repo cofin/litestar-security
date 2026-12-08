@@ -16,7 +16,7 @@ from litestar.exceptions import (
     ServiceUnavailableException,
     WebSocketException,
 )
-from litestar.middleware import DefineMiddleware
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.middleware._internal.exceptions import ExceptionHandlerMiddleware
 from litestar.middleware.csrf import CSRFMiddleware
 from litestar.openapi.spec import SecurityScheme
@@ -754,7 +754,7 @@ class SecurityRuntimePlan:
 class OwnedSessionBackend:
     """Native Litestar session middleware and its configured backend."""
 
-    middleware: DefineMiddleware
+    middleware: DefineMiddleware | ASGIMiddleware
     backend: object
 
 
@@ -1166,7 +1166,10 @@ class SecurityMiddlewareWrapper(Generic[UserT]):
         wrapped: ASGIApp = ExceptionHandlerMiddleware(app=security, debug=None)
         if self.config.owned_session_backend is not None:
             session = self.config.owned_session_backend
-            wrapped = session.middleware.middleware(app=wrapped, backend=session.backend)
+            if isinstance(session.middleware, DefineMiddleware):
+                wrapped = session.middleware.middleware(app=wrapped, backend=session.backend)
+            else:
+                wrapped = session.middleware(wrapped)
         return wrapped
 
 
