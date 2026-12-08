@@ -106,9 +106,12 @@ def test_local_example_modes_boot_with_explicit_transports(
     assert (plugin.config.local_auth.mode if plugin.config.local_auth is not None else None) is profile
     assert (
         any(
-            isinstance(item, DefineMiddleware)
-            and isinstance(item.middleware, type)
-            and issubclass(item.middleware, SessionMiddleware)
+            isinstance(item, SessionMiddleware)
+            or (
+                isinstance(item, DefineMiddleware)
+                and isinstance(item.middleware, type)
+                and issubclass(item.middleware, SessionMiddleware)
+            )
             for item in app.middleware
         )
         is has_session

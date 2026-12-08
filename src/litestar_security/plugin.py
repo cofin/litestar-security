@@ -53,6 +53,9 @@ CurrentUser: TypeAlias = NamedDependency[UserT]
 _RESERVED_DEPENDENCIES = ("principal", "security_context", "current_user", "websocket_connect_tokens")
 
 
+_REQUIRED_CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
 _SIGNATURE_NAMESPACE: Mapping[str, object] = {
     "CurrentUser": CurrentUser,
     "Principal": Principal,
@@ -136,14 +139,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         for dependencies, owner in self._iter_owned_dependency_maps(app_config):
             self._validate_dependency_map(dependencies, owner)
 
-        native_sessions = cast(
-            "list[tuple[int, DefineMiddleware]]",
-            [
-                (index, middleware)
-                for index, middleware in enumerate(app_config.middleware)
-                if self._is_native_session_middleware(middleware)
-            ],
-        )
+        native_sessions: list[tuple[int, object]] = [
+            (index, middleware)
+            for index, middleware in enumerate(app_config.middleware)
+            if self._is_native_session_middleware(middleware)
+        ]
         if len(native_sessions) > 1:
             message = "Application config contains multiple native Litestar session middleware definitions"
             raise ImproperlyConfiguredException(detail=message)
@@ -456,14 +456,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                     raise ImproperlyConfiguredException(detail=message)
 
     def _csrf_runtime_cookies(
-        self, app_config: AppConfig, native_sessions: Sequence[tuple[int, DefineMiddleware]]
+        self, app_config: AppConfig, native_sessions: Sequence[tuple[int, object]]
     ) -> tuple[CSRFConfig | None, str | None, frozenset[str]]:
         native_csrf = app_config.csrf_config if self.config.csrf_exempt_header_credentials else None
         if native_csrf is None:
             return None, None, frozenset()
         session_cookie: str | None = None
         if native_sessions:
-            backend = native_sessions[0][1].kwargs.get("backend")
+            backend = self._native_session_backend(native_sessions[0][1])
             session_cookie = getattr(getattr(backend, "config", None), "key", None)
         extra_cookies: frozenset[str] = frozenset()
         if self.config.oauth is not None:
@@ -502,7 +502,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if unsafe_methods:
             message = "Native CSRF safe methods cannot include unsafe HTTP methods"
             raise ImproperlyConfiguredException(detail=message)
-        if safe_methods != SAFE_HTTP_METHODS:
+        if not _REQUIRED_CSRF_SAFE_METHODS.issubset(safe_methods):
             message = "Native CSRF safe methods must include GET, HEAD, and OPTIONS"
             raise ImproperlyConfiguredException(detail=message)
         if config.exclude_from_csrf_key.__class__ is not str or not config.exclude_from_csrf_key.strip():
@@ -689,12 +689,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         self._append_lifespan(app_config, self._oauth_lifespan)
 
     def _validate_local_session_backend(
-        self, app_config: AppConfig, native_sessions: Sequence[tuple[int, DefineMiddleware]]
+        self, app_config: AppConfig, native_sessions: Sequence[tuple[int, object]]
     ) -> None:
         local_auth = self.config.local_auth
         if local_auth is None or local_auth.session_auth is None:
             return
-        backend = native_sessions[0][1].kwargs.get("backend") if native_sessions else None
+        backend = self._native_session_backend(native_sessions[0][1]) if native_sessions else None
         if backend is None:
             message = "Session local authentication requires one native Litestar session middleware"
             raise ImproperlyConfiguredException(detail=message)
@@ -802,8 +802,18 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
 
     @staticmethod
     def _is_native_session_middleware(middleware: object) -> bool:
+        if isinstance(middleware, SessionMiddleware):
+            return True
         candidate = middleware.middleware if isinstance(middleware, DefineMiddleware) else middleware
         return isinstance(candidate, type) and issubclass(candidate, SessionMiddleware)
+
+    @staticmethod
+    def _native_session_backend(middleware: object) -> object | None:
+        if isinstance(middleware, SessionMiddleware):
+            return getattr(cast("object", middleware), "backend", None)
+        if isinstance(middleware, DefineMiddleware):
+            return middleware.kwargs.get("backend")
+        return None
 
     @staticmethod
     def _iter_owned_dependency_maps(app_config: AppConfig) -> Iterator[tuple[Mapping[str, object] | None, str]]:
