@@ -2681,7 +2681,7 @@ async def test_hybrid_bearer_csrf_exemption_respects_access_token_revocation(
         plugins=[SecurityPlugin(SecurityConfig(local_auth=local, csrf_exempt_header_credentials=True))],
     )
 
-    async with AsyncTestClient(app, base_url="https://testserver") as client:
+    async with AsyncTestClient(app, base_url="https://testserver.local") as client:
         assert (await client.post("/hybrid", headers=headers)).status_code == 201
         client.cookies.clear()
         csrf_token = generate_csrf_token(csrf_secret)

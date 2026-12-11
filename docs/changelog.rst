@@ -1,6 +1,21 @@
 Changelog
 =========
 
+0.10.3
+------
+
+Changed
+~~~~~~~
+
+* Split the PyPI release workflow (``.github/workflows/publish.yml``) into a
+  ``build`` job that builds and verifies release distributions with
+  ``tools/check_release.py`` before the ``pypi`` publish job pauses for manual
+  environment approval
+  (`#128 <https://github.com/cofin/litestar-security/issues/128>`__).
+* Use ``https://testserver.local`` in
+  ``test_hybrid_bearer_csrf_exemption_respects_access_token_revocation`` so the
+  integration suite runs with zero client host warnings.
+
 0.10.2
 ------
 
