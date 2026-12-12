@@ -17,7 +17,8 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-05T00:00:00Z"
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
 advanced-alchemy = "2099-01-01T00:00:00Z"
