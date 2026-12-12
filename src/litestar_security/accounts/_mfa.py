@@ -1016,8 +1016,8 @@ class MFAService:
             raise ValueError
 
     @staticmethod
-    def _totp(secret: str, policy: TOTPPolicy) -> "pyotp.TOTP":
-        return pyotp.TOTP(
+    def _totp(secret: str, policy: TOTPPolicy) -> "pyotp.TOTP":  # pyright: ignore[reportPrivateImportUsage]
+        return pyotp.TOTP(  # pyright: ignore[reportPrivateImportUsage]
             secret, digits=policy.digits, digest=_ALGORITHMS[policy.algorithm], interval=policy.period_seconds
         )
 
