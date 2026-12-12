@@ -32,7 +32,7 @@ def test_package_declares_account_feature_dependencies_only_through_extras() -> 
     declared = tuple(requirement.lower().replace(" ", "") for requirement in requires("litestar-security") or ())
 
     assert "argon2-cffi<26,>=25.1;extra=='argon2'" in declared
-    assert "pyotp<3,>=2.10;extra=='mfa'" in declared
+    assert "pyotp>=2.10;extra=='mfa'" in declared
     assert "webauthn<4,>=3;extra=='passkeys'" in declared
     assert not any(";extra=='all'" in requirement for requirement in declared)
     assert not any(

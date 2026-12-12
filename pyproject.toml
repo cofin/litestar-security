@@ -42,7 +42,7 @@ version = "0.11.0"
 
 [project.optional-dependencies]
 argon2 = ["argon2-cffi>=25.1,<26"]
-mfa = ["PyOTP>=2.10,<3"]
+mfa = ["PyOTP>=2.10"]
 oauth = []
 passkeys = ["webauthn>=3,<4"]
 
