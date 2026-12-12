@@ -9,7 +9,7 @@ from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
 from secrets import token_bytes
-from typing import NoReturn, Protocol, cast, runtime_checkable
+from typing import Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
 from anyio import Lock
@@ -35,7 +35,9 @@ __all__ = (
     "OAuthTransactionUnavailable",
     "ProtectedOAuthSecret",
     "SecretStr",
+    "aware_utc",
     "oauth_binding_cookie",
+    "oauth_transaction_associated_data",
     "pkce_s256",
 )
 
@@ -377,13 +379,18 @@ class MemoryOAuthTransactionStore:
         Raises:
             ValueError: If an identical transaction lookup already exists.
         """
-        associated_data = self._associated_data(transaction)
         pkce_verifier = await self._protector.protect(
-            transaction.pkce_verifier.get_secret_value().encode("ascii"), associated_data=associated_data + b"pkce"
+            transaction.pkce_verifier.get_secret_value().encode("ascii"),
+            associated_data=oauth_transaction_associated_data(
+                transaction.state_digest, transaction.binding_digest, transaction.provider, purpose="pkce"
+            ),
         )
         nonce = (
             await self._protector.protect(
-                transaction.nonce.get_secret_value().encode("ascii"), associated_data=associated_data + b"nonce"
+                transaction.nonce.get_secret_value().encode("ascii"),
+                associated_data=oauth_transaction_associated_data(
+                    transaction.state_digest, transaction.binding_digest, transaction.provider, purpose="nonce"
+                ),
             )
             if transaction.nonce is not None
             else None
@@ -429,10 +436,25 @@ class MemoryOAuthTransactionStore:
             stored = self._records.pop(key, None)
         if stored is None or now >= stored.transaction.expires_at:
             return None
-        associated_data = self._associated_data(stored.transaction)
-        pkce_verifier = await self._protector.unprotect(stored.pkce_verifier, associated_data=associated_data + b"pkce")
+        pkce_verifier = await self._protector.unprotect(
+            stored.pkce_verifier,
+            associated_data=oauth_transaction_associated_data(
+                stored.transaction.state_digest,
+                stored.transaction.binding_digest,
+                stored.transaction.provider,
+                purpose="pkce",
+            ),
+        )
         nonce = (
-            await self._protector.unprotect(stored.nonce, associated_data=associated_data + b"nonce")
+            await self._protector.unprotect(
+                stored.nonce,
+                associated_data=oauth_transaction_associated_data(
+                    stored.transaction.state_digest,
+                    stored.transaction.binding_digest,
+                    stored.transaction.provider,
+                    purpose="nonce",
+                ),
+            )
             if stored.nonce is not None
             else None
         )
@@ -440,16 +462,6 @@ class MemoryOAuthTransactionStore:
             stored.transaction,
             pkce_verifier=SecretStr(pkce_verifier.decode("ascii")),
             nonce=SecretStr(nonce.decode("ascii")) if nonce is not None else None,
-        )
-
-    @staticmethod
-    def _associated_data(transaction: OAuthTransaction) -> bytes:
-        return (
-            _PROTECTED_SECRET_DOMAIN
-            + transaction.state_digest
-            + transaction.binding_digest
-            + transaction.provider.encode("utf-8")
-            + b"\x00"
         )
 
 
@@ -840,6 +852,66 @@ def oauth_binding_cookie(binding: SecretStr | str, *, max_age: int = 600) -> Coo
         path="/",
         domain=None,
     )
+
+
+def aware_utc(value: datetime) -> datetime:
+    """Validate that a timestamp is timezone-aware and normalize it to UTC.
+
+    Args:
+        value: A timezone-aware :class:`~datetime.datetime`.
+
+    Returns:
+        The same instant converted to :attr:`datetime.timezone.utc`.
+
+    Raises:
+        ValueError: If ``value`` is not a timezone-aware ``datetime``.
+    """
+    if not _aware_time(value):
+        message = "OAuth timestamp must be timezone-aware"
+        raise ValueError(message)
+    return value.astimezone(timezone.utc)
+
+
+def oauth_transaction_associated_data(
+    state_digest: bytes, binding_digest: bytes, provider: str, *, purpose: Literal["pkce", "nonce"] | None = None
+) -> bytes:
+    """Build domain-separated AEAD associated data for one OAuth transaction.
+
+    Custom :class:`OAuthTransactionStore` implementations should pass this
+    value to :meth:`OAuthTransactionProtector.protect` and
+    :meth:`OAuthTransactionProtector.unprotect` so ciphertexts stay bound to
+    the transaction's state digest, browser binding digest, provider, and
+    secret purpose.
+
+    Args:
+        state_digest: The 32-byte SHA-256 state lookup digest.
+        binding_digest: The 32-byte SHA-256 browser-binding digest.
+        provider: The non-empty configured OAuth provider name.
+        purpose: Optional secret kind (``"pkce"`` or ``"nonce"``) appended to
+            the transaction prefix. Omit to return the shared prefix.
+
+    Returns:
+        Stable domain-separated associated data bytes.
+
+    Raises:
+        ValueError: If any digest, provider name, or purpose is invalid.
+    """
+    if (
+        state_digest.__class__ is not bytes
+        or len(state_digest) != sha256().digest_size
+        or binding_digest.__class__ is not bytes
+        or len(binding_digest) != sha256().digest_size
+        or not _strict_text(provider)
+    ):
+        message = "OAuth transaction associated data inputs are invalid"
+        raise ValueError(message)
+    prefix = _PROTECTED_SECRET_DOMAIN + state_digest + binding_digest + provider.encode("utf-8") + b"\x00"
+    if purpose is None:
+        return prefix
+    if purpose not in {"pkce", "nonce"}:
+        message = "OAuth transaction secret purpose must be 'pkce' or 'nonce'"
+        raise ValueError(message)
+    return prefix + purpose.encode("ascii")
 
 
 def _encode_random(value: bytes) -> str:

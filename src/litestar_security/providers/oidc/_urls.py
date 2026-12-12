@@ -7,7 +7,7 @@ the host at all: resolved addresses are checked before any request is issued.
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
-import httpx
+import httpx2
 
 __all__ = ("NormalizedURL", "normalize_url", "optional_url_value")
 
@@ -48,7 +48,7 @@ def normalize_url(
         or (split.path not in {"", "/"} and split.path.endswith("/"))
     ):
         raise ValueError
-    url = httpx.URL(value)
+    url = httpx2.URL(value)
     scheme = url.scheme.lower()
     if scheme not in {"http", "https"} or (require_https and scheme != "https"):
         raise ValueError

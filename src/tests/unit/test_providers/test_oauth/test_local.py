@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, TypeAlias, cast
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
+import httpx2
 import pytest
 from anyio import Event
 from litestar.serialization import encode_json
@@ -25,7 +25,7 @@ from litestar_security.providers.oauth import (
 from tests.fixtures.collaborators import RecordingDNSResolver
 
 Handler: TypeAlias = (
-    Callable[[httpx.Request], httpx.Response] | Callable[[httpx.Request], Coroutine[Any, Any, httpx.Response]]
+    Callable[[httpx2.Request], httpx2.Response] | Callable[[httpx2.Request], Coroutine[Any, Any, httpx2.Response]]
 )
 
 
@@ -72,13 +72,13 @@ def provider(handler: Handler, *, resolver: RecordingDNSResolver | None = None) 
     return GitHubOAuthProvider(
         client_id="client-id",
         client_secret=SecretStr("client-secret"),
-        transport=httpx.MockTransport(handler),
+        transport=httpx2.MockTransport(handler),
         resolver=default_resolver if resolver is None else resolver,
     )
 
 
 def test_github_authorization_uses_code_pkce_and_fixed_endpoints() -> None:
-    github = provider(lambda request: httpx.Response(500, request=request))
+    github = provider(lambda request: httpx2.Response(500, request=request))
 
     url = github.build_authorization_url(start())
     query = parse_qs(urlsplit(url).query)
@@ -92,12 +92,12 @@ def test_github_authorization_uses_code_pkce_and_fixed_endpoints() -> None:
 async def test_github_refetches_profile_and_verified_email_each_login() -> None:
     calls: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         calls.append(request.url.path)
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 123456, "login": "octocat", "name": "The Octocat"})
+            return httpx2.Response(200, json={"id": 123456, "login": "octocat", "name": "The Octocat"})
         if request.url.path == "/user/emails":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json=[
                     {"email": "unverified@example.com", "verified": False, "primary": False},
@@ -126,14 +126,14 @@ async def test_github_fetches_profile_and_verified_email_concurrently() -> None:
     both_started = Event()
     started: list[str] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         started.append(request.url.path)
         if len(started) == 2:
             both_started.set()
         await both_started.wait()
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 7, "login": "user"})
-        return httpx.Response(200, json=[{"email": "user@example.com", "verified": True, "primary": True}])
+            return httpx2.Response(200, json={"id": 7, "login": "user"})
+        return httpx2.Response(200, json=[{"email": "user@example.com", "verified": True, "primary": True}])
 
     identity = await provider(handler).resolve_identity(tokens(), transaction=transaction(), now=NOW)
 
@@ -142,10 +142,10 @@ async def test_github_fetches_profile_and_verified_email_concurrently() -> None:
 
 
 async def test_github_never_uses_unverified_email() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 7, "login": "user", "email": "public@example.com"})
-        return httpx.Response(200, json=[{"email": "unverified@example.com", "verified": False, "primary": True}])
+            return httpx2.Response(200, json={"id": 7, "login": "user", "email": "public@example.com"})
+        return httpx2.Response(200, json=[{"email": "unverified@example.com", "verified": False, "primary": True}])
 
     identity = await provider(handler).resolve_identity(tokens(), transaction=transaction(), now=NOW)
 
@@ -155,7 +155,7 @@ async def test_github_never_uses_unverified_email() -> None:
 
 
 async def test_github_rejects_missing_required_scope() -> None:
-    github = provider(lambda request: httpx.Response(500, request=request))
+    github = provider(lambda request: httpx2.Response(500, request=request))
 
     with pytest.raises(OAuthProviderError):
         await github.resolve_identity(tokens(scopes=frozenset({"read:user"})), transaction=transaction(), now=NOW)
@@ -164,7 +164,7 @@ async def test_github_rejects_missing_required_scope() -> None:
 @pytest.mark.parametrize("status_code", [401, 403, 429, 500])
 async def test_github_collapses_api_and_rate_limit_errors(status_code: int) -> None:
     github = provider(
-        lambda request: httpx.Response(
+        lambda request: httpx2.Response(
             status_code, headers={"retry-after": "60"}, json={"message": "secret"}, request=request
         )
     )
@@ -177,11 +177,11 @@ async def test_github_collapses_api_and_rate_limit_errors(status_code: int) -> N
 
 
 async def test_github_revocation_uses_application_endpoint_and_basic_auth() -> None:
-    seen: list[httpx.Request] = []
+    seen: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
-        return httpx.Response(204, request=request)
+        return httpx2.Response(204, request=request)
 
     github = provider(handler)
 
@@ -197,7 +197,7 @@ async def test_github_revocation_uses_application_endpoint_and_basic_auth() -> N
 
 
 async def test_github_closed_client_precedes_invalid_revoke_hint() -> None:
-    github = provider(lambda request: httpx.Response(204, request=request))
+    github = provider(lambda request: httpx2.Response(204, request=request))
     await github.aclose()
 
     with pytest.raises(OAuthProviderError, match="OAuth provider client is closed"):
@@ -208,10 +208,10 @@ async def test_github_closed_client_precedes_invalid_revoke_hint() -> None:
 async def test_github_api_rejects_empty_or_non_public_dns_answers(answers: tuple[str, ...]) -> None:
     called = False
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal called
         called = True
-        return httpx.Response(200, json={}, request=request)
+        return httpx2.Response(200, json={}, request=request)
 
     resolver = RecordingDNSResolver({"github.com": ("93.184.216.34",), "api.github.com": answers})
     github = provider(handler, resolver=resolver)
@@ -230,8 +230,8 @@ async def test_github_api_rejects_empty_or_non_public_dns_answers(answers: tuple
 
 
 async def test_github_delegates_code_exchange_refresh_and_close() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200,
             json={
                 "access_token": "new-access",
@@ -260,9 +260,9 @@ async def test_github_delegates_code_exchange_refresh_and_close() -> None:
     ids=["oauth-app", "expiring-user-token"],
 )
 async def test_github_accepts_documented_token_response(extra: dict[str, object], expires_at: datetime | None) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         payload = {"access_token": "gho_access", "token_type": "bearer", "scope": "read:user,user:email", **extra}
-        return httpx.Response(200, json=payload, request=request)
+        return httpx2.Response(200, json=payload, request=request)
 
     exchanged = await provider(handler).exchange_code(code=SecretStr("code"), transaction=transaction(), now=NOW)
 
@@ -271,7 +271,7 @@ async def test_github_accepts_documented_token_response(extra: dict[str, object]
 
 
 async def test_github_rejects_invalid_or_failed_revocation() -> None:
-    github = provider(lambda request: httpx.Response(500, request=request))
+    github = provider(lambda request: httpx2.Response(500, request=request))
 
     with pytest.raises(OAuthProviderError):
         await github.revoke(SecretStr("access"), token_type_hint="refresh_token")  # noqa: S106 - OAuth token kind
@@ -280,9 +280,9 @@ async def test_github_rejects_invalid_or_failed_revocation() -> None:
 
 
 async def test_github_sanitizes_revocation_transport_failure() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         detail = "secret"
-        raise httpx.ConnectError(detail, request=request)
+        raise httpx2.ConnectError(detail, request=request)
 
     with pytest.raises(OAuthProviderError, match="OAuth provider request failed"):
         await provider(handler).revoke(SecretStr("access"), token_type_hint=None)
@@ -299,10 +299,10 @@ async def test_github_sanitizes_revocation_transport_failure() -> None:
     ],
 )
 async def test_github_rejects_malformed_profile(profile: dict[str, object]) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/user":
-            return httpx.Response(200, json=profile)
-        return httpx.Response(200, json=[])
+            return httpx2.Response(200, json=profile)
+        return httpx2.Response(200, json=[])
 
     with pytest.raises(OAuthProviderError):
         await provider(handler).resolve_identity(tokens(), transaction=transaction(), now=NOW)
@@ -318,10 +318,10 @@ async def test_github_rejects_malformed_profile(profile: dict[str, object]) -> N
     ],
 )
 async def test_github_rejects_malformed_email_response(emails: object) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 1, "login": "user"})
-        return httpx.Response(200, json=emails)
+            return httpx2.Response(200, json={"id": 1, "login": "user"})
+        return httpx2.Response(200, json=emails)
 
     with pytest.raises(OAuthProviderError):
         await provider(handler).resolve_identity(tokens(), transaction=transaction(), now=NOW)
@@ -330,7 +330,7 @@ async def test_github_rejects_malformed_email_response(emails: object) -> None:
 @pytest.mark.parametrize(("content_type", "body"), [("text/plain", b"{}"), ("application/json", b"{")])
 async def test_github_rejects_invalid_api_documents(content_type: str, body: bytes) -> None:
     github = provider(
-        lambda request: httpx.Response(200, headers={"content-type": content_type}, content=body, request=request)
+        lambda request: httpx2.Response(200, headers={"content-type": content_type}, content=body, request=request)
     )
 
     with pytest.raises(OAuthProviderError):
@@ -341,17 +341,17 @@ async def test_github_rejects_invalid_api_documents(content_type: str, body: byt
     ("profile", "emails"), [([], []), ({"id": 1, "login": "user"}, {}), ({"id": 1, "login": "user"}, [1])]
 )
 async def test_github_rejects_wrong_api_shapes(profile: object, emails: object) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=profile if request.url.path == "/user" else emails, request=request)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=profile if request.url.path == "/user" else emails, request=request)
 
     with pytest.raises(OAuthProviderError):
         await provider(handler).resolve_identity(tokens(), transaction=transaction(), now=NOW)
 
 
 async def test_github_sanitizes_profile_transport_failure() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         detail = "secret"
-        raise httpx.ConnectError(detail, request=request)
+        raise httpx2.ConnectError(detail, request=request)
 
     with pytest.raises(OAuthProviderError, match="OAuth provider request failed"):
         await provider(handler).resolve_identity(tokens(), transaction=transaction(), now=NOW)
@@ -360,7 +360,7 @@ async def test_github_sanitizes_profile_transport_failure() -> None:
 @pytest.mark.parametrize("retry_after", [None, "invalid", "0", "86401"])
 async def test_github_ignores_invalid_retry_after(retry_after: str | None) -> None:
     headers = {} if retry_after is None else {"retry-after": retry_after}
-    github = provider(lambda request: httpx.Response(429, headers=headers, request=request))
+    github = provider(lambda request: httpx2.Response(429, headers=headers, request=request))
 
     with pytest.raises(OAuthProviderError) as captured:
         await github.resolve_identity(tokens(), transaction=transaction(), now=NOW)

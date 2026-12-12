@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
+import httpx2
 import jwt
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException
@@ -505,10 +505,10 @@ async def test_oidc_provider_delegates_lifecycle_and_close() -> None:
     async def resolver(_host: str, _port: int) -> tuple[str, ...]:
         return ("93.184.216.34",)
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/revoke":
-            return httpx.Response(200)
-        return httpx.Response(
+            return httpx2.Response(200)
+        return httpx2.Response(
             200,
             json={
                 "access_token": "new-access",
@@ -532,7 +532,7 @@ async def test_oidc_provider_delegates_lifecycle_and_close() -> None:
             allowed_scopes=frozenset({"openid"}),
             required_scopes=frozenset({"openid"}),
         ),
-        transport=httpx.MockTransport(handler),
+        transport=httpx2.MockTransport(handler),
         resolver=resolver,
     )
     oidc = OIDCProvider(oauth=base, metadata=metadata(), verifier=verifier(InvalidCredentials()))  # type: ignore[arg-type]
@@ -710,7 +710,7 @@ def _discovery_client(issuer: str = ISSUER) -> tuple[OIDCDiscoveryClient, Record
     }
     body = json.dumps(document, separators=(",", ":")).encode()
     transport = RecordingMockTransport(
-        lambda _request: httpx.Response(200, content=body, headers={"content-type": "application/json"})
+        lambda _request: httpx2.Response(200, content=body, headers={"content-type": "application/json"})
     )
     client = OIDCDiscoveryClient(
         policy=DiscoveryPolicy(allowed_issuers=frozenset({issuer})),

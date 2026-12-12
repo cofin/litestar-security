@@ -1,6 +1,31 @@
 Changelog
 =========
 
+0.11.0
+------
+
+Added
+~~~~~
+
+* :class:`~litestar_security.providers.jwks.HttpxJWKSFetcher` now accepts
+  ``allow_loopback_http=True`` to permit plain ``http://`` JWKS fetches
+  strictly for ``127.0.0.1``, ``[::1]``, and ``localhost`` while verifying
+  that ``localhost`` resolves to loopback addresses unless
+  ``allow_private_hosts=True``
+  (`#130 <https://github.com/cofin/litestar-security/issues/130>`__).
+* Exported
+  :func:`~litestar_security.providers.oauth.oauth_transaction_associated_data`
+  and :func:`~litestar_security.providers.oauth.aware_utc` from
+  ``litestar_security.providers.oauth`` so custom ``OAuthTransactionStore``
+  and ``OAuthAccountStore`` implementations stay on public imports
+  (`#130 <https://github.com/cofin/litestar-security/issues/130>`__).
+
+Changed
+~~~~~~~
+
+* Migrated outbound provider HTTP transports, discovery clients, and test
+  transport doubles from ``httpx`` to ``httpx2`` (``httpx2>=2.14.0``).
+
 0.10.3
 ------
 

@@ -337,6 +337,12 @@ closing it.
 ``AsyncJWKSFetcher`` and ``SyncJWKSFetcher`` remain the extension points when
 an application needs a custom transport.
 
+``HttpxJWKSFetcher`` requires ``https://`` by default, even when
+``allow_private_hosts=True``. For local reverse-proxy development or
+integration tests, pass ``allow_loopback_http=True`` to permit plain HTTP
+strictly for ``127.0.0.1``, ``[::1]``, and ``localhost`` (resolving
+``localhost`` to loopback addresses unless ``allow_private_hosts=True``).
+
 Sharing one cache
 ~~~~~~~~~~~~~~~~~
 

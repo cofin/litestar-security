@@ -20,7 +20,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
-dependencies = ["httpx>=0.28.1", "litestar>=2.24.0", "PyJWT[crypto]>=2.13"]
+dependencies = ["httpx2>=2.14.0", "litestar>=2.24.0", "PyJWT[crypto]>=2.13"]
 description = "Authentication and authorization for Litestar applications"
 keywords = [
   "api-keys",
@@ -38,7 +38,7 @@ license = { text = "MIT" }
 name = "litestar-security"
 readme = "README.md"
 requires-python = ">=3.10"
-version = "0.10.3"
+version = "0.11.0"
 
 [project.optional-dependencies]
 argon2 = ["argon2-cffi>=25.1,<26"]
@@ -73,7 +73,7 @@ packages = ["src/litestar_security"]
 [tool.bumpversion]
 allow_dirty = true
 commit = false
-current_version = "0.10.3"
+current_version = "0.11.0"
 ignore_missing_files = false
 ignore_missing_version = false
 parse = """(?x)
@@ -168,14 +168,30 @@ skip_covered = true
 # UV    #
 #########
 [tool.uv]
-exclude-newer = "2026-11-02T00:00:00Z"
+exclude-newer = "2026-12-05T00:00:00Z"
 preview-features = ["index-exclude-newer"]
 
 [tool.uv.exclude-newer-package]
+advanced-alchemy = "2099-01-01T00:00:00Z"
 litestar = "2099-01-01T00:00:00Z"
+litestar-asyncapi = "2099-01-01T00:00:00Z"
+litestar-asyncpg = "2099-01-01T00:00:00Z"
+litestar-autowire = "2099-01-01T00:00:00Z"
+litestar-email = "2099-01-01T00:00:00Z"
+litestar-granian = "2099-01-01T00:00:00Z"
 litestar-htmx = "2099-01-01T00:00:00Z"
+litestar-mcp = "2099-01-01T00:00:00Z"
+litestar-oracledb = "2099-01-01T00:00:00Z"
+litestar-queues = "2099-01-01T00:00:00Z"
+litestar-saq = "2099-01-01T00:00:00Z"
 litestar-security = "2099-01-01T00:00:00Z"
+litestar-vite = "2099-01-01T00:00:00Z"
+polyfactory = "2099-01-01T00:00:00Z"
+pytest-databases = "2099-01-01T00:00:00Z"
 ruff = "2099-01-01T00:00:00Z"
+sqlglot = "2099-01-01T00:00:00Z"
+sqlglotc = "2099-01-01T00:00:00Z"
+sqlspec = "2099-01-01T00:00:00Z"
 
 #########
 # Ruff  #

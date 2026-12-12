@@ -81,7 +81,9 @@ from litestar_security.providers.oauth._transactions import (
     OAuthTransactionUnavailable,
     ProtectedOAuthSecret,
     SecretStr,
+    aware_utc,
     oauth_binding_cookie,
+    oauth_transaction_associated_data,
     pkce_s256,
 )
 
@@ -154,10 +156,12 @@ __all__ = (
     "StoredProviderTokens",
     "UnlinkOutcome",
     "UnlinkStatus",
+    "aware_utc",
     "build_oauth_routes",
     "build_protected_resource_handler",
     "decode_provider_tokens",
     "encode_provider_tokens",
     "oauth_binding_cookie",
+    "oauth_transaction_associated_data",
     "pkce_s256",
 )

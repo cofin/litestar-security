@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from threading import get_ident
 from typing import Any, cast
 
-import httpx
+import httpx2
 
 from litestar_security import testing as kit
 from litestar_security.accounts import RateLimited, RefreshTokenCodec, TokenPair
@@ -204,15 +204,15 @@ class RecordingDNSResolver:
         return self.answers[hostname]
 
 
-class RecordingMockTransport(httpx.MockTransport):
+class RecordingMockTransport(httpx2.MockTransport):
     """HTTPX mock transport recording requests and close state."""
 
-    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
+    def __init__(self, handler: Callable[[httpx2.Request], httpx2.Response]) -> None:
         super().__init__(handler)
-        self.requests: list[httpx.Request] = []
+        self.requests: list[httpx2.Request] = []
         self.was_closed = False
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         """Record and dispatch one request."""
         self.requests.append(request)
         return await super().handle_async_request(request)
@@ -223,7 +223,7 @@ class RecordingMockTransport(httpx.MockTransport):
         await super().aclose()
 
 
-class ChunkedByteStream(httpx.AsyncByteStream):
+class ChunkedByteStream(httpx2.AsyncByteStream):
     """Deterministic async response stream exposing configured chunks."""
 
     def __init__(self, *chunks: bytes) -> None:

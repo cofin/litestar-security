@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-import httpx
+import httpx2
 from typing_extensions import Self
 
 from litestar_security._internal import FrozenDict
@@ -411,7 +411,7 @@ class OAuthProviderClient:
         config: OAuthEndpointConfig,
         *,
         policy: OAuthHTTPPolicy | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         resolver: AddressResolver | None = None,
     ) -> None:
         """Create one bounded async client.
@@ -430,13 +430,13 @@ class OAuthProviderClient:
         self.policy = policy or OAuthHTTPPolicy()
         self._resolver = resolver or resolve_addresses
         self._closed = False
-        self._client = httpx.AsyncClient(
+        self._client = httpx2.AsyncClient(
             follow_redirects=False,
-            limits=httpx.Limits(
+            limits=httpx2.Limits(
                 max_connections=self.policy.maximum_connections,
                 max_keepalive_connections=self.policy.maximum_connections,
             ),
-            timeout=httpx.Timeout(
+            timeout=httpx2.Timeout(
                 connect=self.policy.connect_timeout,
                 read=self.policy.read_timeout,
                 write=self.policy.write_timeout,
@@ -589,10 +589,10 @@ class OAuthProviderClient:
         endpoint: str,
         *,
         headers: Mapping[str, str] | None = None,
-        auth: httpx.Auth | None = None,
+        auth: httpx2.Auth | None = None,
         data: Mapping[str, str] | None = None,
         json_body: object | None = None,
-    ) -> AsyncGenerator[httpx.Response, None]:
+    ) -> AsyncGenerator[httpx2.Response, None]:
         """Stream one outbound request to a DNS-pinned public endpoint."""
         self._require_open()
         url, host, sni_hostname = await self._pinned_endpoint(endpoint)
@@ -661,21 +661,21 @@ class OAuthProviderClient:
         except Exception:  # noqa: BLE001 - sanitize transport, parsing, and provider response failures
             raise OAuthProviderError from None
 
-    def _client_auth(self, data: dict[str, str]) -> tuple[httpx.Auth | None, dict[str, str]]:
+    def _client_auth(self, data: dict[str, str]) -> tuple[httpx2.Auth | None, dict[str, str]]:
         request_data = dict(data)
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_BASIC:
             secret = cast("SecretStr", self.config.client_secret)
-            return httpx.BasicAuth(self.config.client_id, secret.get_secret_value()), request_data
+            return httpx2.BasicAuth(self.config.client_id, secret.get_secret_value()), request_data
         request_data["client_id"] = self.config.client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_POST:
             secret = cast("SecretStr", self.config.client_secret)
             request_data["client_secret"] = secret.get_secret_value()
         return None, request_data
 
-    async def _pinned_endpoint(self, endpoint: str) -> tuple[httpx.URL, str, str]:
+    async def _pinned_endpoint(self, endpoint: str) -> tuple[httpx2.URL, str, str]:
         try:
-            url = httpx.URL(endpoint)
-        except (httpx.InvalidURL, TypeError):
+            url = httpx2.URL(endpoint)
+        except (httpx2.InvalidURL, TypeError):
             _raise_provider()
         hostname = url.raw_host.decode("ascii")
         if url.scheme != "https" or not hostname or bool(url.userinfo):
@@ -812,7 +812,7 @@ class GitHubOAuthProvider:
         client_secret: SecretStr,
         scopes: frozenset[str] = _GITHUB_REQUIRED_SCOPES,
         policy: OAuthHTTPPolicy | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         resolver: AddressResolver | None = None,
     ) -> None:
         """Create a GitHub provider with fixed authorization and API endpoints.
@@ -964,7 +964,7 @@ class GitHubOAuthProvider:
                 "DELETE",
                 f"{_GITHUB_API}/applications/{quote(self.oauth.config.client_id, safe='')}/token",
                 headers=self._github_headers(),
-                auth=httpx.BasicAuth(self.oauth.config.client_id, secret.get_secret_value()),
+                auth=httpx2.BasicAuth(self.oauth.config.client_id, secret.get_secret_value()),
                 json_body={"access_token": token.get_secret_value()},
             ) as response:
                 if response.status_code != _HTTP_NO_CONTENT:
@@ -1031,9 +1031,9 @@ class GitHubOAuthProvider:
         return {"Accept": _GITHUB_ACCEPT, "Accept-Encoding": "identity", "X-GitHub-Api-Version": _GITHUB_API_VERSION}
 
     @staticmethod
-    def _raise_github_response(response: httpx.Response) -> NoReturn:
+    def _raise_github_response(response: httpx2.Response) -> NoReturn:
         retry_after: int | None = None
-        if response.status_code in {httpx.codes.FORBIDDEN, httpx.codes.TOO_MANY_REQUESTS}:
+        if response.status_code in {httpx2.codes.FORBIDDEN, httpx2.codes.TOO_MANY_REQUESTS}:
             value = response.headers.get("retry-after")
             if value is not None and value.isascii() and value.isdigit():
                 parsed = int(value)
@@ -1042,7 +1042,7 @@ class GitHubOAuthProvider:
         raise OAuthProviderError(retry_after=retry_after)
 
 
-async def _read_bounded(response: httpx.Response, maximum: int) -> bytes:
+async def _read_bounded(response: httpx2.Response, maximum: int) -> bytes:
     if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
         _raise_provider()
     content_length = response.headers.get("content-length")

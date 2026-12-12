@@ -1,6 +1,7 @@
 """Positive strict-typing fixture for the public typing helpers."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from litestar import Controller, Litestar, Router, get
@@ -38,12 +39,14 @@ from litestar_security.providers import (
     GoogleIAPConfig,
     GoogleIAPRequestAudience,
     GoogleIAPWorkforceIdentity,
+    HttpxJWKSFetcher,
     JWKSJWTVerifier,
     JWKSProvider,
     JWTClaims,
     JWTValidationConfig,
     JWTVerifier,
 )
+from litestar_security.providers.oauth import aware_utc, oauth_transaction_associated_data
 
 if TYPE_CHECKING:
     from litestar.types import Scope
@@ -72,9 +75,20 @@ def narrow_current_user(current_user: CurrentUser[User], principal: Principal[Us
 
 def jwks_verifier_contract(config: JWTValidationConfig, jwks: JWKSProvider) -> JWTVerifier[JWTClaims]:
     """Prove JWKSJWTVerifier satisfies the generic JWTVerifier[JWTClaims] protocol."""
+    fetcher = HttpxJWKSFetcher(allow_loopback_http=True)
+    assert_type(fetcher, HttpxJWKSFetcher)
     verifier = JWKSJWTVerifier(config=config, jwks=jwks, jwks_uri="https://issuer.example/.well-known/jwks.json")
     assert_type(verifier, JWKSJWTVerifier)
     return verifier
+
+
+def oauth_store_helper_contract(state_digest: bytes, binding_digest: bytes, now: datetime) -> tuple[bytes, datetime]:
+    """Prove public OAuth store helpers type-check cleanly."""
+    aad = oauth_transaction_associated_data(state_digest, binding_digest, "google", purpose="pkce")
+    normalized = aware_utc(now)
+    assert_type(aad, bytes)
+    assert_type(normalized, datetime)
+    return aad, normalized
 
 
 def iap_claims_contract(claims: GoogleIAPClaims) -> IdentityResolution[User]:

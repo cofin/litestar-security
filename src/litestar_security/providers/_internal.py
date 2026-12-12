@@ -17,7 +17,7 @@ from math import isfinite
 from time import perf_counter
 from typing import Any, Generic, Literal, NoReturn, TypeAlias, TypeVar
 
-import httpx
+import httpx2
 from anyio import CapacityLimiter, fail_after, getaddrinfo, to_thread
 from litestar import Request, Response
 from litestar.enums import MediaType
@@ -139,7 +139,7 @@ async def resolve_public_addresses(
     return tuple(str(address) for address in parsed)
 
 
-async def read_bounded_body(response: httpx.Response, maximum_bytes: int) -> bytes:
+async def read_bounded_body(response: httpx2.Response, maximum_bytes: int) -> bytes:
     """Read an unencoded HTTP response stream without exceeding ``maximum_bytes``."""
     reason: BoundedBodyReason
     content_encoding = response.headers.get("content-encoding", "identity").strip().lower()

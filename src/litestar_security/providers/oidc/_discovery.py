@@ -8,7 +8,7 @@ import json
 from dataclasses import dataclass
 from typing import cast
 
-import httpx
+import httpx2
 from litestar.status_codes import HTTP_200_OK, HTTP_300_MULTIPLE_CHOICES, HTTP_400_BAD_REQUEST
 
 from litestar_security.providers._internal import (
@@ -137,7 +137,7 @@ class OIDCDiscoveryClient:
         policy: DiscoveryPolicy,
         algorithms: frozenset[str],
         *,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         resolver: AddressResolver | None = None,
     ) -> None:
         """Create one owned client with redirects and proxy environment disabled."""
@@ -157,10 +157,10 @@ class OIDCDiscoveryClient:
         self.algorithms = algorithms
         self._resolver = resolver or resolve_addresses
         self._closed = False
-        self._client = httpx.AsyncClient(
+        self._client = httpx2.AsyncClient(
             follow_redirects=False,
-            limits=httpx.Limits(max_connections=_POOL_CONNECTIONS, max_keepalive_connections=_POOL_CONNECTIONS),
-            timeout=httpx.Timeout(
+            limits=httpx2.Limits(max_connections=_POOL_CONNECTIONS, max_keepalive_connections=_POOL_CONNECTIONS),
+            timeout=httpx2.Timeout(
                 connect=policy.connect_timeout,
                 read=policy.read_timeout,
                 write=policy.read_timeout,
@@ -246,7 +246,7 @@ class OIDCDiscoveryClient:
                 body = await self._read_bounded_body(response, self.policy.maximum_document_bytes)
         except OIDCDiscoveryError:
             raise
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             raise_discovery("OIDC discovery request unavailable")
         try:
             return load_document(body)
@@ -346,7 +346,7 @@ class OIDCDiscoveryClient:
             raise_discovery(_DISCOVERY_RESOLUTION_ERRORS[exc.reason])
 
     @staticmethod
-    def _validate_document_response(response: httpx.Response, maximum_document_bytes: int) -> None:
+    def _validate_document_response(response: httpx2.Response, maximum_document_bytes: int) -> None:
         if HTTP_300_MULTIPLE_CHOICES <= response.status_code < HTTP_400_BAD_REQUEST:
             raise_discovery("OIDC discovery redirects are not allowed")
         if response.status_code != HTTP_200_OK:
@@ -364,7 +364,7 @@ class OIDCDiscoveryClient:
             raise_discovery("OIDC discovery response exceeds the configured limit")
 
     @staticmethod
-    async def _read_bounded_body(response: httpx.Response, maximum_document_bytes: int) -> bytes:
+    async def _read_bounded_body(response: httpx2.Response, maximum_document_bytes: int) -> bytes:
         try:
             return await read_bounded_body(response, maximum_document_bytes)
         except BoundedBodyError:

@@ -565,7 +565,7 @@ def test_provider_package_declares_crypto_dependency_without_duplicates() -> Non
 
     assert any(requirement.startswith("pyjwt[crypto]") and ">=2.13" in requirement for requirement in declared)
     httpx_requirements = tuple(requirement for requirement in declared if requirement.startswith("httpx"))
-    assert httpx_requirements == ("httpx>=0.28.1",)
+    assert httpx_requirements == ("httpx2>=2.14.0",)
     assert all(not requirement.startswith("cryptography") for requirement in declared)
     assert import_module("cryptography")
     assert import_module("jwt")
