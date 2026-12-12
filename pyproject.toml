@@ -20,7 +20,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
-dependencies = ["httpx>=0.28.1", "litestar>=2.24.0", "PyJWT[crypto]>=2.13"]
+dependencies = ["httpx2>=2.14.0", "litestar>=2.24.0", "PyJWT[crypto]>=2.13"]
 description = "Authentication and authorization for Litestar applications"
 keywords = [
   "api-keys",
@@ -38,13 +38,13 @@ license = { text = "MIT" }
 name = "litestar-security"
 readme = "README.md"
 requires-python = ">=3.10"
-version = "0.10.3"
+version = "0.11.0"
 
 [project.optional-dependencies]
-argon2 = ["argon2-cffi>=25.1,<26"]
-mfa = ["PyOTP>=2.10,<3"]
+argon2 = ["argon2-cffi>=25.1"]
+mfa = ["PyOTP>=2.10"]
 oauth = []
-passkeys = ["webauthn>=3,<4"]
+passkeys = ["webauthn>=3"]
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-security/changelog.html"
@@ -73,7 +73,7 @@ packages = ["src/litestar_security"]
 [tool.bumpversion]
 allow_dirty = true
 commit = false
-current_version = "0.10.3"
+current_version = "0.11.0"
 ignore_missing_files = false
 ignore_missing_version = false
 parse = """(?x)
@@ -168,14 +168,29 @@ skip_covered = true
 # UV    #
 #########
 [tool.uv]
-exclude-newer = "2026-11-02T00:00:00Z"
-preview-features = ["index-exclude-newer"]
+exclude-newer = "7 days"
 
 [tool.uv.exclude-newer-package]
-litestar = "2099-01-01T00:00:00Z"
-litestar-htmx = "2099-01-01T00:00:00Z"
-litestar-security = "2099-01-01T00:00:00Z"
-ruff = "2099-01-01T00:00:00Z"
+advanced-alchemy = false
+litestar = false
+litestar-asyncapi = false
+litestar-asyncpg = false
+litestar-autowire = false
+litestar-email = false
+litestar-granian = false
+litestar-htmx = false
+litestar-mcp = false
+litestar-oracledb = false
+litestar-queues = false
+litestar-saq = false
+litestar-security = false
+litestar-vite = false
+polyfactory = false
+pytest-databases = false
+ruff = false
+sqlglot = false
+sqlglotc = false
+sqlspec = false
 
 #########
 # Ruff  #

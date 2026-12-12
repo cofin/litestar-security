@@ -4,7 +4,7 @@ import asyncio
 from base64 import urlsafe_b64decode
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, cast
 
 import pytest
@@ -22,7 +22,9 @@ from litestar_security.providers.oauth import (
     OAuthTransactionUnavailable,
     ProtectedOAuthSecret,
     SecretStr,
+    aware_utc,
     oauth_binding_cookie,
+    oauth_transaction_associated_data,
     pkce_s256,
 )
 from tests.fixtures.collaborators import RecordingOAuthProtector as _Protector
@@ -779,3 +781,116 @@ def test_oauth_transaction_protector_key_rejects_invalid_key_material(key_versio
     """OAuth transaction encryption only accepts exact versioned AES-256 keys."""
     with pytest.raises(ImproperlyConfiguredException, match="32-byte key"):
         OAuthTransactionProtectorKey(key_version, key)  # type: ignore[arg-type]
+
+
+class _NullOffsetTimezone(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        del dt
+        return None
+
+    def tzname(self, dt: datetime | None) -> str | None:
+        del dt
+        return "NULL"
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        del dt
+        return None
+
+
+def test_aware_utc_normalizes_aware_timestamps_to_utc() -> None:
+    offset_time = datetime(2026, 7, 28, 12, 30, tzinfo=timezone(timedelta(hours=2)))
+    utc_time = datetime(2026, 7, 28, 10, 30, tzinfo=timezone.utc)
+
+    assert aware_utc(offset_time) == utc_time
+    assert aware_utc(offset_time).tzinfo is timezone.utc
+    assert aware_utc(utc_time) == utc_time
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        datetime(2026, 7, 28, 10, 30),  # noqa: DTZ001 - deliberately testing naive datetime rejection
+        datetime(2026, 7, 28, 10, 30, tzinfo=_NullOffsetTimezone()),
+        cast("Any", "2026-07-28T10:30:00Z"),
+        cast("Any", None),
+    ],
+    ids=["naive", "null-utcoffset", "string", "none"],
+)
+def test_aware_utc_rejects_naive_or_non_datetime_values(value: Any) -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        aware_utc(value)
+
+
+def test_oauth_transaction_associated_data_builds_canonical_prefix_and_purposes() -> None:
+    state_digest = b"s" * 32
+    binding_digest = b"b" * 32
+
+    prefix = oauth_transaction_associated_data(state_digest, binding_digest, "google")
+    pkce_aad = oauth_transaction_associated_data(state_digest, binding_digest, "google", purpose="pkce")
+    nonce_aad = oauth_transaction_associated_data(state_digest, binding_digest, "google", purpose="nonce")
+
+    assert prefix == b"litestar-security:oauth:transaction:v1\x00" + state_digest + binding_digest + b"google\x00"
+    assert pkce_aad == prefix + b"pkce"
+    assert nonce_aad == prefix + b"nonce"
+
+
+@pytest.mark.parametrize(
+    ("state_digest", "binding_digest", "provider", "purpose"),
+    [
+        (b"s" * 31, b"b" * 32, "google", None),
+        (bytearray(b"s" * 32), b"b" * 32, "google", None),
+        (b"s" * 32, b"b" * 31, "google", None),
+        (b"s" * 32, bytearray(b"b" * 32), "google", None),
+        (b"s" * 32, b"b" * 32, "", None),
+        (b"s" * 32, b"b" * 32, "   ", None),
+        (b"s" * 32, b"b" * 32, "google", "other"),
+    ],
+    ids=[
+        "short-state",
+        "bytearray-state",
+        "short-binding",
+        "bytearray-binding",
+        "empty-provider",
+        "blank-provider",
+        "invalid-purpose",
+    ],
+)
+def test_oauth_transaction_associated_data_rejects_invalid_inputs(
+    state_digest: Any, binding_digest: Any, provider: Any, purpose: Any
+) -> None:
+    with pytest.raises(ValueError, match="OAuth transaction"):
+        oauth_transaction_associated_data(state_digest, binding_digest, provider, purpose=purpose)
+
+
+async def test_oauth_transaction_associated_data_matches_memory_store_envelopes() -> None:
+    class _AssociatedDataProtector:
+        active_key_version = "v1"
+
+        def __init__(self) -> None:
+            self.protected_aad: list[bytes] = []
+            self.unprotected_aad: list[bytes] = []
+
+        async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedOAuthSecret:
+            self.protected_aad.append(associated_data)
+            return ProtectedOAuthSecret(ciphertext=secret, key_version=self.active_key_version)
+
+        async def unprotect(self, protected: ProtectedOAuthSecret, *, associated_data: bytes) -> bytes:
+            self.unprotected_aad.append(associated_data)
+            return protected.ciphertext
+
+    protector = _AssociatedDataProtector()
+    store = MemoryOAuthTransactionStore(protector=protector)
+    tx = _transaction()
+    expected = [
+        oauth_transaction_associated_data(tx.state_digest, tx.binding_digest, tx.provider, purpose="pkce"),
+        oauth_transaction_associated_data(tx.state_digest, tx.binding_digest, tx.provider, purpose="nonce"),
+    ]
+
+    await store.create(tx)
+    consumed = await store.consume(
+        state_digest=tx.state_digest, binding_digest=tx.binding_digest, provider=tx.provider, now=_NOW
+    )
+
+    assert consumed == tx
+    assert protector.protected_aad == expected
+    assert protector.unprotected_aad == expected

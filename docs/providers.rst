@@ -87,6 +87,12 @@ an absent expiry, and rejects malformed plaintext with ``ValueError``:
    protected = await protector.protect(encode_provider_tokens(tokens), associated_data=aad)
    restored = decode_provider_tokens(await protector.unprotect(protected, associated_data=aad))
 
+Custom ``OAuthTransactionStore`` and ``OAuthAccountStore`` implementations can
+also use ``oauth_transaction_associated_data()`` to build the domain-separated
+AEAD associated data for PKCE verifiers and nonces, and ``aware_utc()`` to
+validate and normalize timezone-aware timestamps to UTC without private
+imports.
+
 :func:`~litestar_security.testing.assert_oauth_account_store_conformance`
 checks retained tokens whenever a store accepts ``retain_tokens=True``: they
 must round-trip with an absent expiry, and ``replace_tokens`` and

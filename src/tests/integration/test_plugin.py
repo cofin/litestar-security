@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal, cast
 
 import anyio.lowlevel
 import click
-import httpx
+import httpx2
 import jwt
 import pytest
 from click.testing import CliRunner
@@ -2606,7 +2606,7 @@ async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presen
             if method in h.http_methods
         )
         assert "exclude_from_csrf" not in handler.opt
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         assert (await client.get("/hybrid", headers={"x-auth-a": "valid"})).status_code == 200
         assert "csrftoken" in client.cookies
         client.cookies.clear()
@@ -4831,7 +4831,7 @@ async def test_header_csrf_exemption_detects_bare_asgi_session_middleware_cookie
         plugins=[SecurityPlugin(config)],
     )
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         if cookie is not None:
             client.cookies.set(cookie, "present")
         response = await client.post("/hybrid", headers={"x-auth-a": "valid"})

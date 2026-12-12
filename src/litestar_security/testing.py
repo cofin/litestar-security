@@ -15,7 +15,7 @@ from hmac import compare_digest
 from typing import ClassVar, Generic, Protocol, TypeVar, cast
 from urllib.parse import parse_qsl
 
-import httpx
+import httpx2
 from anyio import Event, Lock, create_task_group
 
 from litestar_security._internal import FrozenDict
@@ -195,10 +195,10 @@ class OAuthRequestObservation:
     form_fields: frozenset[str]
 
 
-class FakeOAuthHTTPTransport(httpx.AsyncBaseTransport):
+class FakeOAuthHTTPTransport(httpx2.AsyncBaseTransport):
     """Deterministic queued HTTPX transport for provider conformance tests."""
 
-    def __init__(self, responses: list[httpx.Response]) -> None:
+    def __init__(self, responses: list[httpx2.Response]) -> None:
         """Initialize with responses consumed in order.
 
         Args:
@@ -207,7 +207,7 @@ class FakeOAuthHTTPTransport(httpx.AsyncBaseTransport):
         self.responses = list(responses)
         self.requests: list[OAuthRequestObservation] = []
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         """Record one request and return the next response."""
         self.requests.append(
             OAuthRequestObservation(
@@ -223,7 +223,9 @@ class FakeOAuthHTTPTransport(httpx.AsyncBaseTransport):
             message = "Fake OAuth HTTP responses exhausted"
             raise AssertionError(message)
         response = self.responses.pop(0)
-        return httpx.Response(response.status_code, headers=response.headers, content=response.content, request=request)
+        return httpx2.Response(
+            response.status_code, headers=response.headers, content=response.content, request=request
+        )
 
 
 class FakeOAuthProvider:

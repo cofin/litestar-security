@@ -4,7 +4,7 @@ import gzip
 import json
 from collections.abc import Callable, Mapping
 
-import httpx
+import httpx2
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
@@ -41,18 +41,18 @@ def _oidc_response(
     status_code: int = 200,
     content: bytes | None = None,
     content_type: str | None = "application/json",
-) -> httpx.Response:
+) -> httpx2.Response:
     headers = {} if content_type is None else {"content-type": content_type}
     body = (
         json.dumps(dict(document if document is not None else _oidc_document()), separators=(",", ":")).encode()
         if content is None
         else content
     )
-    return httpx.Response(status_code, content=body, headers=headers)
+    return httpx2.Response(status_code, content=body, headers=headers)
 
 
 def _oidc_client(
-    handler: Callable[[httpx.Request], httpx.Response],
+    handler: Callable[[httpx2.Request], httpx2.Response],
     *,
     policy: DiscoveryPolicy | None = None,
     algorithms: frozenset[str] = frozenset({"EdDSA", "ES256"}),
@@ -79,7 +79,7 @@ async def _discover_and_close(client: OIDCDiscoveryClient, issuer: str = _OIDC_I
 
 
 async def test_oidc_discovery_derives_one_exact_url_and_returns_pinned_metadata() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "GET"
         assert str(request.url) == _OIDC_DISCOVERY_URL
         return _oidc_response(content_type="application/json; charset=utf-8")
@@ -98,14 +98,14 @@ async def test_oidc_discovery_derives_one_exact_url_and_returns_pinned_metadata(
         algorithms=frozenset({"EdDSA"}),
     )
     assert transport.was_closed is True
-    assert transport.requests[0].url == httpx.URL(_OIDC_DISCOVERY_URL)
+    assert transport.requests[0].url == httpx2.URL(_OIDC_DISCOVERY_URL)
     assert ("issuer.example", 443) in resolver.calls
 
 
 async def test_oidc_discovery_url_override_replaces_the_derived_path() -> None:
     override = "https://issuer.example/.well-known/openid-configuration"
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert str(request.url) == override
         return _oidc_response()
 
@@ -117,7 +117,7 @@ async def test_oidc_discovery_url_override_replaces_the_derived_path() -> None:
         await client.aclose()
 
     assert metadata.issuer == _OIDC_ISSUER
-    assert transport.requests[0].url == httpx.URL(override)
+    assert transport.requests[0].url == httpx2.URL(override)
 
 
 @pytest.mark.parametrize(
@@ -145,7 +145,7 @@ async def test_oidc_discovery_url_override_must_share_the_issuer_origin(override
 async def test_oidc_discovery_url_override_still_pins_the_issuer_claim() -> None:
     override = "https://issuer.example/.well-known/openid-configuration"
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         return _oidc_response(_oidc_document(issuer="https://issuer.example/other"))
 
     client, _transport, _resolver = _oidc_client(handler)
@@ -250,7 +250,7 @@ def test_oidc_discovery_client_rejects_invalid_pinned_algorithms(algorithms: fro
     ids=["trailing-slash", "different-path", "different-host"],
 )
 async def test_oidc_discovery_rejects_non_exact_issuer_without_dns_or_network(issuer: str) -> None:
-    def fail_request(_request: httpx.Request) -> httpx.Response:
+    def fail_request(_request: httpx2.Request) -> httpx2.Response:
         msg = "Discovery transport must not run"
         raise AssertionError(msg)
 
@@ -270,7 +270,7 @@ async def test_oidc_discovery_canonicalizes_equivalent_allowed_issuer_forms(issu
     metadata = await _discover_and_close(client, issuer)
 
     assert metadata.issuer == _OIDC_ISSUER
-    assert transport.requests[0].url == httpx.URL(_OIDC_DISCOVERY_URL)
+    assert transport.requests[0].url == httpx2.URL(_OIDC_DISCOVERY_URL)
 
 
 @pytest.mark.parametrize(
@@ -369,7 +369,7 @@ async def test_oidc_discovery_classifies_literal_public_ip_without_resolving() -
         message = "Literal addresses must not reach DNS"
         raise AssertionError(message)
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert str(request.url) == f"{issuer}/.well-known/openid-configuration"
         return _oidc_response(
             _oidc_document(
@@ -434,7 +434,7 @@ async def test_oidc_discovery_allows_explicit_controlled_private_keycloak_hosts(
         allowed_ports=frozenset({8080}),
     )
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert str(request.url) == f"{issuer}/.well-known/openid-configuration"
         return _oidc_response(
             _oidc_document(
@@ -503,7 +503,7 @@ async def test_oidc_discovery_revalidates_untrusted_jwks_targets(
 
 async def test_oidc_discovery_refuses_redirects_without_following_location() -> None:
     client, transport, resolver = _oidc_client(
-        lambda _request: httpx.Response(302, headers={"location": "https://private.example/metadata"}),
+        lambda _request: httpx2.Response(302, headers={"location": "https://private.example/metadata"}),
         answers={"issuer.example": (_OIDC_PUBLIC_IP,)},
     )
 
@@ -528,7 +528,7 @@ async def test_oidc_discovery_ignores_proxy_environment_with_injected_transport(
 
 
 async def test_oidc_discovery_requests_identity_response_encoding() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.headers["accept-encoding"] == "identity"
         return _oidc_response()
 
@@ -542,7 +542,7 @@ async def test_oidc_discovery_requests_identity_response_encoding() -> None:
 async def test_oidc_discovery_rejects_compressed_response_before_decoding() -> None:
     encoded = json.dumps(_oidc_document(), separators=(",", ":")).encode()
     stream = _ChunkedOIDCStream(gzip.compress(encoded))
-    response = httpx.Response(
+    response = httpx2.Response(
         200, headers={"content-type": "application/json", "content-encoding": "gzip"}, stream=stream
     )
     client, _transport, _resolver = _oidc_client(lambda _request: response)
@@ -563,7 +563,7 @@ async def test_oidc_discovery_checks_streaming_capacity_before_extending(monkeyp
 
     monkeypatch.setattr(providers_internal, "bytearray", _CapacityCheckedBytearray, raising=False)
     policy = DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER}), maximum_document_bytes=64)
-    response = httpx.Response(
+    response = httpx2.Response(
         200, headers={"content-type": "application/json"}, stream=_ChunkedOIDCStream(b"x" * 40, b"x" * 40)
     )
     client, _transport, _resolver = _oidc_client(lambda _request: response, policy=policy)
@@ -574,7 +574,7 @@ async def test_oidc_discovery_checks_streaming_capacity_before_extending(monkeyp
 
 async def test_oidc_discovery_enforces_streaming_body_limit_without_content_length() -> None:
     policy = DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER}), maximum_document_bytes=64)
-    response = httpx.Response(
+    response = httpx2.Response(
         200, headers={"content-type": "application/json"}, stream=_ChunkedOIDCStream(b"x" * 40, b"x" * 40)
     )
     assert "content-length" not in response.headers
@@ -598,8 +598,8 @@ async def test_oidc_discovery_rejects_excessive_json_depth() -> None:
 @pytest.mark.parametrize(
     ("response", "case"),
     [
-        (httpx.Response(404, json={"error": "missing"}), "status-4xx"),
-        (httpx.Response(503, json={"error": "unavailable"}), "status-5xx"),
+        (httpx2.Response(404, json={"error": "missing"}), "status-4xx"),
+        (httpx2.Response(503, json={"error": "unavailable"}), "status-5xx"),
         (_oidc_response(content_type=None), "missing-content-type"),
         (_oidc_response(content_type="text/plain"), "wrong-content-type"),
         (_oidc_response(content=b"{"), "invalid-json"),
@@ -610,7 +610,7 @@ async def test_oidc_discovery_rejects_excessive_json_depth() -> None:
     ],
     ids=lambda value: value if isinstance(value, str) else "",
 )
-async def test_oidc_discovery_rejects_untrusted_http_or_document_shapes(response: httpx.Response, case: str) -> None:
+async def test_oidc_discovery_rejects_untrusted_http_or_document_shapes(response: httpx2.Response, case: str) -> None:
     del case
     client, _transport, _resolver = _oidc_client(lambda _request: response)
 
@@ -732,9 +732,9 @@ async def test_oidc_discovery_requires_explicit_cross_origin_oauth_endpoint_trus
 
 
 async def test_oidc_discovery_sanitizes_transport_failures() -> None:
-    def fail(request: httpx.Request) -> httpx.Response:
+    def fail(request: httpx2.Request) -> httpx2.Response:
         message = "internal-host.example must not escape"
-        raise httpx.ConnectError(message, request=request)
+        raise httpx2.ConnectError(message, request=request)
 
     client, _transport, _resolver = _oidc_client(fail)
 

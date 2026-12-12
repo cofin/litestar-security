@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
-import httpx
+import httpx2
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
@@ -460,8 +460,8 @@ async def test_public_oauth_conformance_fakes_record_calls_and_http() -> None:
     await fake.revoke(SecretStr("access"), token_type_hint=None)
     assert fake.calls == ["authorize", "exchange", "identity", "refresh", "revoke"]
 
-    transport = FakeOAuthHTTPTransport([httpx.Response(200, content=b"ok")])
-    async with httpx.AsyncClient(transport=transport) as client:
+    transport = FakeOAuthHTTPTransport([httpx2.Response(200, content=b"ok")])
+    async with httpx2.AsyncClient(transport=transport) as client:
         response = await client.get("https://provider.example/user")
     assert response.text == "ok"
     assert transport.requests[0].url == "https://provider.example/user"
@@ -469,5 +469,5 @@ async def test_public_oauth_conformance_fakes_record_calls_and_http() -> None:
     assert "access" not in repr(transport.requests[0])
 
     with pytest.raises(AssertionError, match="responses exhausted"):
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx2.AsyncClient(transport=transport) as client:
             await client.get("https://provider.example/user")

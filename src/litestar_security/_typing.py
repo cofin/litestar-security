@@ -310,7 +310,7 @@ def dependency_flag(module_name: str) -> OptionalDependencyFlag:
 
 ARGON2_INSTALLED = dependency_flag("argon2")
 CRYPTOGRAPHY_INSTALLED = dependency_flag("cryptography")
-HTTPX_INSTALLED = dependency_flag("httpx")
+HTTPX_INSTALLED = dependency_flag("httpx2")
 JWT_INSTALLED = dependency_flag("jwt")
 MSGSPEC_INSTALLED = dependency_flag("msgspec")
 PYOTP_INSTALLED = dependency_flag("pyotp")
