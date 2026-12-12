@@ -41,10 +41,10 @@ requires-python = ">=3.10"
 version = "0.11.0"
 
 [project.optional-dependencies]
-argon2 = ["argon2-cffi>=25.1,<26"]
+argon2 = ["argon2-cffi>=25.1"]
 mfa = ["PyOTP>=2.10"]
 oauth = []
-passkeys = ["webauthn>=3,<4"]
+passkeys = ["webauthn>=3"]
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-security/changelog.html"
