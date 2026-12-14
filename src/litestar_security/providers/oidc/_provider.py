@@ -70,6 +70,7 @@ class OIDCProvider:
             or config.audiences != frozenset({self.oauth.config.client_id})
             or config.access_token_profile
             or config.token_types != _ID_TOKEN_TYPES
+            or config.allow_missing_token_type
             or not config.algorithms
             or not config.algorithms.issubset(self.metadata.algorithms)
             or "openid" not in self.oauth.config.required_scopes

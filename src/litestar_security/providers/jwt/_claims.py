@@ -98,6 +98,7 @@ class JWTValidationConfig:
     clock_skew: timedelta = timedelta(seconds=30)
     maximum_lifetime: timedelta | None = timedelta(hours=1)
     token_types: frozenset[str] = _ACCESS_TOKEN_TYPES
+    allow_missing_token_type: bool = False
 
     def __post_init__(self) -> None:
         """Normalize immutable inputs and reject an unsafe verification profile."""
@@ -117,6 +118,8 @@ class JWTValidationConfig:
             raise_config("JWT maximum lifetime must be positive")
         if self.subject_required.__class__ is not bool or (self.access_token_profile and not self.subject_required):
             raise_config("JWT subject requirement is invalid")
+        if self.allow_missing_token_type.__class__ is not bool:
+            raise_config("JWT missing token type opt-in must be boolean")
         required = frozenset(strict_identifier(name) for name in self.required_claims).union(_BASE_REQUIRED_CLAIMS)
         required = required.union({"sub"}) if self.subject_required else required.difference({"sub"})
         if self.access_token_profile:
@@ -137,9 +140,10 @@ def validate_header(
     algorithm = header.get("alg")
     if not isinstance(algorithm, str) or algorithm not in config.algorithms or algorithm == "none":
         return _INVALID
-    token_type = header.get("typ")
-    if not isinstance(token_type, str) or token_type.lower() not in config.token_types:
-        return _INVALID
+    if "typ" in header or not config.allow_missing_token_type:
+        token_type = header.get("typ")
+        if not isinstance(token_type, str) or token_type.lower() not in config.token_types:
+            return _INVALID
     if _FORBIDDEN_JOSE_HEADERS.intersection(header):
         return _INVALID
     key_id = header.get("kid")

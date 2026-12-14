@@ -449,6 +449,47 @@ def test_oidc_logout_consumer_rejects_non_logout_token_types(token_types: frozen
         OIDCJWTLogoutTokenConsumer(verifiers={"oidc": rejected})  # type: ignore[arg-type]
 
 
+def test_oidc_constructor_rejects_a_missing_token_type_opt_in() -> None:
+    rejected = StubVerifier(  # type: ignore[arg-type]
+        config=JWTValidationConfig(
+            issuer=ISSUER,
+            audiences=frozenset({CLIENT_ID}),
+            algorithms=frozenset({"RS256"}),
+            access_token_profile=False,
+            token_types=frozenset({"jwt"}),
+            allow_missing_token_type=True,
+        ),
+        outcome=InvalidCredentials(),
+    )
+
+    with pytest.raises(ImproperlyConfiguredException, match="OIDC provider trust configuration is inconsistent"):
+        oidc_provider(
+            name="oidc",
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("secret"),
+            metadata=metadata(),
+            verifier=rejected,  # type: ignore[arg-type]
+        )
+
+
+def test_oidc_logout_consumer_rejects_a_missing_token_type_opt_in() -> None:
+    rejected = StubVerifier(  # type: ignore[arg-type]
+        config=JWTValidationConfig(
+            issuer=ISSUER,
+            audiences=frozenset({CLIENT_ID}),
+            algorithms=frozenset({"RS256"}),
+            access_token_profile=False,
+            subject_required=False,
+            token_types=frozenset({"logout+jwt"}),
+            allow_missing_token_type=True,
+        ),
+        outcome=InvalidCredentials(),
+    )
+
+    with pytest.raises(ImproperlyConfiguredException, match="OIDC logout token consumer configuration is invalid"):
+        OIDCJWTLogoutTokenConsumer(verifiers={"oidc": rejected})  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(("offline_access", "access_type"), [(False, None), (True, "offline")])
 def test_google_constructor_uses_pinned_profile(
     offline_access: bool,  # noqa: FBT001 - parametrized profile matrix

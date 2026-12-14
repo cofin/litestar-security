@@ -18,7 +18,13 @@ from litestar_security.authentication import (
     NoCredentials,
     PresentedCredential,
 )
-from litestar_security.providers.jwt import BearerSlotSelector, BearerTokenSlot, CompositeBearerConfig
+from litestar_security.providers.jwt import (
+    BearerSlotSelector,
+    BearerTokenSlot,
+    CompositeBearerConfig,
+    JWTValidationConfig,
+)
+from tests.fixtures.collaborators import AsyncRecordingJWTVerifier
 from tests.fixtures.collaborators import ProviderPrincipalResolver as _Resolver
 from tests.fixtures.collaborators import build_recording_jwt_verifier as _recording_jwt_verifier
 
@@ -275,6 +281,18 @@ async def test_composite_bearer_never_retains_or_represents_the_raw_token() -> N
             "does not match verifier",
         ),
         (
+            lambda: BearerSlotSelector(issuers=frozenset({_JWT_ISSUER}), allow_missing_token_type=1),  # type: ignore[arg-type]
+            "missing token type",
+        ),
+        (
+            lambda: BearerTokenSlot(
+                name="untyped-mismatch",
+                selector=BearerSlotSelector(issuers=frozenset({_JWT_ISSUER}), allow_missing_token_type=True),
+                verifier=_recording_jwt_verifier(InvalidCredentials()),  # type: ignore[arg-type]
+            ),
+            "does not match verifier",
+        ),
+        (
             lambda: BearerTokenSlot(
                 name="type-mismatch",
                 selector=BearerSlotSelector(issuers=frozenset({_JWT_ISSUER}), token_types=frozenset({"id+jwt"})),
@@ -329,3 +347,45 @@ def test_composite_bearer_slot_skips_excluded_prefixes() -> None:
     assert configured_slot.extract(
         SimpleNamespace(scope={"headers": [(b"authorization", b"Bearer compact.jwt.value")]})  # type: ignore[arg-type]
     ) == PresentedCredential("compact.jwt.value")
+
+
+def _untyped_routing_token() -> str:
+    return _compact_jwt(
+        json.dumps({"alg": "HS256", "kid": "shared"}, separators=(",", ":")).encode(),
+        json.dumps({"iss": _JWT_ISSUER, "aud": _JWT_AUDIENCE}, separators=(",", ":")).encode(),
+    )
+
+
+@pytest.mark.parametrize("allow_missing_token_type", [False, True])
+async def test_composite_bearer_routes_a_missing_type_header_only_when_opted_in(
+    *, allow_missing_token_type: bool
+) -> None:
+    verifier = AsyncRecordingJWTVerifier(
+        InvalidCredentials(),
+        JWTValidationConfig(
+            issuer=_JWT_ISSUER,
+            audiences=frozenset({_JWT_AUDIENCE}),
+            algorithms=frozenset({"HS256"}),
+            allow_missing_token_type=True,
+        ),
+    )
+    _, mechanism_value = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(
+            BearerTokenSlot(
+                name="untyped",
+                selector=BearerSlotSelector(
+                    issuers=frozenset({_JWT_ISSUER}), allow_missing_token_type=allow_missing_token_type
+                ),
+                verifier=verifier,  # type: ignore[arg-type]
+            ),
+        ),
+    ).build(_Resolver())
+
+    outcome = await mechanism_value.authenticator.authenticate(
+        _untyped_routing_token(),
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert isinstance(outcome, InvalidCredentials)
+    assert len(verifier.calls) == (1 if allow_missing_token_type else 0)

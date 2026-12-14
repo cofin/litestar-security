@@ -422,6 +422,52 @@ signature verification within bounded ``WorkerLimits``:
 invalid inputs. Use it directly in ``BearerTokenSlot`` or pass a ``JWKSProvider``
 to the OIDC provider factories in :doc:`providers`.
 
+Issuers that omit the typ header
+--------------------------------
+
+Every verifier checks the JOSE ``typ`` header against
+``JWTValidationConfig.token_types``, which defaults to :rfc:`9068`'s
+``at+jwt``. A token without a ``typ`` header is rejected, because explicit
+typing is what keeps an ID token or a logout token from being replayed as an
+access token.
+
+Some issuers never send the header. WorkOS AuthKit access tokens, for
+example, carry only ``alg`` and ``kid``. Accepting them is an explicit opt-in on
+both the verifier profile and the bearer selector that routes to it:
+
+.. code-block:: python
+
+   from litestar_security.providers.jwks import JWKSJWTVerifier
+   from litestar_security.providers.jwt import (
+       BearerSlotSelector,
+       BearerTokenSlot,
+       JWTValidationConfig,
+   )
+
+   validation = JWTValidationConfig(
+       issuer="https://api.workos.com/user_management/client_123",
+       audiences=frozenset({"orders-api"}),
+       algorithms=frozenset({"RS256"}),
+       allow_missing_token_type=True,
+   )
+   slot = BearerTokenSlot(
+       name="workos",
+       selector=BearerSlotSelector(
+           issuers=frozenset({validation.issuer}),
+           allow_missing_token_type=True,
+       ),
+       verifier=JWKSJWTVerifier(config=validation, jwks=jwks_provider, jwks_uri=jwks_uri),
+   )
+
+The opt-in only covers an absent header. A token that does send ``typ`` must
+still match ``token_types``, and a selector cannot opt in unless its verifier
+does. The OIDC ID-token provider and the logout-token consumer keep their fixed
+profiles and reject a verifier that opts in.
+
+Without ``typ``, telling token kinds apart is the identity resolver's job. If
+the issuer signs ID tokens or other kinds with the same key, check the claims
+that only an access token carries before returning a principal.
+
 Stale keys fail closed by default
 ---------------------------------
 

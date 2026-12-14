@@ -55,6 +55,7 @@ class BearerSlotSelector:
     issuers: frozenset[str]
     audiences: frozenset[str] = frozenset()
     token_types: frozenset[str] = _ACCESS_TOKEN_TYPES
+    allow_missing_token_type: bool = False
 
     def __post_init__(self) -> None:
         """Normalize immutable selector values without broadening trust."""
@@ -65,6 +66,8 @@ class BearerSlotSelector:
             raise_config("Bearer selector issuers must not be empty")
         if not token_types:
             raise_config("Bearer selector token types must not be empty")
+        if self.allow_missing_token_type.__class__ is not bool:
+            raise_config("Bearer selector missing token type opt-in must be boolean")
         object.__setattr__(self, "issuers", issuers)
         object.__setattr__(self, "audiences", audiences)
         object.__setattr__(self, "token_types", token_types)
@@ -89,6 +92,7 @@ class BearerTokenSlot:
             selector.issuers != frozenset({verifier_config.issuer})
             or (selector.audiences and not selector.audiences.issubset(verifier_config.audiences))
             or not selector.token_types.issubset(verifier_config.token_types)
+            or (selector.allow_missing_token_type and not verifier_config.allow_missing_token_type)
         ):
             raise_config(f"Bearer slot {name} selector does not match verifier validation config")
         object.__setattr__(self, "name", name)
@@ -290,13 +294,18 @@ class _CompositeBearerAuthenticator:
         issuer = route.payload.get("iss")
         token_type = route.header.get("typ")
         audiences = normalize_audiences(route.payload.get("aud"))
+        type_accepted = (
+            selector.allow_missing_token_type
+            if "typ" not in route.header
+            else isinstance(token_type, str)
+            and is_strict_identifier(token_type)
+            and token_type.lower() in selector.token_types
+        )
         return (
             isinstance(issuer, str)
             and is_strict_identifier(issuer)
             and issuer in selector.issuers
-            and isinstance(token_type, str)
-            and is_strict_identifier(token_type)
-            and token_type.lower() in selector.token_types
+            and type_accepted
             and audiences is not None
             and (not selector.audiences or bool(audiences.intersection(selector.audiences)))
         )
