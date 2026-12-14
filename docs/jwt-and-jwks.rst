@@ -422,6 +422,87 @@ signature verification within bounded ``WorkerLimits``:
 invalid inputs. Use it directly in ``BearerTokenSlot`` or pass a ``JWKSProvider``
 to the OIDC provider factories in :doc:`providers`.
 
+Issuers that omit the typ header
+--------------------------------
+
+Verifiers built from a ``JWTValidationConfig`` check the JOSE ``typ`` header
+against its ``token_types``, which defaults to :rfc:`9068`'s ``at+jwt``. A
+token without a ``typ`` header is rejected, because explicit typing is what
+keeps an ID token or a logout token from being replayed as an access token.
+
+Some issuers never send the header. WorkOS AuthKit access tokens, for
+example, carry only ``alg`` and ``kid``. Accepting them is an explicit opt-in on
+both the verifier profile and the bearer selector that routes to it:
+
+.. code-block:: python
+
+   from litestar_security import SecurityConfig, SecurityPlugin
+   from litestar_security.providers.jwks import (
+       CachedJWKSProvider,
+       HttpxJWKSFetcher,
+       JWKSJWTVerifier,
+       JWKSSource,
+   )
+   from litestar_security.providers.jwt import (
+       BearerSlotSelector,
+       BearerTokenSlot,
+       CompositeBearerConfig,
+       JWTValidationConfig,
+   )
+
+   ISSUER = "https://api.workos.com/user_management/client_123"
+   JWKS_URI = "https://api.workos.com/sso/jwks/client_123"
+
+   jwks_provider = CachedJWKSProvider(
+       entries=(JWKSSource(issuer=ISSUER, jwks_uri=JWKS_URI, algorithms=frozenset({"RS256"})),),
+       fetcher=HttpxJWKSFetcher(),
+       fetcher_owned=True,
+   )
+   validation = JWTValidationConfig(
+       issuer=ISSUER,
+       audiences=frozenset({"orders-api"}),
+       algorithms=frozenset({"RS256"}),
+       allow_missing_token_type=True,
+   )
+   slot, mechanism = CompositeBearerConfig(
+       mechanism_name="workos",
+       slots=(
+           BearerTokenSlot(
+               name="workos",
+               selector=BearerSlotSelector(
+                   issuers=frozenset({ISSUER}),
+                   audiences=validation.audiences,
+                   allow_missing_token_type=True,
+               ),
+               verifier=JWKSJWTVerifier(config=validation, jwks=jwks_provider, jwks_uri=JWKS_URI),
+           ),
+       ),
+   ).build(UserResolver())
+   security = SecurityConfig(slots=(slot,), mechanisms=(mechanism,), jwks_providers=(jwks_provider,))
+
+The opt-in only covers an absent header:
+
+* A token that does send ``typ``, including ``null`` or an empty string, must
+  still match ``token_types``.
+* The verifier must keep the access-token profile (``access_token_profile=True``,
+  the default). Its required ``client_id`` and ``jti`` claims are what still set
+  an untyped access token apart from an untyped ID or logout token, so the OIDC
+  ID-token and logout-token profiles cannot opt in.
+* A selector cannot opt in unless its verifier does. A verifier that opts in
+  behind a selector that does not never receives an untyped token.
+* Give the selector the verifier's audiences, as above. A selector without
+  audiences routes every untyped token from its issuers to one slot. Only one
+  opted-in slot per issuer is allowed: without ``typ`` only the issuer and the
+  audiences tell slots apart, and a token can carry several audiences, so two
+  opted-in slots for one issuer are rejected at startup.
+
+Other built-in profiles, such as ``ServiceTokenConfig`` and Google IAP, build
+their own configuration and keep requiring ``typ``.
+
+If the issuer signs other token kinds with the same key, check the claims that
+only an access token carries in the identity resolver before returning a
+principal.
+
 Stale keys fail closed by default
 ---------------------------------
 

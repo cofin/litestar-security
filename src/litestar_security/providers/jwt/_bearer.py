@@ -26,7 +26,12 @@ from litestar_security.authentication import (
     PresentedCredential,
 )
 from litestar_security.providers._internal import raise_config
-from litestar_security.providers.jwt._claims import JWTClaims, JWTValidationConfig, normalize_audiences
+from litestar_security.providers.jwt._claims import (
+    JWTClaims,
+    JWTValidationConfig,
+    normalize_audiences,
+    token_type_accepted,
+)
 from litestar_security.providers.jwt._internal import is_strict_identifier, strict_identifier
 from litestar_security.providers.jwt._verification import JWTVerifier, UnverifiedJWTRoute, parse_unverified_jwt_route
 
@@ -55,6 +60,7 @@ class BearerSlotSelector:
     issuers: frozenset[str]
     audiences: frozenset[str] = frozenset()
     token_types: frozenset[str] = _ACCESS_TOKEN_TYPES
+    allow_missing_token_type: bool = False
 
     def __post_init__(self) -> None:
         """Normalize immutable selector values without broadening trust."""
@@ -65,6 +71,8 @@ class BearerSlotSelector:
             raise_config("Bearer selector issuers must not be empty")
         if not token_types:
             raise_config("Bearer selector token types must not be empty")
+        if self.allow_missing_token_type.__class__ is not bool:
+            raise_config("Bearer selector missing token type opt-in must be boolean")
         object.__setattr__(self, "issuers", issuers)
         object.__setattr__(self, "audiences", audiences)
         object.__setattr__(self, "token_types", token_types)
@@ -89,6 +97,7 @@ class BearerTokenSlot:
             selector.issuers != frozenset({verifier_config.issuer})
             or (selector.audiences and not selector.audiences.issubset(verifier_config.audiences))
             or not selector.token_types.issubset(verifier_config.token_types)
+            or (selector.allow_missing_token_type and not verifier_config.allow_missing_token_type)
         ):
             raise_config(f"Bearer slot {name} selector does not match verifier validation config")
         object.__setattr__(self, "name", name)
@@ -149,15 +158,11 @@ class CompositeBearerConfig:
         if self.maximum_token_bytes < 1:
             raise_config("Composite bearer maximum token bytes must be positive")
         names: set[str] = set()
-        selectors: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
         for slot in slots:
             if slot.name in names:
                 raise_config(f"Duplicate bearer slot: {slot.name}")
             names.add(slot.name)
-            selector = (slot.selector.issuers, slot.selector.audiences, slot.selector.token_types)
-            if selector in selectors:
-                raise_config(f"Bearer slot {slot.name} has an identical selector")
-            selectors.add(selector)
+        self._reject_ambiguous_selectors(slots)
         object.__setattr__(self, "mechanism_name", mechanism_name)
         object.__setattr__(self, "slots", slots)
 
@@ -198,6 +203,29 @@ class CompositeBearerConfig:
             header_credential=True,
         )
         return credential_slot, mechanism
+
+    @staticmethod
+    def _reject_ambiguous_selectors(slots: tuple[BearerTokenSlot, ...]) -> None:
+        selectors: dict[tuple[frozenset[str], frozenset[str], frozenset[str]], bool] = {}
+        untyped_issuers: set[str] = set()
+        for slot in slots:
+            selector = (slot.selector.issuers, slot.selector.audiences, slot.selector.token_types)
+            allow_missing = slot.selector.allow_missing_token_type
+            if selector in selectors:
+                if selectors[selector] != allow_missing:
+                    raise_config(
+                        f"Bearer slot {slot.name} differs from another slot only by the missing token type opt-in"
+                    )
+                raise_config(f"Bearer slot {slot.name} has an identical selector")
+            selectors[selector] = allow_missing
+            if allow_missing:
+                if not untyped_issuers.isdisjoint(slot.selector.issuers):
+                    message = (
+                        f"Bearer slot {slot.name} shares a missing token type opt-in "
+                        "with another slot for the same issuer"
+                    )
+                    raise_config(message)
+                untyped_issuers.update(slot.selector.issuers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,15 +316,15 @@ class _CompositeBearerAuthenticator:
     @staticmethod
     def _selector_matches(selector: BearerSlotSelector, route: UnverifiedJWTRoute) -> bool:
         issuer = route.payload.get("iss")
-        token_type = route.header.get("typ")
         audiences = normalize_audiences(route.payload.get("aud"))
+        type_accepted = token_type_accepted(
+            route.header, selector.token_types, allow_missing=selector.allow_missing_token_type
+        )
         return (
             isinstance(issuer, str)
             and is_strict_identifier(issuer)
             and issuer in selector.issuers
-            and isinstance(token_type, str)
-            and is_strict_identifier(token_type)
-            and token_type.lower() in selector.token_types
+            and type_accepted
             and audiences is not None
             and (not selector.audiences or bool(audiences.intersection(selector.audiences)))
         )
