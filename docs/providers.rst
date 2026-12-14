@@ -260,16 +260,15 @@ configure web sign-in alongside native or external CSRF:
    from litestar_security.providers.oauth import (
        AppleClientSecretSigner,
        AppleOAuthProvider,
-       OAuthConfig,
-       OAuthLifecycleService,
        OAuthProviderRegistration,
        apple_jwks_source,
    )
 
 
    jwks = CachedJWKSProvider(
-       sources=(apple_jwks_source(),),
+       entries=(apple_jwks_source(),),
        fetcher=HttpxJWKSFetcher(),
+       fetcher_owned=True,
    )
    signer = AppleClientSecretSigner(
        team_id="TEAMID1234",
