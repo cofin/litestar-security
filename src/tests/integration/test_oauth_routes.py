@@ -2110,15 +2110,14 @@ class _EpochStore:
 def _step_up_oauth_bridge_app(
     *,
     provider: FakeOAuthProvider,
-    store: MemoryOAuthAccountStore,
-    epochs: _EpochStore,
     step_up_service: StepUpService,
-    retain_tokens: bool = True,
+    extra_handlers: Sequence[Any] = (),
+    middleware: Sequence[Any] = (),
 ) -> Litestar:
+    store = MemoryOAuthAccountStore(login_method_counts={"account-1": 1}, protector=Protector())
+    epochs = _EpochStore({"account-1": 2})
     authorizer = StepUpOAuthAuthorizer.from_step_up_service(step_up_service, epochs=epochs)
-    oauth_service = lifecycle_service(
-        provider=provider, store=store, step_up=cast("Any", authorizer), retain_tokens=retain_tokens
-    )
+    oauth_service = lifecycle_service(provider=provider, store=store, step_up=cast("Any", authorizer))
 
     async def verify_password(account_id: str, credential: str) -> PasswordReauthenticationProof | InvalidCredentials:
         if account_id == "account-1" and credential == "pw":
@@ -2137,7 +2136,8 @@ def _step_up_oauth_bridge_app(
         return Principal(id="account-1")
 
     return Litestar(
-        route_handlers=[mfa_router, oauth_router],
+        route_handlers=[*extra_handlers, mfa_router, oauth_router],
+        middleware=list(middleware),
         dependencies={"principal": Provide(provide_principal, sync_to_thread=False)},
         openapi_config=None,
     )
@@ -2147,10 +2147,8 @@ def _step_up_oauth_bridge_app(
 async def test_step_up_controller_grants_work_end_to_end_with_from_step_up_service(transport_mode: str) -> None:
     """Verify /auth/step-up/oauth-* grants work end to end with StepUpOAuthAuthorizer.from_step_up_service."""
     provider = oauth_fake_provider()
-    store = MemoryOAuthAccountStore(login_method_counts={"account-1": 1}, protector=Protector())
-    epochs = _EpochStore({"account-1": 2})
     step_up_service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW)
-    app = _step_up_oauth_bridge_app(provider=provider, store=store, epochs=epochs, step_up_service=step_up_service)
+    app = _step_up_oauth_bridge_app(provider=provider, step_up_service=step_up_service)
     transport_headers = {"authorization": "Bearer access-token"} if transport_mode == "bearer" else {}
 
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
@@ -2231,9 +2229,7 @@ async def test_from_step_up_service_rejects_wrong_purpose_missing_transport_and_
         StepUpOAuthAuthorizer.from_step_up_service(step_up_service, epochs=cast("Any", object()))
 
     provider = oauth_fake_provider()
-    store = MemoryOAuthAccountStore(login_method_counts={"account-1": 1}, protector=Protector())
-    epochs = _EpochStore({"account-1": 2})
-    app = _step_up_oauth_bridge_app(provider=provider, store=store, epochs=epochs, step_up_service=step_up_service)
+    app = _step_up_oauth_bridge_app(provider=provider, step_up_service=step_up_service)
     headers = {"authorization": "Bearer access-token"}
 
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
@@ -2254,6 +2250,58 @@ async def test_from_step_up_service_rejects_wrong_purpose_missing_transport_and_
             "/auth/oauth/example/link", json={"step_up_grant": issued_for_link.json()["grant"]}, follow_redirects=False
         )
         assert missing_headers.status_code == 401
+
+
+async def test_step_up_controller_and_oauth_authorizer_survive_cookie_backend_reencryption() -> None:
+    """Verify OAuth step-up grants match across CookieBackendConfig AES-GCM nonce rotations."""
+    provider = oauth_fake_provider()
+    step_up_service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW)
+
+    @post("/seed-session")
+    async def seed_session(request: Request[Any, Any, Any], data: JSONBody[dict[str, str]]) -> dict[str, str]:
+        request.session.clear()
+        request.session.update(data)
+        return {"ok": "true"}
+
+    app = _step_up_oauth_bridge_app(
+        provider=provider,
+        step_up_service=step_up_service,
+        extra_handlers=(seed_session,),
+        middleware=(CookieBackendConfig(secret=bytes(range(16)), secure=True, httponly=True).middleware,),
+    )
+
+    async with (
+        AsyncTestClient(app=app, base_url="https://app.example") as first_client,
+        AsyncTestClient(app=app, base_url="https://app.example") as second_client,
+    ):
+        assert (
+            await first_client.post("/seed-session", json={"user_id": "account-1", "sid": "one"})
+        ).status_code == 201
+        assert (
+            await second_client.post("/seed-session", json={"user_id": "account-1", "sid": "two"})
+        ).status_code == 201
+        cookie_before = first_client.cookies.get("session")
+        assert cookie_before is not None
+
+        issued = await first_client.post("/auth/step-up/oauth-link", json={"method": "password", "credential": "pw"})
+        assert issued.status_code == 200
+        cookie_after = first_client.cookies.get("session")
+        assert cookie_after is not None
+        assert cookie_after != cookie_before
+
+        link_start = await first_client.post(
+            "/auth/oauth/example/link", json={"step_up_grant": issued.json()["grant"]}, follow_redirects=False
+        )
+        assert link_start.status_code == 302
+
+        second_grant = await first_client.post(
+            "/auth/step-up/oauth-link", json={"method": "password", "credential": "pw"}
+        )
+        assert second_grant.status_code == 200
+        stolen = await second_client.post(
+            "/auth/oauth/example/link", json={"step_up_grant": second_grant.json()["grant"]}, follow_redirects=False
+        )
+        assert stolen.status_code == 401
 
 
 async def test_header_csrf_exemption_enforces_csrf_when_oauth_binding_cookie_is_present() -> None:

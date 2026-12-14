@@ -217,10 +217,13 @@ re-implementing request transport-binding extraction:
    )
 
 By default, ``from_step_up_service()`` derives the transport binding from the
-``Authorization`` header with ``Cookie`` fallback, matching the generated
-step-up controller, and fails closed when neither header is present. Supply
-custom ``transport_binding`` or ``session_binding`` callables when an
-application uses a different transport or callback-session binding.
+``Authorization`` header, then the attached Litestar session (native
+``litestar-security`` session and binding IDs, server-side session ID, or
+canonicalized session payload), and falls back to the raw ``Cookie`` header
+only when no session is attached. This matches the generated step-up controller
+and fails closed when no transport proof is present. Supply custom
+``transport_binding`` or ``session_binding`` callables when an application uses
+a different transport or callback-session binding.
 
 A grant issued from provider reauthentication is bound on the callback
 request, a browser redirect that carries cookies but no ``Authorization``

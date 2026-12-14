@@ -64,6 +64,7 @@ from litestar_security.accounts._records import (
     RevokeLoginMethodOutcome,
     RevokeLoginMethodStatus,
 )
+from litestar_security.accounts._sessions import request_transport_binding
 from litestar_security.accounts._stores import SecurityEpochStore
 from litestar_security.accounts.controllers._local import principal_id, route_error
 from litestar_security.accounts.schemas import (
@@ -199,13 +200,6 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
     )
 
 
-def _transport_binding(request: Request[Any, Any, Any]) -> bytes:
-    authorization = request.headers.get("authorization")
-    cookies = request.headers.get("cookie")
-    value = authorization or cookies
-    return value.encode("utf-8") if value else b""
-
-
 async def _current_epoch(mfa_service: _MFAFeatureService, account_id: str) -> int | VerificationUnavailable:
     try:
         epoch = await mfa_service.epochs.current_epoch(account_id)
@@ -252,7 +246,7 @@ async def _authorize_step_up(
         principal_id=account_id,
         security_epoch=epoch,
         purpose=purpose,
-        transport_binding=_transport_binding(request),
+        transport_binding=request_transport_binding(request),
     )
     if not isinstance(assurance, AuthenticationEvidence):
         route_error(assurance, credentials=True)
@@ -334,7 +328,7 @@ class _StepUpController(Controller):
             principal_id=account_id,
             security_epoch=epoch,
             purpose=purpose,
-            transport_binding=_transport_binding(request),
+            transport_binding=request_transport_binding(request),
             evidence=evidence,
         )
         if not isinstance(grant, StepUpCredential):
@@ -362,7 +356,7 @@ class _StepUpController(Controller):
             )
         if data.method == "passkey" and mfa_service.passkeys is not None:
             verified = await mfa_service.passkeys.authenticate(
-                account_id, binding=_transport_binding(request), response=data.credential
+                account_id, binding=request_transport_binding(request), response=data.credential
             )
             return verified.evidence if isinstance(verified, VerifiedPasskeyAuthentication) else verified
         return InvalidCredentials()
@@ -546,7 +540,7 @@ class _PasskeyController(Controller):
             mfa_service, request, principal, purpose="passkey-register", grant=data.step_up_grant
         )
         result = await passkey_service.begin_registration(
-            account_id, user_name=data.user_name, binding=_transport_binding(request)
+            account_id, user_name=data.user_name, binding=request_transport_binding(request)
         )
         return self._options_response(result)
 
@@ -577,7 +571,7 @@ class _PasskeyController(Controller):
         if limited is not None:
             route_error(limited, credentials=True)
         result = await passkey_service.verify_registration(
-            account_id, binding=_transport_binding(request), response=data.response
+            account_id, binding=request_transport_binding(request), response=data.response
         )
         if not hasattr(result, "credential_id"):
             route_error(result, credentials=True)

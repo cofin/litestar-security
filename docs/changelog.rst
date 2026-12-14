@@ -1,6 +1,24 @@
 Changelog
 =========
 
+0.12.1
+------
+
+Fixed
+~~~~~
+
+* Step-up grant issuance, step-up consumption, and authenticated passkey
+  ceremonies in :func:`~litestar_security.accounts.build_mfa_routes` and
+  :meth:`~litestar_security.providers.oauth.StepUpOAuthAuthorizer.from_step_up_service`
+  now derive ``transport_digest`` from the attached Litestar session when no
+  ``Authorization`` header is present (native ``litestar-security``
+  ``session_id`` and ``binding_id``, server-side session ID, or canonicalized
+  session data). They fall back to raw ``Cookie`` header bytes only when no
+  session is attached, keeping step-up grants valid across responses under
+  Litestar's ``CookieBackendConfig`` where each response re-encrypts the
+  session cookie with a fresh AES-GCM nonce
+  (`#138 <https://github.com/cofin/litestar-security/issues/138>`__).
+
 0.12.0
 ------
 

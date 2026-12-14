@@ -49,6 +49,7 @@ from litestar_security.accounts import (
     StepUpCredential,
     trusted_client_key,
 )
+from litestar_security.accounts._sessions import request_transport_binding
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable, public, required
 from litestar_security.context import AuthenticationEvidence, Principal
 from litestar_security.providers.oauth._accounts import (
@@ -598,8 +599,9 @@ class StepUpOAuthAuthorizer:
             epochs: Authoritative security-epoch store.
             transport_binding: Optional request-to-transport binding extractor.
                 Defaults to the generated step-up route's derivation
-                (``Authorization`` header with ``Cookie`` fallback, returning
-                ``None`` when absent so authorization fails closed).
+                (``Authorization`` header, then attached Litestar session
+                identity or payload, then raw ``Cookie`` header), returning
+                ``None`` when absent so authorization fails closed.
             session_binding: Optional callback-session binding extractor.
                 Defaults to returning ``None``.
 
@@ -622,8 +624,8 @@ class StepUpOAuthAuthorizer:
 
     @staticmethod
     def _default_transport_binding(request: Request[Any, Any, Any]) -> bytes | None:
-        value = request.headers.get("authorization") or request.headers.get("cookie")
-        return value.encode("utf-8") if value else None
+        binding = request_transport_binding(request)
+        return binding or None
 
     @staticmethod
     def _default_session_binding(_request: Request[Any, Any, Any]) -> str | None:

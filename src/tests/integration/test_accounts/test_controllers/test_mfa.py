@@ -7,15 +7,19 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from litestar import Litestar
+from litestar import Litestar, Request, post
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
 from litestar.middleware.csrf import generate_csrf_token
+from litestar.middleware.session.client_side import CookieBackendConfig
+from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.openapi.spec import SecurityScheme
+from litestar.params import JSONBody
 from litestar.routes import HTTPRoute
+from litestar.stores.memory import MemoryStore
 from litestar.testing import TestClient
 
-from litestar_security import SecurityConfig, SecurityPlugin, accounts
+from litestar_security import MFAConfig, SecurityConfig, SecurityPlugin, accounts
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -24,8 +28,10 @@ from litestar_security.authentication import (
     NoCredentials,
     PresentedCredential,
     VerificationUnavailable,
+    public,
 )
 from litestar_security.context import AuthenticationEvidence, Principal
+from litestar_security.testing import InMemoryLocalAccountStore, InMemoryMFAStore, InMemoryStepUpStore
 from tests.fixtures.accounts import AsyncOutcome
 
 _ISSUED_AT = datetime(2026, 7, 27, tzinfo=timezone.utc)
@@ -304,6 +310,184 @@ def test_empty_transport_binding_rejected_by_step_up_service_returns_unauthorize
 
     assert issued.status_code == 401
     assert consumed.status_code == 401
+
+
+async def test_step_up_grant_survives_cookie_backend_reencryption_for_native_sessions() -> None:
+    """Verify native session step-up grants match across CookieBackendConfig nonce rotations."""
+
+    async def observe(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    now = datetime.now(timezone.utc)
+    account_store = InMemoryLocalAccountStore(
+        observe, clock=lambda: now, identifiers=str.casefold, entropy=lambda size: b"e" * size
+    )
+    hasher = accounts.Argon2PasswordHasher()
+    password_hash = await hasher.hash("correct-horse-battery-staple")
+    registration = await account_store.register(
+        accounts.RegistrationCommand(normalized_identifier="alice@example.com", display_name="Alice"),
+        password_hash,
+        invitation_digest=None,
+        verification=None,
+        now=now,
+        event=accounts.SecurityEvent(
+            event_id="evt-register", occurred_at=now, operation="local.registration", outcome="created"
+        ),
+    )
+    assert registration.account is not None
+    local_auth = accounts.LocalAuth.session(
+        accounts=cast("Any", account_store),
+        secrets=accounts.LocalAuthSecrets.session(purpose_token_pepper=b"p" * 32),
+        binding=accounts.SessionBindingConfig(pepper=b"b" * 32, max_age=600),
+        password_hasher=hasher,
+        rate_limiter=accounts.UnlimitedRateLimiter(),
+    )
+    mfa_config = MFAConfig(
+        store=InMemoryMFAStore(),
+        secret_protector=accounts.AESGCMSecretProtector(active_key=accounts.SecretProtectorKey("v1", b"s" * 32)),
+        recovery_peppers=(accounts.RecoveryCodePepper("v1", b"r" * 32),),
+        login_methods=cast("Any", account_store),
+        step_up_store=InMemoryStepUpStore(),
+    )
+    csrf_key = token_hex()
+    app = Litestar(
+        csrf_config=CSRFConfig(secret=csrf_key),
+        middleware=[CookieBackendConfig(secret=bytes(range(16)), secure=True, httponly=True).middleware],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=mfa_config))],
+    )
+    credentials = {"identifier": "alice@example.com", "password": "correct-horse-battery-staple"}
+
+    with (
+        TestClient(app, base_url="https://testserver.local") as first_client,
+        TestClient(app, base_url="https://testserver.local") as second_client,
+    ):
+        first_csrf = _seed_csrf(first_client, csrf_key)
+        second_csrf = _seed_csrf(second_client, csrf_key)
+        assert first_client.post("/auth/login", headers=first_csrf, json=credentials).status_code == 200
+        assert second_client.post("/auth/login", headers=second_csrf, json=credentials).status_code == 200
+
+        cookie_before = first_client.cookies.get("session")
+        assert cookie_before is not None
+
+        issued = first_client.post(
+            "/auth/step-up/totp-enroll",
+            headers=first_csrf,
+            json={"method": "password", "credential": "correct-horse-battery-staple"},
+        )
+        assert issued.status_code == 200
+        cookie_after = first_client.cookies.get("session")
+        assert cookie_after is not None
+        assert cookie_after != cookie_before
+
+        enrolled = first_client.post(
+            "/auth/mfa/totp/enroll",
+            headers=first_csrf,
+            json={"label": "alice@example.com", "step_up_grant": issued.json()["grant"]},
+        )
+        assert enrolled.status_code == 201
+
+        second_grant = first_client.post(
+            "/auth/step-up/totp-enroll",
+            headers=first_csrf,
+            json={"method": "password", "credential": "correct-horse-battery-staple"},
+        )
+        assert second_grant.status_code == 200
+
+        stolen = second_client.post(
+            "/auth/mfa/totp/enroll",
+            headers=second_csrf,
+            json={"label": "other-session", "step_up_grant": second_grant.json()["grant"]},
+        )
+        assert stolen.status_code == 401
+
+
+@pytest.mark.parametrize("backend_kind", ["cookie", "server_side"])
+def test_step_up_grant_survives_custom_litestar_sessions(backend_kind: str) -> None:
+    """Verify non-NativeSessionAuth Litestar sessions bind to stable decrypted state or server session IDs."""
+    step_up_service = accounts.StepUpService(InMemoryStepUpStore(), clock=lambda: _ISSUED_AT)
+    epochs = SimpleNamespace(current_epoch=AsyncOutcome(1, 1, 1, 1, 1, 1))
+    harness = _MFAHarness(enable_passkeys=False)
+
+    @post("/seed-session", auth=public())
+    async def seed_session(request: Request[Any, Any, Any], data: JSONBody[dict[str, str]]) -> dict[str, str]:
+        request.session.clear()
+        request.session.update(data)
+        return {"seeded": data["token"]}
+
+    @post("/mutate-session", auth=public())
+    async def mutate_session(request: Request[Any, Any, Any]) -> dict[str, str]:
+        request.session["mutated"] = "yes"
+        return {"ok": "true"}
+
+    router = accounts.build_mfa_routes(
+        step_up=step_up_service,
+        epochs=cast("Any", epochs),
+        mfa=cast("Any", harness.mfa),
+        local_auth=cast("Any", harness.local_auth),
+    )
+    security = SecurityConfig(
+        slots=(_HeaderSlot(),),
+        mechanisms=(
+            AuthenticationMechanism(
+                authenticator=_HeaderAuthenticator(),
+                resolver=_AccountResolver(),
+                scheme_name="HeaderAuth",
+                security_scheme=SecurityScheme(type="apiKey", name="x-auth", security_scheme_in="header"),
+                session_capable=False,
+            ),
+        ),
+    )
+    session_middleware = (
+        CookieBackendConfig(secret=bytes(range(16)), secure=False, httponly=True).middleware
+        if backend_kind == "cookie"
+        else ServerSideSessionConfig(secure=False, httponly=True).middleware
+    )
+    app = Litestar(
+        route_handlers=[seed_session, mutate_session, router],
+        middleware=[session_middleware],
+        stores={"sessions": MemoryStore()},
+        openapi_config=None,
+        plugins=[SecurityPlugin(security)],
+    )
+    auth_headers = {"x-auth": "valid"}
+
+    with TestClient(app) as first_client, TestClient(app) as second_client, TestClient(app) as empty_client:
+        assert first_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-1"}).status_code == 201
+        assert second_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-2"}).status_code == 201
+
+        cookie_before = first_client.cookies.get("session")
+        issued = first_client.post(
+            "/auth/step-up/totp-enroll", headers=auth_headers, json={"method": "password", "credential": "pw"}
+        )
+        assert issued.status_code == 200
+        if backend_kind == "cookie":
+            assert first_client.cookies.get("session") != cookie_before
+        else:
+            assert first_client.post("/mutate-session").status_code == 201
+
+        enrolled = first_client.post(
+            "/auth/mfa/totp/enroll",
+            headers=auth_headers,
+            json={"label": "User", "step_up_grant": issued.json()["grant"]},
+        )
+        assert enrolled.status_code == 201
+
+        other_grant = first_client.post(
+            "/auth/step-up/totp-enroll", headers=auth_headers, json={"method": "password", "credential": "pw"}
+        )
+        assert other_grant.status_code == 200
+        rejected_other = second_client.post(
+            "/auth/mfa/totp/enroll",
+            headers=auth_headers,
+            json={"label": "User", "step_up_grant": other_grant.json()["grant"]},
+        )
+        assert rejected_other.status_code == 401
+
+        rejected_empty = empty_client.post(
+            "/auth/step-up/totp-enroll", headers=auth_headers, json={"method": "password", "credential": "pw"}
+        )
+        assert rejected_empty.status_code == 401
 
 
 @pytest.mark.parametrize(

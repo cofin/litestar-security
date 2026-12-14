@@ -8,7 +8,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from litestar.connection import ASGIConnection
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.types import Empty
+from litestar.utils.scope.state import ScopeState
 
 import litestar_security.accounts as accounts_module
 import litestar_security.accounts._sessions as sessions_module
@@ -38,7 +41,7 @@ _BINDING_ID = "sb_aWlpaWlpaWlpaWlpaWlpaQ"
 
 
 def test_native_session_legacy_v1_decode_does_not_synthesize_password_assurance() -> None:
-    authentication = sessions_module.NativeSessionAuth._decode_authentication(  # noqa: SLF001 - decode contract regression
+    authentication = sessions_module._decode_session_authentication(  # noqa: SLF001 - decode contract regression
         {
             "version": 1,
             "session_id": "bm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm4",
@@ -91,7 +94,7 @@ def test_native_session_payload_preserves_independent_assurance_expiry() -> None
     )
 
     payload = sessions_module.NativeSessionAuth._encode_authentication(authentication)  # noqa: SLF001
-    restored = sessions_module.NativeSessionAuth._decode_authentication(payload)  # noqa: SLF001
+    restored = sessions_module._decode_session_authentication(payload)  # noqa: SLF001
 
     assert restored is not None
     assert restored.assurance_expires_at == assurance_expires_at
@@ -974,3 +977,183 @@ def test_native_session_contracts_reject_malformed_state(
 
     with pytest.raises(ValueError, match=match):
         factories[contract](**values)  # type: ignore[operator]
+
+
+def _encoded_session_authentication(
+    *, session_id: str = _SESSION_ID, binding_id: str = _BINDING_ID
+) -> dict[str, object]:
+    return sessions_module.NativeSessionAuth._encode_authentication(  # noqa: SLF001 - build canonical native session payload
+        accounts_module.SessionAuthentication(
+            session_id=session_id,
+            binding_id=binding_id,
+            account_id="account-1",
+            security_epoch=1,
+            authenticated_at=_JWT_NOW,
+            expires_at=_JWT_NOW + timedelta(hours=1),
+        )
+    )
+
+
+def _transport_connection(
+    *,
+    headers: dict[str, str] | None = None,
+    session: object = None,
+    include_session: bool = False,
+    session_id: str | None = None,
+) -> ASGIConnection[Any, Any, Any, Any]:
+    encoded_headers = [(name.lower().encode("ascii"), value.encode("utf-8")) for name, value in (headers or {}).items()]
+    scope: dict[str, object] = {
+        "type": "http",
+        "asgi": {"spec_version": "2.0", "version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/auth/step-up/totp-enroll",
+        "raw_path": b"/auth/step-up/totp-enroll",
+        "query_string": b"",
+        "root_path": "",
+        "headers": encoded_headers,
+        "client": ("test", 50000),
+        "server": ("testserver", 443),
+    }
+    if include_session:
+        scope["session"] = session
+    connection = ASGIConnection[Any, Any, Any, Any](cast("Any", scope))
+    if session_id is not None:
+        ScopeState.from_scope(connection.scope).session_id = session_id
+    return connection
+
+
+def _cyclic_session_payload() -> dict[str, object]:
+    nested: list[object] = []
+    nested.append(nested)
+    return {"cycle": nested}
+
+
+@pytest.mark.parametrize(
+    ("headers", "session", "include_session", "session_id", "expected"),
+    [
+        (
+            {"authorization": "Bearer token-1", "cookie": "session=ciphertext"},
+            {"_litestar_security": _encoded_session_authentication()},
+            True,
+            "server-sid-1",
+            b"Bearer token-1",
+        ),
+        (
+            {"cookie": "session=ciphertext-a; csrftoken=one"},
+            {"_litestar_security": _encoded_session_authentication(), "flash": "first"},
+            True,
+            "server-sid-1",
+            f"session\x00{_SESSION_ID}\x00{_BINDING_ID}".encode(),
+        ),
+        (
+            {"cookie": "session=ciphertext-b; csrftoken=two"},
+            {"_litestar_security": _encoded_session_authentication(), "flash": "second"},
+            True,
+            None,
+            f"session\x00{_SESSION_ID}\x00{_BINDING_ID}".encode(),
+        ),
+        (
+            {"cookie": "session=sid-cookie"},
+            {"user_id": "account-1", "counter": 1},
+            True,
+            "server-sid-1",
+            b"session-id\x00server-sid-1",
+        ),
+        (
+            {"cookie": "session=ciphertext-1"},
+            {"b": 2, "a": "account-1"},
+            True,
+            None,
+            b'session-payload\x00{"a":"account-1","b":2}',
+        ),
+        (
+            {"cookie": "session=ciphertext-2"},
+            {"a": "account-1", "b": 2},
+            True,
+            None,
+            b'session-payload\x00{"a":"account-1","b":2}',
+        ),
+        ({"cookie": "custom=raw-cookie"}, {"unserializable": object()}, True, None, b"custom=raw-cookie"),
+        ({"cookie": "custom=cyclic-cookie"}, _cyclic_session_payload(), True, None, b"custom=cyclic-cookie"),
+        ({"cookie": "custom=surrogate-cookie"}, {"bad": "\ud800"}, True, None, b"custom=surrogate-cookie"),
+        ({"cookie": "custom=cleared-cookie"}, Empty, True, "generated-for-cleared-session", b"custom=cleared-cookie"),
+        ({"cookie": "custom=raw-cookie"}, {}, True, "generated-for-empty-session", b"custom=raw-cookie"),
+        ({}, {}, True, "generated-for-empty-session", b""),
+        ({}, Empty, True, "generated-for-cleared-session", b""),
+        ({}, None, False, None, b""),
+    ],
+    ids=[
+        "authorization-precedence",
+        "native-session-ignores-cookie-and-server-sid",
+        "native-session-stable-across-reencryption-and-extra-keys",
+        "server-side-session-id-on-non-empty-session",
+        "decrypted-session-payload-first-order",
+        "decrypted-session-payload-sorted-order",
+        "unserializable-session-falls-back-to-cookie",
+        "cyclic-session-encode-error-falls-back-to-cookie",
+        "surrogate-session-encode-error-falls-back-to-cookie",
+        "empty-sentinel-session-falls-back-to-cookie",
+        "empty-session-falls-back-to-cookie",
+        "empty-session-ignores-generated-server-sid",
+        "empty-sentinel-session-fails-closed-without-cookie",
+        "absent-transport-fails-closed",
+    ],
+)
+def test_request_transport_binding_resolution_order(
+    headers: dict[str, str], session: object, session_id: str | None, expected: bytes, *, include_session: bool
+) -> None:
+    connection = _transport_connection(
+        headers=headers, session=session, include_session=include_session, session_id=session_id
+    )
+
+    assert sessions_module.request_transport_binding(connection) == expected
+
+
+def test_request_transport_binding_rotates_with_native_session_rebind_and_separates_domains() -> None:
+    other_session_id = "bm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm4"
+    other_binding_id = "sb_YmJiYmJiYmJiYmJiYmJiYg"
+    native = sessions_module.request_transport_binding(
+        _transport_connection(
+            headers={"cookie": "session=same"},
+            session={"_litestar_security": _encoded_session_authentication()},
+            include_session=True,
+        )
+    )
+    rotated_session = sessions_module.request_transport_binding(
+        _transport_connection(
+            headers={"cookie": "session=same"},
+            session={"_litestar_security": _encoded_session_authentication(session_id=other_session_id)},
+            include_session=True,
+        )
+    )
+    rotated_binding = sessions_module.request_transport_binding(
+        _transport_connection(
+            headers={"cookie": "session=same"},
+            session={"_litestar_security": _encoded_session_authentication(binding_id=other_binding_id)},
+            include_session=True,
+        )
+    )
+    server_sid = sessions_module.request_transport_binding(
+        _transport_connection(
+            headers={"cookie": "session=same"},
+            session={"user_id": "account-1"},
+            include_session=True,
+            session_id=f"{_SESSION_ID}:{_BINDING_ID}",
+        )
+    )
+    session_payload = sessions_module.request_transport_binding(
+        _transport_connection(
+            headers={"cookie": "session=same"}, session={"user_id": "account-1"}, include_session=True
+        )
+    )
+    raw_cookie = sessions_module.request_transport_binding(_transport_connection(headers={"cookie": "session=same"}))
+    authorization = sessions_module.request_transport_binding(
+        _transport_connection(headers={"authorization": "session=same"})
+    )
+
+    distinct_bindings = {native, rotated_session, rotated_binding, server_sid, session_payload, raw_cookie}
+    assert len(distinct_bindings) == 6
+    assert authorization == raw_cookie
+    assert authorization not in {native, rotated_session, rotated_binding, server_sid, session_payload}

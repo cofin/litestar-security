@@ -15,6 +15,7 @@ from logging import getLogger
 from secrets import token_bytes
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, runtime_checkable
 
+import msgspec
 from litestar.connection import ASGIConnection
 from litestar.datastructures import Cookie
 from litestar.enums import ScopeType
@@ -697,7 +698,7 @@ class NativeSessionAuth(Generic[UserT]):
         raw_binding = connection.cookies.get(self.binding.cookie_name)
         if payload is None and raw_binding is None:
             return NoCredentials()
-        authentication = self._decode_authentication(payload)
+        authentication = _decode_session_authentication(payload)
         binding = self._binding_proof(raw_binding)
         if authentication is None or binding is None:
             self._clear_local_state(connection.scope)
@@ -821,7 +822,7 @@ class NativeSessionAuth(Generic[UserT]):
                 expires_at=expires_at,
                 display_metadata=display_metadata,
             )
-            prior = self._decode_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
+            prior = _decode_session_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
             event = self._event(
                 occurred_at,
                 operation=SESSION_REBIND if prior is not None else "local.session.create",
@@ -880,7 +881,7 @@ class NativeSessionAuth(Generic[UserT]):
         session = self._writable_http_session(connection.scope)
         if session is None:
             return VerificationUnavailable()
-        authentication = self._decode_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
+        authentication = _decode_session_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
         self._clear_local_state(connection.scope)
         if authentication is None:
             return False
@@ -938,7 +939,7 @@ class NativeSessionAuth(Generic[UserT]):
             )
         except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
             return VerificationUnavailable()
-        authentication = self._decode_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
+        authentication = _decode_session_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
         if authentication is not None and (authentication.account_id, authentication.session_id) == (
             account_id,
             session_id,
@@ -985,7 +986,7 @@ class NativeSessionAuth(Generic[UserT]):
             no session or a malformed one.
         """
         session = self._session_mapping(connection.scope)
-        return self._decode_authentication(session.get(_SESSION_AUTHENTICATION_KEY)) if session is not None else None
+        return _decode_session_authentication(session.get(_SESSION_AUTHENTICATION_KEY)) if session is not None else None
 
     def prepare_password_rebind(
         self,
@@ -1134,49 +1135,6 @@ class NativeSessionAuth(Generic[UserT]):
         }
 
     @staticmethod
-    def _decode_authentication(value: object) -> SessionAuthentication | None:
-        if not isinstance(value, Mapping):
-            return None
-        payload = cast("Mapping[str, object]", value)
-        version = payload.get("version")
-        if not isinstance(version, int) or version.__class__ is not int:
-            return None
-        expected_keys = _SESSION_PAYLOAD_KEYS.get(version)
-        if expected_keys is None or frozenset(payload) != expected_keys:
-            return None
-        try:
-            return SessionAuthentication(
-                session_id=cast("str", payload["session_id"]),
-                binding_id=cast("str", payload["binding_id"]),
-                account_id=cast("str", payload["account_id"]),
-                security_epoch=cast("int", payload["security_epoch"]),
-                authenticated_at=datetime.fromisoformat(cast("str", payload["authenticated_at"])),
-                expires_at=datetime.fromisoformat(cast("str", payload["expires_at"])),
-                assurance_expires_at=(
-                    datetime.fromisoformat(cast("str", payload["assurance_expires_at"]))
-                    if version == _SESSION_PAYLOAD_VERSION and payload["assurance_expires_at"] is not None
-                    else None
-                ),
-                methods=(
-                    frozenset(cast("list[str]", payload["methods"]))
-                    if version in {_SESSION_PAYLOAD_ASSURANCE_VERSION, _SESSION_PAYLOAD_VERSION}
-                    else frozenset()
-                ),
-                traits=(
-                    frozenset(cast("list[str]", payload["traits"]))
-                    if version in {_SESSION_PAYLOAD_ASSURANCE_VERSION, _SESSION_PAYLOAD_VERSION}
-                    else frozenset({"session"})
-                ),
-                amr=(
-                    tuple(cast("list[str]", payload["amr"]))
-                    if version in {_SESSION_PAYLOAD_ASSURANCE_VERSION, _SESSION_PAYLOAD_VERSION}
-                    else ()
-                ),
-            )
-        except (TypeError, ValueError):
-            return None
-
-    @staticmethod
     def _valid_login_account(account: object) -> bool:
         return (
             strict_text(getattr(account, "account_id", None))
@@ -1267,6 +1225,102 @@ class NativeSessionAuth(Generic[UserT]):
             account_id=account_id,
             mechanism=self.name,
         )
+
+
+def request_transport_binding(connection: ASGIConnection[Any, Any, Any, Any]) -> bytes:
+    """Derive a stable per-transport binding proof from an HTTP connection.
+
+    Precedence keeps bearer tokens authoritative while avoiding raw encrypted
+    session cookies that re-encrypt with a fresh AES-GCM nonce on every
+    response under Litestar's ``CookieBackendConfig``:
+
+    1. Non-empty ``Authorization`` header (exact UTF-8 bytes).
+    2. Native ``litestar-security`` session identity (``session_id`` and
+       ``binding_id`` from ``scope["session"]``).
+    3. Litestar server-side session identifier from ``connection.get_session_id()``
+       when ``scope["session"]`` is a non-empty mapping.
+    4. Canonical deterministic JSON of a non-empty ``scope["session"]`` mapping
+       (for custom session authenticators under ``CookieBackendConfig``).
+    5. Raw ``Cookie`` header fallback when no session is attached or its
+       payload cannot be encoded.
+    6. Empty bytes ``b""`` when no transport proof is present.
+
+    Args:
+        connection: Incoming HTTP request or ASGI connection.
+
+    Returns:
+        Stable transport binding bytes, or ``b""`` when no transport material
+        is present.
+    """
+    authorization = connection.headers.get("authorization")
+    if authorization:
+        return authorization.encode("utf-8")
+    session_binding = _session_transport_binding(connection)
+    if session_binding is not None:
+        return session_binding
+    cookies = connection.headers.get("cookie")
+    return cookies.encode("utf-8") if cookies else b""
+
+
+def _session_transport_binding(connection: ASGIConnection[Any, Any, Any, Any]) -> bytes | None:
+    session = cast("Mapping[str, object]", connection.scope).get("session")
+    if not isinstance(session, Mapping) or not session:
+        return None
+    session_mapping = cast("Mapping[str, object]", session)
+    authentication = _decode_session_authentication(session_mapping.get(_SESSION_AUTHENTICATION_KEY))
+    if authentication is not None:
+        return f"session\x00{authentication.session_id}\x00{authentication.binding_id}".encode()
+    session_id = connection.get_session_id()
+    if session_id:
+        return f"session-id\x00{session_id}".encode()
+    try:
+        encoded = msgspec.json.encode(dict(session_mapping), order="deterministic")
+    except (msgspec.EncodeError, RecursionError, TypeError, ValueError):
+        return None
+    return b"session-payload\x00" + encoded
+
+
+def _decode_session_authentication(value: object) -> SessionAuthentication | None:
+    if not isinstance(value, Mapping):
+        return None
+    payload = cast("Mapping[str, object]", value)
+    version = payload.get("version")
+    if not isinstance(version, int) or version.__class__ is not int:
+        return None
+    expected_keys = _SESSION_PAYLOAD_KEYS.get(version)
+    if expected_keys is None or frozenset(payload) != expected_keys:
+        return None
+    try:
+        return SessionAuthentication(
+            session_id=cast("str", payload["session_id"]),
+            binding_id=cast("str", payload["binding_id"]),
+            account_id=cast("str", payload["account_id"]),
+            security_epoch=cast("int", payload["security_epoch"]),
+            authenticated_at=datetime.fromisoformat(cast("str", payload["authenticated_at"])),
+            expires_at=datetime.fromisoformat(cast("str", payload["expires_at"])),
+            assurance_expires_at=(
+                datetime.fromisoformat(cast("str", payload["assurance_expires_at"]))
+                if version == _SESSION_PAYLOAD_VERSION and payload["assurance_expires_at"] is not None
+                else None
+            ),
+            methods=(
+                frozenset(cast("list[str]", payload["methods"]))
+                if version in {_SESSION_PAYLOAD_ASSURANCE_VERSION, _SESSION_PAYLOAD_VERSION}
+                else frozenset()
+            ),
+            traits=(
+                frozenset(cast("list[str]", payload["traits"]))
+                if version in {_SESSION_PAYLOAD_ASSURANCE_VERSION, _SESSION_PAYLOAD_VERSION}
+                else frozenset({"session"})
+            ),
+            amr=(
+                tuple(cast("list[str]", payload["amr"]))
+                if version in {_SESSION_PAYLOAD_ASSURANCE_VERSION, _SESSION_PAYLOAD_VERSION}
+                else ()
+            ),
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 def _freeze_display_metadata(value: Mapping[str, str]) -> "Mapping[str, str]":
