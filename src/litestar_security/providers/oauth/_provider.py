@@ -4,12 +4,13 @@ import asyncio
 import ipaddress
 import json
 import math
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Literal, NoReturn, Protocol, cast, runtime_checkable
+from inspect import iscoroutinefunction
+from typing import Literal, NoReturn, Protocol, TypeAlias, cast, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx2
@@ -31,16 +32,21 @@ __all__ = (
     "GitHubOAuthProvider",
     "InvalidProviderGrantError",
     "OAuthClientAuth",
+    "OAuthClientSecretFactory",
     "OAuthEndpointConfig",
     "OAuthHTTPPolicy",
     "OAuthProvider",
     "OAuthProviderClient",
     "OAuthProviderError",
     "OAuthReauthenticationProvider",
+    "OAuthResponseMode",
     "ProviderGrant",
     "ProviderIdentity",
     "ProviderTokenSet",
 )
+
+OAuthResponseMode: TypeAlias = Literal["query", "form_post"]
+OAuthClientSecretFactory: TypeAlias = Callable[[], SecretStr]
 
 
 _DEFAULT_CONNECT_TIMEOUT = 2.0
@@ -53,6 +59,7 @@ _MAXIMUM_CONNECTIONS = 1_000
 _MAXIMUM_RESPONSE_BYTES = 1_048_576
 _MAXIMUM_EXPIRES_SECONDS = 315_360_000
 _SCOPE_SEPARATORS = frozenset({" ", ","})
+_RESPONSE_MODES = frozenset({"query", "form_post"})
 _MAXIMUM_JSON_DEPTH = 16
 _MAXIMUM_TCP_PORT = 65_535
 _SCOPE_ASCII_MINIMUM = 0x21
@@ -73,6 +80,7 @@ _RESERVED_AUTHORIZATION_PARAMETERS = frozenset({
     "code_challenge_method",
     "nonce",
     "redirect_uri",
+    "response_mode",
     "response_type",
     "scope",
     "state",
@@ -122,12 +130,15 @@ class OAuthEndpointConfig:
     """Normalized operator-controlled endpoints and provider client policy.
 
     ``response_scope_separator`` splits the ``scope`` member of token
-    responses. RFC 6749 uses a space; GitHub uses a comma.
+    responses. RFC 6749 uses a space; GitHub uses a comma. ``client_secret``
+    accepts either a static :class:`SecretStr` or a synchronous factory returning
+    a fresh :class:`SecretStr` per token or revocation request (for example,
+    short-lived ``ES256`` client assertions for Sign in with Apple).
     """
 
     name: str
     client_id: str
-    client_secret: SecretStr | None
+    client_secret: SecretStr | OAuthClientSecretFactory | None
     client_auth: OAuthClientAuth
     authorization_endpoint: str
     token_endpoint: str
@@ -136,22 +147,39 @@ class OAuthEndpointConfig:
     required_scopes: frozenset[str]
     extra_authorization_parameters: Mapping[str, str] = field(default_factory=dict[str, str])
     response_scope_separator: Literal[" ", ","] = " "
+    response_mode: OAuthResponseMode = "query"
+    use_pkce: bool = True
 
     def __post_init__(self) -> None:
-        """Validate provider identity, fixed endpoints, scopes, and client auth."""
+        """Validate provider identity, fixed endpoints, scopes, PKCE, and client auth."""
         if not _strict_text(self.name) or not _strict_text(self.client_id):
             raise_config("OAuth provider name and client ID must not be blank")
-        if self.client_auth.__class__ is not OAuthClientAuth:
-            raise_config("OAuth client authentication method is invalid")
-        has_secret = self.client_secret is not None and self.client_secret.__class__ is SecretStr
-        if (self.client_auth is OAuthClientAuth.NONE and self.client_secret is not None) or (
-            self.client_auth is not OAuthClientAuth.NONE and not has_secret
-        ):
-            raise_config("OAuth client secret does not match the authentication method")
+        self._validate_client_auth_and_mode()
         self._validate_endpoint(self.authorization_endpoint)
         self._validate_endpoint(self.token_endpoint)
         if self.revocation_endpoint is not None:
             self._validate_endpoint(self.revocation_endpoint)
+        self._validate_scopes_and_parameters()
+
+    def _validate_client_auth_and_mode(self) -> None:
+        if self.client_auth.__class__ is not OAuthClientAuth:
+            raise_config("OAuth client authentication method is invalid")
+        secret_value = cast("object", self.client_secret)
+        has_secret = secret_value is not None and (
+            secret_value.__class__ is SecretStr or (callable(secret_value) and not iscoroutinefunction(secret_value))
+        )
+        if (self.client_auth is OAuthClientAuth.NONE and self.client_secret is not None) or (
+            self.client_auth is not OAuthClientAuth.NONE and not has_secret
+        ):
+            raise_config("OAuth client secret does not match the authentication method")
+        if self.response_mode not in _RESPONSE_MODES:
+            raise_config("OAuth response mode must be 'query' or 'form_post'")
+        if self.use_pkce.__class__ is not bool:
+            raise_config("OAuth PKCE flag must be a boolean")
+        if not self.use_pkce and self.client_auth is OAuthClientAuth.NONE:
+            raise_config("OAuth public clients require PKCE")
+
+    def _validate_scopes_and_parameters(self) -> None:
         if (
             self.allowed_scopes.__class__ is not frozenset
             or not self.allowed_scopes
@@ -480,22 +508,25 @@ class OAuthProviderClient:
             _raise_provider()
         query: dict[str, str] = {
             "client_id": self.config.client_id,
-            "code_challenge": start.pkce_challenge,
-            "code_challenge_method": "S256",
             "redirect_uri": transaction.redirect_uri,
             "response_type": "code",
             "scope": " ".join(sorted(transaction.requested_scopes)),
             "state": start.state.get_secret_value(),
             **self.config.extra_authorization_parameters,
         }
+        if self.config.use_pkce:
+            query["code_challenge"] = start.pkce_challenge
+            query["code_challenge_method"] = "S256"
+        if self.config.response_mode == "form_post":
+            query["response_mode"] = "form_post"
         if start.nonce is not None:
             query["nonce"] = start.nonce.get_secret_value()
-        return f"{self.config.authorization_endpoint}?{urlencode(query)}"
+        return f"{self.config.authorization_endpoint}?{urlencode(query, quote_via=quote)}"
 
     async def exchange_code(
         self, *, code: SecretStr, transaction: OAuthTransaction, now: datetime | None = None
     ) -> ProviderTokenSet:
-        """Exchange one code using the exact redirect URI and PKCE verifier.
+        """Exchange one code using the exact redirect URI and configured PKCE policy.
 
         Args:
             code: The callback authorization code.
@@ -513,11 +544,50 @@ class OAuthProviderClient:
             _raise_provider()
         data = {
             "code": code.get_secret_value(),
-            "code_verifier": transaction.pkce_verifier.get_secret_value(),
             "grant_type": "authorization_code",
             "redirect_uri": transaction.redirect_uri,
         }
+        if self.config.use_pkce:
+            data["code_verifier"] = transaction.pkce_verifier.get_secret_value()
         return await self._token_request(data, fallback_scopes=transaction.requested_scopes, now=_response_time(now))
+
+    async def exchange_authorization_code(
+        self,
+        *,
+        code: SecretStr,
+        client_id: str | None = None,
+        client_secret: SecretStr | None = None,
+        scopes: frozenset[str] = frozenset(),
+        now: datetime | None = None,
+    ) -> ProviderTokenSet:
+        """Exchange one native authorization code without a browser redirect URI.
+
+        Args:
+            code: The short-lived authorization code issued to a native client.
+            client_id: Optional client identifier override (such as an iOS Bundle ID).
+            client_secret: Optional pre-minted client secret matching ``client_id``.
+            scopes: Fallback scopes when the provider omits ``scope`` in its response.
+            now: The authoritative response time.
+
+        Returns:
+            Validated provider tokens.
+
+        Raises:
+            OAuthProviderError: If any input, client credential, or token response is invalid.
+        """
+        self._require_open()
+        if (
+            code.__class__ is not SecretStr
+            or (client_id is not None and not _strict_text(client_id))
+            or (client_secret is not None and client_secret.__class__ is not SecretStr)
+            or scopes.__class__ is not frozenset
+            or any(not _valid_scope(scope) for scope in scopes)
+        ):
+            _raise_provider()
+        data = {"code": code.get_secret_value(), "grant_type": "authorization_code"}
+        return await self._token_request(
+            data, fallback_scopes=scopes, now=_response_time(now), client_id=client_id, client_secret=client_secret
+        )
 
     async def refresh(
         self, refresh_token: SecretStr, *, current_scopes: frozenset[str] | None = None, now: datetime | None = None
@@ -565,8 +635,8 @@ class OAuthProviderClient:
         data = {"token": token.get_secret_value()}
         if token_type_hint is not None:
             data["token_type_hint"] = token_type_hint
-        auth, request_data = self._client_auth(data)
         try:
+            auth, request_data = self._client_auth(data)
             async with self.stream_pinned(
                 "POST",
                 self.config.revocation_endpoint,
@@ -627,16 +697,18 @@ class OAuthProviderClient:
         """Close the owned client on context exit."""
         await self.aclose()
 
-    async def _token_request(
+    async def _token_request(  # noqa: PLR0913 - explicit per-request overrides support native client exchanges
         self,
         data: dict[str, str],
         *,
         fallback_scopes: frozenset[str],
         fallback_refresh_token: SecretStr | None = None,
         now: datetime,
+        client_id: str | None = None,
+        client_secret: SecretStr | None = None,
     ) -> ProviderTokenSet:
-        auth, request_data = self._client_auth(data)
         try:
+            auth, request_data = self._client_auth(data, client_id=client_id, client_secret=client_secret)
             async with self.stream_pinned(
                 "POST",
                 self.config.token_endpoint,
@@ -661,16 +733,30 @@ class OAuthProviderClient:
         except Exception:  # noqa: BLE001 - sanitize transport, parsing, and provider response failures
             raise OAuthProviderError from None
 
-    def _client_auth(self, data: dict[str, str]) -> tuple[httpx2.Auth | None, dict[str, str]]:
+    def _client_auth(
+        self, data: dict[str, str], *, client_id: str | None = None, client_secret: SecretStr | None = None
+    ) -> tuple[httpx2.Auth | None, dict[str, str]]:
         request_data = dict(data)
+        effective_client_id = self.config.client_id if client_id is None else client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_BASIC:
-            secret = cast("SecretStr", self.config.client_secret)
-            return httpx2.BasicAuth(self.config.client_id, secret.get_secret_value()), request_data
-        request_data["client_id"] = self.config.client_id
+            secret = self._resolve_client_secret(client_secret)
+            return httpx2.BasicAuth(effective_client_id, secret.get_secret_value()), request_data
+        request_data["client_id"] = effective_client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_POST:
-            secret = cast("SecretStr", self.config.client_secret)
+            secret = self._resolve_client_secret(client_secret)
             request_data["client_secret"] = secret.get_secret_value()
         return None, request_data
+
+    def _resolve_client_secret(self, override: SecretStr | None = None) -> SecretStr:
+        if override is not None:
+            return override
+        configured = self.config.client_secret
+        if callable(configured):
+            resolved = configured()
+            if resolved.__class__ is not SecretStr:
+                _raise_provider()
+            return resolved
+        return cast("SecretStr", configured)
 
     async def _pinned_endpoint(self, endpoint: str) -> tuple[httpx2.URL, str, str]:
         try:

@@ -227,6 +227,143 @@ request, a browser redirect that carries cookies but no ``Authorization``
 header. Token-mode applications that later present a bearer token must supply
 a ``transport_binding`` that is stable across both requests.
 
+Sign in with Apple
+------------------
+
+Sign in with Apple differs from standard OIDC flows in four practical ways:
+
+* Web callbacks requesting ``name`` or ``email`` scopes arrive as a cross-site
+  ``application/x-www-form-urlencoded`` ``POST`` (``response_mode=form_post``),
+  which requires a ``SameSite=None; Secure`` browser-binding cookie and a
+  public callback handler that coexists with CSRF protection.
+* The client secret is a short-lived ``ES256`` JWT signed with the application's
+  ``.p8`` key rather than a static secret.
+* Apple delivers the user's name only on the first authorization via an
+  unsigned ``user`` form field, may send ``email_verified`` and
+  ``is_private_email`` as strings (``"true"`` / ``"false"``), and issues
+  ``@privaterelay.appleid.com`` relay addresses.
+* Native iOS apps authenticate through ``ASAuthorizationAppleIDProvider`` using
+  an App Bundle ID audience without a browser redirect or ``redirect_uri``.
+
+Web sign-in (``form_post``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use :class:`~litestar_security.providers.oauth.AppleClientSecretSigner`,
+:class:`~litestar_security.providers.oauth.AppleOAuthProvider`,
+:func:`~litestar_security.providers.oauth.apple_jwks_source`, and
+:meth:`~litestar_security.providers.oauth.OAuthProviderRegistration.apple` to
+configure web sign-in alongside native or external CSRF:
+
+.. code-block:: python
+
+   from litestar_security.providers.jwks import CachedJWKSProvider, HttpxJWKSFetcher
+   from litestar_security.providers.oauth import (
+       AppleClientSecretSigner,
+       AppleOAuthProvider,
+       OAuthConfig,
+       OAuthLifecycleService,
+       OAuthProviderRegistration,
+       apple_jwks_source,
+   )
+
+
+   jwks = CachedJWKSProvider(
+       sources=(apple_jwks_source(),),
+       fetcher=HttpxJWKSFetcher(),
+   )
+   signer = AppleClientSecretSigner(
+       team_id="TEAMID1234",
+       key_id="KEYID12345",
+       client_id="com.example.web",
+       private_key=application_secret_store.get_bytes("apple/auth-key-p8"),
+   )
+   apple = AppleOAuthProvider(
+       client_id="com.example.web",
+       client_secret=signer,
+       jwks=jwks,
+       native_client_ids=frozenset({"com.example.ios"}),
+   )
+   registration = OAuthProviderRegistration.apple(
+       provider=apple,
+       redirect_uri="https://app.example.com/auth/oauth/apple/callback",
+   )
+
+When ``OAuthConfig`` receives an ``OAuthLifecycleService`` with any
+``response_mode="form_post"`` registration, it automatically mounts
+``POST /auth/oauth/{provider}/callback`` (``operationId="OAuthFormPostCallback"``)
+with ``auth=public()`` so cross-site ``form_post`` callbacks succeed alongside
+``CSRFConfig``. Mixed apps (for example GitHub on ``query`` and Apple on
+``form_post``) mount both ``GET`` and ``POST`` callback routes and enforce each
+provider's configured delivery mode.
+
+For ``form_post`` registrations, ``OAuthLifecycleService`` sets
+``SameSite=None; Secure; HttpOnly`` on ``__Host-litestar-security-oauth`` so
+the browser attaches the binding cookie to Apple's cross-site ``POST`` while
+keeping ``SameSite=Lax`` for ``query`` providers. First-login ``user`` JSON is
+parsed into ``ProviderIdentity.display_name`` (and ``raw_claims["apple_user"]``)
+without trusting unsigned email values over the verified ``id_token``.
+
+Native iOS exchange
+~~~~~~~~~~~~~~~~~~~
+
+Native iOS applications receive an ``identity_token`` (and optional
+``authorization_code`` and first-login name) from
+``ASAuthorizationAppleIDProvider``. Verify the token and optionally exchange
+the authorization code with
+:meth:`~litestar_security.providers.oauth.AppleOAuthProvider.exchange_native`
+(or verify only with ``verify_identity_token()``):
+
+.. code-block:: python
+
+   from litestar import post
+   from litestar.params import JSONBody
+   from litestar_security import public
+   from litestar_security.providers.oauth import AppleNativeExchange
+
+
+   @post("/auth/apple/native", auth=public())
+   async def apple_native_login(data: JSONBody[AppleNativeExchange]) -> dict[str, str]:
+       outcome = await apple.exchange_native(
+           identity_token=data.identity_token,
+           authorization_code=data.authorization_code,
+           nonce=data.nonce,
+           raw_nonce=data.raw_nonce,
+           user=data.user,
+       )
+       return {"subject": outcome.identity.subject, "audience": outcome.audience}
+
+When ``client_secret`` is an ``AppleClientSecretSigner``, ``exchange_native()``
+automatically signs a short-lived ``ES256`` client secret for the matched App
+Bundle ID audience and exchanges ``authorization_code`` at Apple's token
+endpoint without a ``redirect_uri``. Supply ``client_secret=None`` when your
+application only verifies native ``identity_token`` JWTs without exchanging
+authorization codes.
+
+Server-to-Server notifications
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Verify Apple's signed account-change webhooks (``consent-revoked``,
+``account-delete``, ``email-disabled``, and ``email-enabled``) with
+:class:`~litestar_security.providers.oauth.AppleServerNotificationVerifier` and
+:class:`~litestar_security.providers.oauth.AppleServerNotificationPayload`:
+
+.. code-block:: python
+
+   from litestar_security.providers.oauth import (
+       AppleServerNotification,
+       AppleServerNotificationPayload,
+       AppleServerNotificationVerifier,
+   )
+
+
+   notification_verifier = AppleServerNotificationVerifier(
+       audiences=frozenset({"com.example.web", "com.example.ios"}),
+       jwks=jwks,
+   )
+   result = await notification_verifier.verify(payload)
+   if isinstance(result, AppleServerNotification):
+       ...
+
 Google IAP human, service account, and agent identities
 -------------------------------------------------------
 

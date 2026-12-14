@@ -58,6 +58,7 @@ _PROTECTED_SECRET_DOMAIN = b"litestar-security:oauth:transaction:v1\x00"
 _PKCE_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 _AES_256_KEY_BYTES = 32
 _AES_GCM_NONCE_BYTES = 12
+_BINDING_COOKIE_SAMESITE = frozenset({"lax", "strict", "none"})
 
 
 class OAuthOperation(str, Enum):
@@ -820,18 +821,23 @@ def pkce_s256(verifier: SecretStr | str) -> str:
     return _encode_random(sha256(value.encode("ascii")).digest())
 
 
-def oauth_binding_cookie(binding: SecretStr | str, *, max_age: int = 600) -> Cookie:
+def oauth_binding_cookie(
+    binding: SecretStr | str, *, max_age: int = 600, samesite: Literal["lax", "strict", "none"] = "lax"
+) -> Cookie:
     """Build the dedicated host-only OAuth browser-binding cookie.
 
     Args:
         binding: The fresh browser-binding value.
         max_age: The bounded cookie lifetime in seconds.
+        samesite: Cookie SameSite policy. Defaults to ``"lax"`` for query-mode
+            callbacks; ``form_post`` flows use ``"none"`` so browsers attach the
+            cookie on cross-site POST callbacks over HTTPS.
 
     Returns:
         A secure native Litestar cookie value.
 
     Raises:
-        ValueError: If the cookie value or lifetime is invalid.
+        ValueError: If the cookie value, lifetime, or SameSite policy is invalid.
     """
     value = binding.get_secret_value() if isinstance(binding, SecretStr) else binding
     if (
@@ -839,8 +845,9 @@ def oauth_binding_cookie(binding: SecretStr | str, *, max_age: int = 600) -> Coo
         or not value
         or max_age.__class__ is not int
         or not 0 < max_age <= _MAXIMUM_COOKIE_AGE
+        or samesite not in _BINDING_COOKIE_SAMESITE
     ):
-        message = "OAuth binding cookie value or lifetime is invalid"
+        message = "OAuth binding cookie value, lifetime, or SameSite policy is invalid"
         raise ValueError(message)
     return Cookie(
         key=OAUTH_BINDING_COOKIE_NAME,
@@ -848,7 +855,7 @@ def oauth_binding_cookie(binding: SecretStr | str, *, max_age: int = 600) -> Coo
         max_age=max_age,
         secure=True,
         httponly=True,
-        samesite="lax",
+        samesite=samesite,
         path="/",
         domain=None,
     )

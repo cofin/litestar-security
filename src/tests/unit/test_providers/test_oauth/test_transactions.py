@@ -894,3 +894,20 @@ async def test_oauth_transaction_associated_data_matches_memory_store_envelopes(
     assert consumed == tx
     assert protector.protected_aad == expected
     assert protector.unprotected_aad == expected
+
+
+@pytest.mark.parametrize("samesite", ["lax", "strict", "none"])
+def test_oauth_binding_cookie_supports_valid_samesite_policies(samesite: Any) -> None:
+    cookie = oauth_binding_cookie(SecretStr("b" * 43), samesite=samesite)
+
+    assert cookie.secure is True
+    assert cookie.httponly is True
+    assert cookie.path == "/"
+    assert cookie.domain is None
+    assert cookie.samesite == samesite
+
+
+@pytest.mark.parametrize("samesite", ["invalid", "None", "", cast("Any", None)])
+def test_oauth_binding_cookie_rejects_invalid_samesite(samesite: Any) -> None:
+    with pytest.raises(ValueError, match="SameSite"):
+        oauth_binding_cookie(SecretStr("b" * 43), samesite=samesite)

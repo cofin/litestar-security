@@ -260,6 +260,8 @@ def test_every_wire_schema_in_the_tree_shares_one_casing_and_strictness_policy()
     tolerant = {
         "RouteError": "Litestar renders this body, and an application exception handler may add members.",
         "ProblemDetail": "RFC 9457 permits extension members, and Litestar renders this body.",
+        "OAuthFormPostCallback": "Identity providers post form_post callback fields and may add extension fields.",
+        "AppleServerNotificationPayload": "Apple posts Server-to-Server webhook envelopes that may add future members.",
     }
 
     assert len(schemas) >= 30

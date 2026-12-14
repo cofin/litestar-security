@@ -1,6 +1,55 @@
 Changelog
 =========
 
+0.12.0
+------
+
+Added
+~~~~~
+
+* Added built-in Sign in with Apple support in
+  ``litestar_security.providers.oauth``:
+
+  * :class:`~litestar_security.providers.oauth.AppleClientSecretSigner` to mint
+    short-lived ``ES256`` client-secret JWTs from a PKCS#8 P-256 ``.p8`` key
+    for web Services IDs and native App Bundle IDs.
+  * :class:`~litestar_security.providers.oauth.AppleOAuthProvider`,
+    :meth:`~litestar_security.providers.oauth.OAuthProviderRegistration.apple`,
+    :func:`~litestar_security.providers.oauth.apple_jwks_source`,
+    :func:`~litestar_security.providers.oauth.parse_apple_user`, and
+    :func:`~litestar_security.providers.oauth.is_private_relay_email` covering
+    web ``form_post`` OAuth, ``RS256`` JWKS ID-token verification, boolean and
+    string ``email_verified`` / ``is_private_email`` normalization, Private
+    Relay email detection, and first-login ``user`` profile extraction.
+  * Native iOS ``ASAuthorizationAppleIDProvider`` verification and
+    authorization-code exchange without a browser redirect or ``redirect_uri``
+    via ``AppleOAuthProvider.verify_identity_token()``,
+    ``AppleOAuthProvider.exchange_native()``,
+    :class:`~litestar_security.providers.oauth.AppleNativeExchange`,
+    :class:`~litestar_security.providers.oauth.AppleNativeUser`, and
+    :class:`~litestar_security.providers.oauth.AppleNativeExchangeOutcome`.
+  * Signed Apple Server-to-Server webhook verification via
+    :class:`~litestar_security.providers.oauth.AppleServerNotificationVerifier`,
+    :class:`~litestar_security.providers.oauth.AppleServerNotificationPayload`,
+    :class:`~litestar_security.providers.oauth.AppleServerNotification`, and
+    :class:`~litestar_security.providers.oauth.AppleServerNotificationEventType`.
+* Added OAuth ``response_mode="form_post"`` support across
+  :class:`~litestar_security.providers.oauth.OAuthEndpointConfig`,
+  :class:`~litestar_security.providers.oauth.OAuthProviderClient`,
+  :class:`~litestar_security.providers.oauth.OAuthProviderRegistration`,
+  :class:`~litestar_security.providers.oauth.OAuthLifecycleService`,
+  :class:`~litestar_security.providers.oauth.OAuthConfig`, and
+  :class:`~litestar_security.providers.oauth.OAuthFormPostCallback`, including
+  automatic ``POST /auth/oauth/{provider}/callback`` registration with CSRF
+  coexistence, ``SameSite=None`` browser-binding cookies for ``form_post``
+  flows, per-provider callback delivery-mode enforcement, and
+  ``user_cancelled_authorize`` cancellation handling
+  (`#132 <https://github.com/cofin/litestar-security/issues/132>`__).
+* Added synchronous callable ``client_secret`` factory support, optional
+  ``use_pkce=False`` for confidential clients, and
+  ``OAuthProviderClient.exchange_authorization_code()`` for redirectless native
+  authorization-code exchange.
+
 0.11.0
 ------
 
