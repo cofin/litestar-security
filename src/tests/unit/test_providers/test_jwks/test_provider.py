@@ -1106,3 +1106,48 @@ def test_jwks_jwt_verifier_rejects_invalid_constructor_arguments(overrides: dict
     kwargs.update(overrides)
     with pytest.raises(ImproperlyConfiguredException):
         JWKSJWTVerifier(**kwargs)  # type: ignore[arg-type]
+
+
+async def test_jwks_jwt_verifier_accepts_untyped_access_token_only_when_opted_in(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    rs_private, _ = jwt_key_material["RS256"]
+    jwk = _verification_jwk(jwt_key_material, algorithm="RS256", key_id="workos-1")
+    provider = CachedJWKSProvider(
+        entries=(_jwks_entry(algorithms=frozenset({"RS256"})),), fetcher=_RecordingJWKSFetcher(_jwks_response(jwk))
+    )
+    claims = {
+        "iss": _JWT_ISSUER,
+        "sub": "user-1",
+        "aud": "orders-api",
+        "exp": int((_JWT_NOW + timedelta(minutes=10)).timestamp()),
+        "iat": int(_JWT_NOW.timestamp()),
+        "client_id": "client-1",
+        "jti": "jti-1",
+    }
+    untyped_token = jwt.encode(claims, rs_private, algorithm="RS256", headers={"kid": "workos-1", "typ": None})
+    wrong_type_token = jwt.encode(claims, rs_private, algorithm="RS256", headers={"kid": "workos-1", "typ": "JWT"})
+    strict = JWKSJWTVerifier(
+        config=JWTValidationConfig(
+            issuer=_JWT_ISSUER, audiences=frozenset({"orders-api"}), algorithms=frozenset({"RS256"})
+        ),
+        jwks=provider,
+        jwks_uri=_JWKS_URI,
+    )
+    relaxed = JWKSJWTVerifier(
+        config=JWTValidationConfig(
+            issuer=_JWT_ISSUER,
+            audiences=frozenset({"orders-api"}),
+            algorithms=frozenset({"RS256"}),
+            allow_missing_token_type=True,
+        ),
+        jwks=provider,
+        jwks_uri=_JWKS_URI,
+    )
+
+    assert await strict.verify(untyped_token, now=_JWT_NOW) == InvalidCredentials()
+    assert await relaxed.verify(wrong_type_token, now=_JWT_NOW) == InvalidCredentials()
+    outcome = await relaxed.verify(untyped_token, now=_JWT_NOW)
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims.subject == "user-1"
+    await provider.aclose()

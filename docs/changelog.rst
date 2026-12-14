@@ -49,6 +49,15 @@ Added
   ``use_pkce=False`` for confidential clients, and
   ``OAuthProviderClient.exchange_authorization_code()`` for redirectless native
   authorization-code exchange.
+* :class:`~litestar_security.providers.jwt.JWTValidationConfig` and
+  :class:`~litestar_security.providers.jwt.BearerSlotSelector` now accept
+  ``allow_missing_token_type=True`` (default ``False``) to verify and route
+  access-token JWTs that omit the JOSE ``typ`` header, such as WorkOS AuthKit
+  access tokens. A present ``typ`` header must still match ``token_types``,
+  ``access_token_profile=True`` remains required, a selector cannot opt in
+  unless its verifier does, and multiple opted-in slots sharing an issuer are
+  rejected at startup
+  (`#133 <https://github.com/cofin/litestar-security/issues/133>`__).
 
 0.11.0
 ------

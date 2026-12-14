@@ -34,6 +34,7 @@ from litestar_security import (
     requires_scope,
 )
 from litestar_security.providers import (
+    BearerSlotSelector,
     GoogleIAPAudienceResolver,
     GoogleIAPClaims,
     GoogleIAPConfig,
@@ -94,6 +95,17 @@ def jwks_verifier_contract(config: JWTValidationConfig, jwks: JWKSProvider) -> J
     """Prove JWKSJWTVerifier satisfies the generic JWTVerifier[JWTClaims] protocol."""
     fetcher = HttpxJWKSFetcher(allow_loopback_http=True)
     assert_type(fetcher, HttpxJWKSFetcher)
+    untyped_config = JWTValidationConfig(
+        issuer="https://issuer.example",
+        audiences=frozenset({"api"}),
+        algorithms=frozenset({"RS256"}),
+        allow_missing_token_type=True,
+    )
+    assert_type(untyped_config.allow_missing_token_type, bool)
+    selector = BearerSlotSelector(
+        issuers=frozenset({"https://issuer.example"}), audiences=frozenset({"api"}), allow_missing_token_type=True
+    )
+    assert_type(selector.allow_missing_token_type, bool)
     verifier = JWKSJWTVerifier(config=config, jwks=jwks, jwks_uri="https://issuer.example/.well-known/jwks.json")
     assert_type(verifier, JWKSJWTVerifier)
     return verifier
