@@ -507,3 +507,57 @@ def test_composite_bearer_rejects_slots_an_untyped_token_could_match_ambiguously
                 BearerTokenSlot(name="second", selector=second, verifier=verifier),  # type: ignore[arg-type]
             ),
         )
+
+
+def _untyped_slot(
+    name: str, *, audiences: frozenset[str], issuer: str = _JWT_ISSUER, jose_type: str = "at+jwt"
+) -> BearerTokenSlot:
+    verifier = AsyncRecordingJWTVerifier(
+        InvalidCredentials(),
+        JWTValidationConfig(
+            issuer=issuer,
+            audiences=frozenset({"api", "other"}),
+            algorithms=frozenset({"HS256"}),
+            token_types=frozenset({jose_type}),
+            allow_missing_token_type=True,
+        ),
+    )
+    selector = BearerSlotSelector(
+        issuers=frozenset({issuer}),
+        audiences=audiences,
+        token_types=frozenset({jose_type}),
+        allow_missing_token_type=True,
+    )
+    return BearerTokenSlot(name=name, selector=selector, verifier=verifier)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(frozenset({"api"}), frozenset({"api", "other"})), (frozenset(), frozenset({"api"}))],
+    ids=["overlapping-audiences", "unrestricted-audiences"],
+)
+def test_composite_bearer_rejects_untyped_slots_with_overlapping_audiences(
+    first: frozenset[str], second: frozenset[str]
+) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="overlap"):
+        CompositeBearerConfig(
+            mechanism_name="bearer",
+            slots=(_untyped_slot("first", audiences=first), _untyped_slot("second", audiences=second, jose_type="jwt")),
+        )
+
+
+@pytest.mark.parametrize(
+    ("second_audiences", "second_issuer"),
+    [(frozenset({"other"}), _JWT_ISSUER), (frozenset(), "https://other-issuer.example")],
+    ids=["disjoint-audiences", "disjoint-issuers"],
+)
+def test_composite_bearer_accepts_untyped_slots_that_cannot_overlap(
+    second_audiences: frozenset[str], second_issuer: str
+) -> None:
+    CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(
+            _untyped_slot("first", audiences=frozenset({"api"})),
+            _untyped_slot("second", audiences=second_audiences, issuer=second_issuer, jose_type="jwt"),
+        ),
+    )

@@ -492,8 +492,9 @@ The opt-in only covers an absent header:
   behind a selector that does not never receives an untyped token.
 * Give the selector the verifier's audiences, as above. A selector without
   audiences routes every untyped token from its issuers to one slot, and two
-  opted-in slots for the same issuers and audiences are rejected at startup,
-  because an untyped token would match both.
+  opted-in slots whose issuers and audiences overlap are rejected at startup,
+  because an untyped token could match both. An empty audience set overlaps
+  every other.
 
 Other built-in profiles, such as ``ServiceTokenConfig`` and Google IAP, build
 their own configuration and keep requiring ``typ``.

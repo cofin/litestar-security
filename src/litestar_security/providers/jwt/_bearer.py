@@ -144,7 +144,7 @@ def extend_composite_bearer(
 def _reject_ambiguous_selectors(slots: tuple[BearerTokenSlot, ...]) -> None:
     """Reject selectors that could route one token to more than one slot."""
     selectors: dict[tuple[frozenset[str], frozenset[str], frozenset[str]], bool] = {}
-    untyped: set[tuple[frozenset[str], frozenset[str]]] = set()
+    untyped: list[BearerSlotSelector] = []
     for slot in slots:
         selector = (slot.selector.issuers, slot.selector.audiences, slot.selector.token_types)
         allow_missing = slot.selector.allow_missing_token_type
@@ -154,13 +154,22 @@ def _reject_ambiguous_selectors(slots: tuple[BearerTokenSlot, ...]) -> None:
             raise_config(f"Bearer slot {slot.name} has an identical selector")
         selectors[selector] = allow_missing
         if allow_missing:
-            trust_domain = (slot.selector.issuers, slot.selector.audiences)
-            if trust_domain in untyped:
+            if any(_routes_overlap(slot.selector, other) for other in untyped):
                 raise_config(
                     f"Bearer slot {slot.name} shares a missing token type opt-in with another slot "
-                    "for the same issuers and audiences"
+                    "whose issuers and audiences overlap"
                 )
-            untyped.add(trust_domain)
+            untyped.append(slot.selector)
+
+
+def _routes_overlap(first: BearerSlotSelector, second: BearerSlotSelector) -> bool:
+    """Return whether one token could match both selectors' issuers and audiences.
+
+    An empty audience set matches every audience, as in ``_selector_matches``.
+    """
+    return bool(first.issuers & second.issuers) and (
+        not first.audiences or not second.audiences or bool(first.audiences & second.audiences)
+    )
 
 
 @dataclass(frozen=True, slots=True)
