@@ -79,8 +79,10 @@ setting reaches them:
 
 - the JWKS document (:rfc:`7517`) and the protected-resource metadata document
   (:rfc:`9728`), which are published as-is;
-- the OIDC back-channel logout body, whose single member is the one the
-  identity provider sends;
+- the OAuth ``form_post`` callback body (``OAuthFormPostCallback``), the Apple
+  Server-to-Server notification webhook envelope
+  (``AppleServerNotificationPayload``), and the OIDC back-channel logout body,
+  whose member names are defined by the identity provider;
 - the token response (:rfc:`6749`, section 5.1) — ``access_token``,
   ``refresh_token``, ``expires_in``, and ``token_type``.
 
@@ -162,9 +164,9 @@ that does not change when its display name does:
      - ``SecurityStepUp``
    * - ``oauth.providers``
      - ``OAuth providers``
-     - ``OAuthLogin``, ``OAuthCallback``, ``OAuthRevalidate``,
-       ``OAuthReauthenticate``, ``OAuthLink``, ``OAuthUnlink``,
-       ``OAuthScopeUpgrade``, ``OAuthRevoke``, ``OAuthLogout``
+     - ``OAuthLogin``, ``OAuthCallback``, ``OAuthFormPostCallback``,
+       ``OAuthRevalidate``, ``OAuthReauthenticate``, ``OAuthLink``,
+       ``OAuthUnlink``, ``OAuthScopeUpgrade``, ``OAuthRevoke``, ``OAuthLogout``
    * - ``oidc.logout``
      - ``OIDC logout``
      - ``OIDCFrontchannelLogout``, ``OIDCBackchannelLogout``

@@ -832,3 +832,148 @@ def test_token_identity_and_grant_types_validate_and_redact() -> None:
     assert "access-token" not in repr(tokens)
     assert identity.subject == "subject-1"
     assert grant.scopes == frozenset({"openid"})
+
+
+def test_endpoint_config_supports_form_post_and_optional_pkce_disabling() -> None:
+    config = OAuthEndpointConfig(
+        name="example",
+        client_id="client-id",
+        client_secret=lambda: SecretStr("minted-secret"),
+        client_auth=OAuthClientAuth.CLIENT_SECRET_POST,
+        authorization_endpoint=_AUTHORIZATION_ENDPOINT,
+        token_endpoint=_TOKEN_ENDPOINT,
+        revocation_endpoint=None,
+        allowed_scopes=frozenset({"openid", "profile", "email"}),
+        required_scopes=frozenset(),
+        response_mode="form_post",
+        use_pkce=False,
+    )
+    client = _client(lambda request: httpx2.Response(500, request=request), config=config)
+
+    url = client.build_authorization_url(_start())
+    split = urlsplit(url)
+    query = parse_qs(split.query)
+
+    assert "scope=openid%20profile" in split.query
+    assert query["response_mode"] == ["form_post"]
+    assert "code_challenge" not in query
+    assert "code_challenge_method" not in query
+    assert "minted-secret" not in repr(config)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"response_mode": "fragment"},
+        {"use_pkce": cast("Any", "yes")},
+        {"use_pkce": False, "client_auth": OAuthClientAuth.NONE, "client_secret": None},
+        {"extra_authorization_parameters": {"response_mode": "form_post"}},
+    ],
+    ids=["invalid-response-mode", "non-bool-pkce", "public-client-without-pkce", "reserved-response-mode"],
+)
+def test_endpoint_config_rejects_unsafe_response_mode_or_pkce_settings(overrides: dict[str, Any]) -> None:
+    params: dict[str, Any] = {
+        "name": "example",
+        "client_id": "client-id",
+        "client_secret": _CLIENT_SECRET,
+        "client_auth": OAuthClientAuth.CLIENT_SECRET_POST,
+        "authorization_endpoint": _AUTHORIZATION_ENDPOINT,
+        "token_endpoint": _TOKEN_ENDPOINT,
+        "revocation_endpoint": None,
+        "allowed_scopes": frozenset({"openid"}),
+        "required_scopes": frozenset(),
+    }
+    params.update(overrides)
+    with pytest.raises(ImproperlyConfiguredException):
+        OAuthEndpointConfig(**params)
+
+
+def test_endpoint_config_rejects_async_client_secret_factory() -> None:
+    async def async_secret() -> SecretStr:
+        return SecretStr("secret")
+
+    with pytest.raises(ImproperlyConfiguredException):
+        OAuthEndpointConfig(
+            name="example",
+            client_id="client-id",
+            client_secret=cast("Any", async_secret),
+            client_auth=OAuthClientAuth.CLIENT_SECRET_POST,
+            authorization_endpoint=_AUTHORIZATION_ENDPOINT,
+            token_endpoint=_TOKEN_ENDPOINT,
+            revocation_endpoint=None,
+            allowed_scopes=frozenset({"openid"}),
+            required_scopes=frozenset(),
+        )
+
+
+async def test_callable_client_secret_is_invoked_per_request_and_sanitized_on_failure() -> None:
+    counter = 0
+    seen_secrets: list[str] = []
+
+    def secret_factory() -> SecretStr:
+        nonlocal counter
+        counter += 1
+        return SecretStr(f"dynamic-secret-{counter}")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        form = parse_qs(request.content.decode())
+        seen_secrets.append(form["client_secret"][0])
+        return _json_response(
+            request, {"access_token": "access-token", "token_type": "Bearer", "expires_in": 60, "scope": "openid"}
+        )
+
+    config = OAuthEndpointConfig(
+        name="example",
+        client_id="client-id",
+        client_secret=secret_factory,
+        client_auth=OAuthClientAuth.CLIENT_SECRET_POST,
+        authorization_endpoint=_AUTHORIZATION_ENDPOINT,
+        token_endpoint=_TOKEN_ENDPOINT,
+        revocation_endpoint=_REVOCATION_ENDPOINT,
+        allowed_scopes=frozenset({"openid", "profile"}),
+        required_scopes=frozenset(),
+        use_pkce=False,
+    )
+    async with _client(handler, config=config) as client:
+        await client.exchange_code(code=SecretStr("code-1"), transaction=_transaction(), now=_NOW)
+        await client.exchange_authorization_code(
+            code=SecretStr("native-code"),
+            client_id="com.example.ios",
+            client_secret=SecretStr("bundle-secret"),
+            scopes=frozenset(),
+            now=_NOW,
+        )
+        await client.revoke(
+            SecretStr("access-token"),
+            token_type_hint="access_token",  # noqa: S106 - RFC 7009 token type hint
+        )
+
+    assert seen_secrets == ["dynamic-secret-1", "bundle-secret", "dynamic-secret-2"]
+    with pytest.raises(OAuthProviderError):
+        await client.exchange_authorization_code(code=SecretStr("closed-code"), now=_NOW)
+
+
+@pytest.mark.parametrize("mode", ["raises", "wrong-type"])
+async def test_callable_client_secret_sanitizes_factory_failures(mode: str) -> None:
+    def failing_factory() -> SecretStr:
+        if mode == "raises":
+            message = "key material failure"
+            raise RuntimeError(message)
+        return cast("Any", "plain-string")
+
+    config = OAuthEndpointConfig(
+        name="example",
+        client_id="client-id",
+        client_secret=failing_factory,
+        client_auth=OAuthClientAuth.CLIENT_SECRET_POST,
+        authorization_endpoint=_AUTHORIZATION_ENDPOINT,
+        token_endpoint=_TOKEN_ENDPOINT,
+        revocation_endpoint=_REVOCATION_ENDPOINT,
+        allowed_scopes=frozenset({"openid", "profile"}),
+        required_scopes=frozenset(),
+        use_pkce=False,
+    )
+    async with _client(lambda req: httpx2.Response(200, request=req), config=config) as failing_client:
+        with pytest.raises(OAuthProviderError) as exc_info:
+            await failing_client.exchange_code(code=SecretStr("code-1"), transaction=_transaction(), now=_NOW)
+    assert "key material" not in str(exc_info.value)

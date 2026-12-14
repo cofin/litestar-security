@@ -46,7 +46,24 @@ from litestar_security.providers import (
     JWTValidationConfig,
     JWTVerifier,
 )
-from litestar_security.providers.oauth import aware_utc, oauth_transaction_associated_data
+from litestar_security.providers.oauth import (
+    AppleClientSecretSigner,
+    AppleNativeExchange,
+    AppleNativeExchangeOutcome,
+    AppleNativeUser,
+    AppleOAuthProvider,
+    AppleServerNotification,
+    AppleServerNotificationPayload,
+    AppleServerNotificationVerifier,
+    AppleUserProfile,
+    OAuthFormPostCallback,
+    OAuthProviderRegistration,
+    apple_jwks_source,
+    aware_utc,
+    is_private_relay_email,
+    oauth_transaction_associated_data,
+    parse_apple_user,
+)
 
 if TYPE_CHECKING:
     from litestar.types import Scope
@@ -89,6 +106,41 @@ def oauth_store_helper_contract(state_digest: bytes, binding_digest: bytes, now:
     assert_type(aad, bytes)
     assert_type(normalized, datetime)
     return aad, normalized
+
+
+async def apple_provider_contract(
+    signer: AppleClientSecretSigner,
+    jwks: JWKSProvider,
+    exchange: AppleNativeExchange,
+    webhook: AppleServerNotificationPayload,
+) -> tuple[OAuthProviderRegistration, AppleNativeExchangeOutcome, AppleUserProfile]:
+    """Prove Sign in with Apple and form_post contracts type-check cleanly."""
+    source = apple_jwks_source()
+    assert_type(source.issuer, str)
+    assert_type(is_private_relay_email("a@privaterelay.appleid.com"), bool)
+    profile = parse_apple_user('{"name":{"firstName":"Ada"}}')
+    assert_type(profile, AppleUserProfile)
+    callback = OAuthFormPostCallback(state="state", code="code", user='{"name":{"firstName":"Ada"}}')
+    assert_type(callback.user, str | None)
+    assert_type(exchange.user, AppleNativeUser | None)
+    provider = AppleOAuthProvider(
+        client_id="com.example.web", client_secret=signer, jwks=jwks, native_client_ids=frozenset({"com.example.ios"})
+    )
+    registration = OAuthProviderRegistration.apple(
+        provider=provider, redirect_uri="https://app.example/auth/oauth/apple/callback"
+    )
+    outcome = await provider.exchange_native(
+        identity_token=exchange.identity_token,
+        authorization_code=exchange.authorization_code,
+        nonce=exchange.nonce,
+        raw_nonce=exchange.raw_nonce,
+        user=exchange.user,
+    )
+    verifier = AppleServerNotificationVerifier(audiences="com.example.web", jwks=jwks)
+    notification = await verifier.verify(webhook)
+    if isinstance(notification, AppleServerNotification):
+        assert_type(notification.subject, str)
+    return registration, outcome, profile
 
 
 def iap_claims_contract(claims: GoogleIAPClaims) -> IdentityResolution[User]:

@@ -1,16 +1,21 @@
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Annotated, Any, cast
 from urllib.parse import parse_qs, urlsplit
 
+import httpx2
+import jwt
 import pytest
 from litestar import Litestar, Request, Response, post
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.datastructures import Cookie
 from litestar.di import Provide
+from litestar.enums import RequestEncodingType
 from litestar.exceptions import (
     ImproperlyConfiguredException,
     InternalServerException,
@@ -19,10 +24,12 @@ from litestar.exceptions import (
     ServiceUnavailableException,
     TooManyRequestsException,
 )
+from litestar.middleware.session.client_side import CookieBackendConfig
+from litestar.params import Body, JSONBody
 from litestar.stores.memory import MemoryStore
 from litestar.testing import AsyncTestClient
 
-from litestar_security import SecurityConfig, SecurityPlugin, any_of
+from litestar_security import SecurityConfig, SecurityPlugin, any_of, public
 from litestar_security.accounts import (
     LocalAccount,
     PasswordReauthenticationProof,
@@ -44,9 +51,18 @@ from litestar_security.authentication import (
     VerificationUnavailable,
 )
 from litestar_security.context import Principal
+from litestar_security.providers.jwt import VerificationKey
 from litestar_security.providers.oauth import (
+    APPLE_ISSUER,
     OAUTH_BINDING_COOKIE_NAME,
     AccountLinkError,
+    AppleClientSecretSigner,
+    AppleNativeExchange,
+    AppleOAuthProvider,
+    AppleServerNotification,
+    AppleServerNotificationEventType,
+    AppleServerNotificationPayload,
+    AppleServerNotificationVerifier,
     InvalidOAuthCallback,
     InvalidProviderGrantError,
     LinkedProviderAccount,
@@ -57,6 +73,7 @@ from litestar_security.providers.oauth import (
     OAuthAuthorization,
     OAuthCallbackOutcome,
     OAuthConfig,
+    OAuthFormPostCallback,
     OAuthLifecycleService,
     OAuthLink,
     OAuthLocalAuthTransport,
@@ -2307,3 +2324,491 @@ async def test_header_csrf_exemption_enforces_csrf_when_oauth_binding_cookie_is_
         assert (await client.post("/hybrid", headers={"x-auth-token": "valid"})).status_code == 201
         client.cookies.set(OAUTH_BINDING_COOKIE_NAME, "binding-value")
         assert (await client.post("/hybrid", headers={"x-auth-token": "valid"})).status_code == 403
+
+
+class _IntegrationAppleJWKS:
+    def __init__(self, public_pem: bytes) -> None:
+        self._key = VerificationKey(key_id="apple-int-kid", algorithm="RS256", key=public_pem)
+
+    async def select_key(
+        self, issuer: str, jwks_uri: str, kid: str, algorithm: str, *, now: datetime
+    ) -> VerificationKey | InvalidCredentials:
+        del issuer, jwks_uri, algorithm, now
+        return self._key if kid == "apple-int-kid" else InvalidCredentials()
+
+    async def warmup(self, *, now: datetime) -> VerificationUnavailable | None:
+        del now
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _apple_public_resolver(_host: str, _port: int) -> Sequence[str]:
+    return ("17.32.194.37",)
+
+
+def _sign_integration_apple_jwt(private_pem: bytes, payload: Mapping[str, object], *, omit_typ: bool = True) -> str:
+    token = jwt.encode(dict(payload), private_pem, algorithm="RS256", headers={"kid": "apple-int-kid", "typ": "JWT"})
+    if not omit_typ:
+        return token
+    header_b64, payload_b64, _ = token.split(".")
+    header = json.loads(jwt.utils.base64url_decode(header_b64.encode("ascii")).decode("utf-8"))
+    header.pop("typ", None)
+    reencoded_header = jwt.utils.base64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8")).decode(
+        "ascii"
+    )
+    jws_alg = jwt.get_algorithm_by_name("RS256")
+    signature = jwt.utils.base64url_encode(
+        jws_alg.sign(f"{reencoded_header}.{payload_b64}".encode("ascii"), jws_alg.prepare_key(private_pem))
+    ).decode("ascii")
+    return f"{reencoded_header}.{payload_b64}.{signature}"
+
+
+def _build_apple_provider(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+    *,
+    nonces: list[str],
+    subject: str = "001234.apple-user.0001",
+    email: str = "relay@privaterelay.appleid.com",
+) -> tuple[AppleOAuthProvider, _IntegrationAppleJWKS]:
+    es256_private, _ = jwt_key_material["ES256"]
+    rs256_private, rs256_public = jwt_key_material["RS256"]
+    jwks = _IntegrationAppleJWKS(rs256_public)
+    signer = AppleClientSecretSigner(
+        team_id="TEAMID1234",
+        key_id="KEYID12345",
+        client_id="com.example.web",
+        private_key=es256_private,
+        clock=lambda: NOW,
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        form = parse_qs(request.content.decode())
+        audience = form["client_id"][0]
+        claims: dict[str, object] = {
+            "iss": APPLE_ISSUER,
+            "sub": subject,
+            "aud": audience,
+            "iat": int(NOW.timestamp()),
+            "exp": int((NOW + timedelta(hours=24)).timestamp()),
+            "email": email,
+            "email_verified": "true",
+            "is_private_email": "true",
+        }
+        if nonces:
+            claims["nonce"] = nonces[-1]
+        id_token = _sign_integration_apple_jwt(rs256_private, claims, omit_typ=True)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=json.dumps({
+                "access_token": "apple-access",
+                "refresh_token": "apple-refresh",
+                "id_token": id_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }).encode(),
+            request=request,
+        )
+
+    provider = AppleOAuthProvider(
+        client_id="com.example.web",
+        client_secret=signer,
+        jwks=jwks,
+        native_client_ids=frozenset({"com.example.ios"}),
+        transport=httpx2.MockTransport(handler),
+        resolver=_apple_public_resolver,
+    )
+    return provider, jwks
+
+
+class _RecordingLocalTransport:
+    def __init__(self) -> None:
+        self.identities: list[ProviderIdentity] = []
+
+    async def establish(
+        self,
+        *,
+        account_id: str,
+        identity: ProviderIdentity,
+        request: Request[Any, Any, Any],
+        authenticated_at: datetime,
+    ) -> OAuthOperationSummary:
+        del request, authenticated_at
+        self.identities.append(identity)
+        return OAuthOperationSummary(detail="Authenticated.", account_id=account_id)
+
+    async def logout(self, *, account_id: str, request: Request[Any, Any, Any]) -> None:
+        del account_id, request
+
+
+class _DummySessionSlot:
+    name = "session"
+
+    def extract(self, connection: Any) -> object:
+        del connection
+        return NoCredentials()
+
+
+class _DummySessionAuth:
+    name = "session"
+    slot = "session"
+    participates_by_default = True
+
+    async def authenticate(self, credential: object, connection: Any) -> object:
+        del credential, connection
+        return InvalidCredentials()
+
+
+class _DummyResolver:
+    async def resolve(self, claims: object) -> Principal[object]:
+        return Principal(id=str(claims))
+
+
+def _default_session_security_config(*, oauth: OAuthConfig, wire_rename: Any = None) -> SecurityConfig[Any]:
+    return SecurityConfig(
+        oauth=oauth,
+        slots=(_DummySessionSlot(),),  # type: ignore[arg-type]
+        mechanisms=(
+            AuthenticationMechanism(
+                authenticator=_DummySessionAuth(),  # type: ignore[arg-type]
+                resolver=_DummyResolver(),
+                session_capable=True,
+            ),
+        ),
+        wire_rename=wire_rename,
+    )
+
+
+async def test_apple_form_post_callback_coexists_with_csrf_and_extracts_first_login_user(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    nonces: list[str] = []
+    apple, _ = _build_apple_provider(jwt_key_material, nonces=nonces)
+    local = _RecordingLocalTransport()
+    transactions = OAuthTransactionService(
+        store=MemoryOAuthTransactionStore(protector=Protector()),
+        pepper=b"p" * 32,
+        redirects=OAuthRedirectPolicy(
+            callback_uris={"apple": frozenset({"https://app.example/auth/oauth/apple/callback"})},
+            return_to=frozenset({"/", "/dashboard"}),
+        ),
+    )
+    accounts = OAuthAccountService(store=MemoryOAuthAccountStore(protector=Protector()), provision_unknown=True)
+    registration = OAuthProviderRegistration.apple(
+        provider=apple, redirect_uri="https://app.example/auth/oauth/apple/callback"
+    )
+    service = OAuthLifecycleService(
+        registrations=(registration,), transactions=transactions, accounts=accounts, local=local, clock=lambda: NOW
+    )
+    session_config = CookieBackendConfig(secret=b"s" * 32)
+    app = Litestar(
+        route_handlers=[],
+        middleware=[session_config.middleware],
+        csrf_config=CSRFConfig(secret="c" * 32),
+        openapi_config=None,
+        plugins=[
+            SecurityPlugin(
+                _default_session_security_config(oauth=OAuthConfig(oauth_service=service, failure_redirect="/login"))
+            )
+        ],
+    )
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        start = await client.get("/auth/oauth/apple/login", params={"return_to": "/dashboard"}, follow_redirects=False)
+        assert start.status_code == 302
+        set_cookie_header = start.headers.get("set-cookie", "").lower()
+        assert "samesite=none" in set_cookie_header
+        assert "secure" in set_cookie_header
+        assert "httponly" in set_cookie_header
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        assert query["response_mode"] == ["form_post"]
+        assert "code_challenge" not in query
+        state = query["state"][0]
+        nonces.append(query["nonce"][0])
+
+        first_callback = await client.post(
+            "/auth/oauth/apple/callback",
+            data={
+                "state": state,
+                "code": "apple-auth-code",
+                "user": json.dumps({
+                    "name": {"firstName": "Ada", "lastName": "Lovelace"},
+                    "email": "spoofed@attacker.example",
+                }),
+            },
+            headers={"origin": "https://appleid.apple.com"},
+            follow_redirects=False,
+        )
+        assert first_callback.status_code == 303, first_callback.text
+        assert first_callback.headers["location"] == "/dashboard"
+        assert len(local.identities) == 1
+        assert local.identities[0].display_name == "Ada Lovelace"
+        assert local.identities[0].email == "relay@privaterelay.appleid.com"
+        assert local.identities[0].email_verified is True
+        assert local.identities[0].raw_claims["is_private_email"] is True
+
+        second_start = await client.get(
+            "/auth/oauth/apple/login", params={"return_to": "/dashboard"}, follow_redirects=False
+        )
+        second_query = parse_qs(urlsplit(second_start.headers["location"]).query)
+        nonces.append(second_query["nonce"][0])
+        second_callback = await client.post(
+            "/auth/oauth/apple/callback",
+            data={"state": second_query["state"][0], "code": "apple-auth-code-2"},
+            headers={"origin": "https://appleid.apple.com"},
+            follow_redirects=False,
+        )
+        assert second_callback.status_code == 303
+        assert second_callback.headers["location"] == "/dashboard"
+        assert local.identities[1].display_name is None
+
+        cancel_start = await client.get(
+            "/auth/oauth/apple/login", params={"return_to": "/dashboard"}, follow_redirects=False
+        )
+        cancel_state = parse_qs(urlsplit(cancel_start.headers["location"]).query)["state"][0]
+        cancelled = await client.post(
+            "/auth/oauth/apple/callback",
+            data={"state": cancel_state, "error": "user_cancelled_authorize"},
+            follow_redirects=False,
+        )
+        assert cancelled.status_code == 303
+        assert cancelled.headers["location"] == "/dashboard?error=access_denied"
+
+        bad_user_start = await client.get(
+            "/auth/oauth/apple/login", params={"return_to": "/dashboard"}, follow_redirects=False
+        )
+        bad_user_state = parse_qs(urlsplit(bad_user_start.headers["location"]).query)["state"][0]
+        bad_user = await client.post(
+            "/auth/oauth/apple/callback",
+            data={"state": bad_user_state, "code": "code", "user": "{bad-json"},
+            follow_redirects=False,
+        )
+        assert bad_user.status_code == 303
+        assert bad_user.headers["location"] == "/dashboard?error=invalid_callback"
+
+        forged = await client.post(
+            "/auth/oauth/apple/callback", data={"state": "forged-state", "code": "code"}, follow_redirects=False
+        )
+        assert forged.status_code == 303
+        assert forged.headers["location"] == "/login?error=invalid_callback"
+
+
+async def test_mixed_query_and_form_post_providers_enforce_per_provider_callback_methods(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    nonces: list[str] = []
+    apple, _ = _build_apple_provider(jwt_key_material, nonces=nonces)
+    example = oauth_fake_provider()
+    transactions = OAuthTransactionService(
+        store=MemoryOAuthTransactionStore(protector=Protector()),
+        pepper=b"p" * 32,
+        redirects=OAuthRedirectPolicy(
+            callback_uris={
+                "apple": frozenset({"https://app.example/auth/oauth/apple/callback"}),
+                "example": frozenset({"https://app.example/auth/oauth/example/callback"}),
+            },
+            return_to=frozenset({"/", "/dashboard"}),
+        ),
+    )
+    accounts = OAuthAccountService(store=MemoryOAuthAccountStore(protector=Protector()), provision_unknown=True)
+    apple_registration = OAuthProviderRegistration.apple(
+        provider=apple, redirect_uri="https://app.example/auth/oauth/apple/callback"
+    )
+    example_registration = OAuthProviderRegistration(
+        provider=example,
+        redirect_uri="https://app.example/auth/oauth/example/callback",
+        default_scopes=frozenset({"profile"}),
+    )
+    service = OAuthLifecycleService(
+        registrations=(example_registration, apple_registration),
+        transactions=transactions,
+        accounts=accounts,
+        local=_RecordingLocalTransport(),
+        clock=lambda: NOW,
+    )
+
+    assert service.response_modes == frozenset({"query", "form_post"})
+    with pytest.raises(ImproperlyConfiguredException, match="response_mode"):
+        OAuthConfig(oauth_service=service, response_mode="query")
+    with pytest.raises(ImproperlyConfiguredException, match="Apple"):
+        OAuthProviderRegistration.apple(
+            provider=example, redirect_uri="https://app.example/auth/oauth/example/callback"
+        )
+    with pytest.raises(ImproperlyConfiguredException, match="response_mode"):
+        OAuthProviderRegistration(
+            provider=apple,
+            redirect_uri="https://app.example/auth/oauth/apple/callback",
+            default_scopes=frozenset({"name", "email"}),
+            expected_issuer=APPLE_ISSUER,
+            include_nonce=True,
+            response_mode="query",
+        )
+
+    app = Litestar(
+        route_handlers=[],
+        csrf_config=CSRFConfig(secret="c" * 32),
+        openapi_config=None,
+        plugins=[
+            SecurityPlugin(
+                _default_session_security_config(
+                    oauth=OAuthConfig(oauth_service=service, callback_redirect=False), wire_rename="camel"
+                )
+            )
+        ],
+    )
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        example_start = await client.get("/auth/oauth/example/login", follow_redirects=False)
+        assert "samesite=lax" in example_start.headers.get("set-cookie", "").lower()
+        example_state = parse_qs(urlsplit(example_start.headers["location"]).query)["state"][0]
+        wrong_post_for_query = await client.post(
+            "/auth/oauth/example/callback", data={"state": example_state, "code": "code"}
+        )
+        assert wrong_post_for_query.status_code == 401
+        valid_get = await client.get("/auth/oauth/example/callback", params={"state": example_state, "code": "code"})
+        assert valid_get.status_code == 200
+
+        apple_start = await client.get("/auth/oauth/apple/login", follow_redirects=False)
+        assert "samesite=none" in apple_start.headers.get("set-cookie", "").lower()
+        apple_query = parse_qs(urlsplit(apple_start.headers["location"]).query)
+        apple_state = apple_query["state"][0]
+        nonces.append(apple_query["nonce"][0])
+        wrong_get_for_form_post = await client.get(
+            "/auth/oauth/apple/callback", params={"state": apple_state, "code": "code"}
+        )
+        assert wrong_get_for_form_post.status_code == 401
+        valid_post = await client.post(
+            "/auth/oauth/apple/callback",
+            data={"state": apple_state, "code": "code", "id_token": "ignored-form-id-token"},
+        )
+        assert valid_post.status_code == 200
+
+
+async def test_apple_native_exchange_and_s2s_webhook_routes_work_end_to_end(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    rs256_private, _ = jwt_key_material["RS256"]
+    nonces: list[str] = []
+    apple, jwks = _build_apple_provider(jwt_key_material, nonces=nonces)
+    notification_verifier = AppleServerNotificationVerifier(
+        audiences=frozenset({"com.example.web", "com.example.ios"}), jwks=jwks
+    )
+
+    @post("/apple/native", auth=public())
+    async def native_login(data: JSONBody[AppleNativeExchange]) -> dict[str, str]:
+        outcome = await apple.exchange_native(
+            identity_token=data.identity_token,
+            authorization_code=data.authorization_code,
+            nonce=data.nonce,
+            raw_nonce=data.raw_nonce,
+            user=data.user,
+            now=NOW,
+        )
+        return {
+            "subject": outcome.identity.subject,
+            "audience": outcome.audience,
+            "display_name": outcome.identity.display_name or "",
+        }
+
+    @post("/apple/notifications", auth=public())
+    async def apple_webhook(
+        data: Annotated[AppleServerNotificationPayload, Body(media_type=RequestEncodingType.JSON)],
+    ) -> dict[str, str]:
+        result = await notification_verifier.verify(data, now=NOW)
+        if not isinstance(result, AppleServerNotification):
+            raise NotAuthorizedException(detail="Invalid Apple notification")
+        return {"event_type": result.event_type.value, "subject": result.subject}
+
+    app = Litestar(
+        route_handlers=[native_login, apple_webhook],
+        csrf_config=CSRFConfig(secret="c" * 32),
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(require_default=False))],
+    )
+
+    raw_nonce = "ios-nonce"
+    hashed_nonce = sha256(raw_nonce.encode("utf-8")).hexdigest()
+    nonces.append(hashed_nonce)
+    native_token = _sign_integration_apple_jwt(
+        rs256_private,
+        {
+            "iss": APPLE_ISSUER,
+            "sub": "001234.apple-user.0001",
+            "aud": "com.example.ios",
+            "iat": int(NOW.timestamp()),
+            "exp": int((NOW + timedelta(hours=1)).timestamp()),
+            "nonce": hashed_nonce,
+            "email": "relay@privaterelay.appleid.com",
+            "email_verified": "true",
+            "is_private_email": "true",
+        },
+    )
+    webhook_token = _sign_integration_apple_jwt(
+        rs256_private,
+        {
+            "iss": APPLE_ISSUER,
+            "aud": "com.example.ios",
+            "iat": int(NOW.timestamp()),
+            "jti": "webhook-jti-1",
+            "events": json.dumps({
+                "type": AppleServerNotificationEventType.CONSENT_REVOKED.value,
+                "sub": "001234.apple-user.0001",
+                "event_time": int(NOW.timestamp()),
+            }),
+        },
+    )
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        native_resp = await client.post(
+            "/apple/native",
+            json={
+                "identity_token": native_token,
+                "authorization_code": "ios-code-1",
+                "raw_nonce": raw_nonce,
+                "user": {"first_name": "Ada", "last_name": "Lovelace"},
+            },
+        )
+        assert native_resp.status_code == 201, native_resp.text
+        assert native_resp.json() == {
+            "subject": "001234.apple-user.0001",
+            "audience": "com.example.ios",
+            "display_name": "Ada Lovelace",
+        }
+
+        webhook_resp = await client.post("/apple/notifications", json={"payload": webhook_token})
+        assert webhook_resp.status_code == 201, webhook_resp.text
+        assert webhook_resp.json() == {"event_type": "consent-revoked", "subject": "001234.apple-user.0001"}
+
+    assert "secret" not in repr(OAuthFormPostCallback(state="secret", code="secret", user="secret"))
+    await apple.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad_mode",
+    ["fragment", [], ["invalid"], b"query", 123],
+    ids=["unknown-str", "empty-list", "invalid-entry", "bytes", "int"],
+)
+def test_oauth_config_rejects_invalid_response_mode_values(bad_mode: Any) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="response_mode"):
+        OAuthConfig(oauth_service=RouteService(), response_mode=bad_mode)
+
+
+async def test_custom_oauth_lifecycle_supports_explicit_form_post_mode() -> None:
+    config = OAuthConfig(oauth_service=RouteService(), response_mode="form_post", callback_redirect=False)
+    app = Litestar(
+        route_handlers=[build_oauth_routes(config)],
+        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        openapi_config=None,
+    )
+
+    assert config.response_modes == frozenset({"form_post"})
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        ok = await client.post("/auth/oauth/example/callback", data={"state": "s", "code": "c"})
+        denied = await client.post(
+            "/auth/oauth/example/callback", data={"state": "s", "error": "user_cancelled_authorize"}
+        )
+
+    assert ok.status_code == 200
+    assert denied.status_code == 401
