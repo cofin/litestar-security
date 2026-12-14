@@ -118,8 +118,10 @@ class JWTValidationConfig:
             raise_config("JWT maximum lifetime must be positive")
         if self.subject_required.__class__ is not bool or (self.access_token_profile and not self.subject_required):
             raise_config("JWT subject requirement is invalid")
-        if self.allow_missing_token_type.__class__ is not bool:
-            raise_config("JWT missing token type opt-in must be boolean")
+        if self.allow_missing_token_type.__class__ is not bool or (
+            self.allow_missing_token_type and not self.access_token_profile
+        ):
+            raise_config("JWT missing token type opt-in is invalid")
         required = frozenset(strict_identifier(name) for name in self.required_claims).union(_BASE_REQUIRED_CLAIMS)
         required = required.union({"sub"}) if self.subject_required else required.difference({"sub"})
         if self.access_token_profile:
@@ -134,16 +136,26 @@ class JWTValidationConfig:
         object.__setattr__(self, "token_types", token_types)
 
 
+def token_type_accepted(header: Mapping[str, JSONValue], token_types: frozenset[str], *, allow_missing: bool) -> bool:
+    """Return whether a JOSE ``typ`` header is acceptable.
+
+    An absent header is accepted only when ``allow_missing`` is set; a present one,
+    including ``null`` or an empty string, must name one of ``token_types``.
+    """
+    if "typ" not in header:
+        return allow_missing
+    token_type = header["typ"]
+    return isinstance(token_type, str) and is_strict_identifier(token_type) and token_type.lower() in token_types
+
+
 def validate_header(
     header: Mapping[str, JSONValue], config: JWTValidationConfig, *, require_key_id: bool
 ) -> str | InvalidCredentials:
     algorithm = header.get("alg")
     if not isinstance(algorithm, str) or algorithm not in config.algorithms or algorithm == "none":
         return _INVALID
-    if "typ" in header or not config.allow_missing_token_type:
-        token_type = header.get("typ")
-        if not isinstance(token_type, str) or token_type.lower() not in config.token_types:
-            return _INVALID
+    if not token_type_accepted(header, config.token_types, allow_missing=config.allow_missing_token_type):
+        return _INVALID
     if _FORBIDDEN_JOSE_HEADERS.intersection(header):
         return _INVALID
     key_id = header.get("kid")

@@ -295,7 +295,7 @@ async def test_pyjwt_verifier_accepts_a_missing_type_header_only_when_opted_in(
     assert outcome.claims.subject == "user-1"
 
 
-@pytest.mark.parametrize("token_type", ["JWT", 7, ""], ids=["unlisted", "non-string", "empty"])
+@pytest.mark.parametrize("token_type", ["JWT", 7, "", None], ids=["unlisted", "non-string", "empty", "null"])
 async def test_pyjwt_verifier_still_rejects_a_present_unaccepted_type_when_opted_in(
     token_type: object, jwt_key_material: Mapping[str, tuple[bytes, bytes]]
 ) -> None:
@@ -307,6 +307,36 @@ async def test_pyjwt_verifier_still_rejects_a_present_unaccepted_type_when_opted
     token = _compact_jwt(
         json.dumps({"alg": "HS256", "typ": token_type}, separators=(",", ":")).encode(),
         json.dumps(_jwt_claims(), separators=(",", ":")).encode(),
+    )
+
+    assert await verifier.verify(token, now=_JWT_NOW) == InvalidCredentials()
+
+
+@pytest.mark.parametrize(
+    ("header", "require_key_id"),
+    [
+        ({"alg": "HS256", "jku": "https://attacker.example/jwks"}, False),
+        ({"alg": "none"}, False),
+        ({"alg": "RS256"}, True),
+    ],
+    ids=["forbidden-header", "none-algorithm", "missing-required-kid"],
+)
+async def test_pyjwt_verifier_keeps_other_header_checks_for_untyped_tokens(
+    header: dict[str, object], jwt_key_material: Mapping[str, tuple[bytes, bytes]], *, require_key_id: bool
+) -> None:
+    algorithm = "RS256" if require_key_id else "HS256"
+    verifier = PyJWTVerifier(
+        config=JWTValidationConfig(
+            issuer=_JWT_ISSUER,
+            audiences=frozenset({_JWT_AUDIENCE}),
+            algorithms=frozenset({algorithm}),
+            allow_missing_token_type=True,
+        ),
+        key=jwt_key_material[algorithm][1],
+        require_key_id=require_key_id,
+    )
+    token = _compact_jwt(
+        json.dumps(header, separators=(",", ":")).encode(), json.dumps(_jwt_claims(), separators=(",", ":")).encode()
     )
 
     assert await verifier.verify(token, now=_JWT_NOW) == InvalidCredentials()
@@ -634,6 +664,7 @@ def test_pyjwt_verifier_rejects_incompatible_prepared_backend_keys(
         {"subject_required": 1},
         {"subject_required": False},
         {"allow_missing_token_type": 1},
+        {"allow_missing_token_type": True, "access_token_profile": False, "subject_required": True},
     ],
 )
 def test_jwt_validation_config_rejects_unsafe_or_ambiguous_values(kwargs: dict[str, object]) -> None:

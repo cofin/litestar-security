@@ -30,7 +30,6 @@ class OIDCJWTLogoutTokenConsumer:
             or not isinstance(cast("object", verifier), JWTVerifier)
             or verifier.config.subject_required
             or verifier.config.token_types != _LOGOUT_TOKEN_TYPES
-            or verifier.config.allow_missing_token_type
             for provider, verifier in self.verifiers.items()
         ):
             message = "OIDC logout token consumer configuration is invalid"

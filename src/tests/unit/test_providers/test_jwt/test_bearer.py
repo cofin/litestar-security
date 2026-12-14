@@ -2,17 +2,19 @@
 
 import base64
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 
+import jwt
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.openapi.spec import SecurityScheme
 
 from litestar_security.authentication import (
+    Authenticated,
     AuthenticationRegistry,
     InvalidCredentials,
     NoCredentials,
@@ -23,6 +25,7 @@ from litestar_security.providers.jwt import (
     BearerTokenSlot,
     CompositeBearerConfig,
     JWTValidationConfig,
+    PyJWTVerifier,
 )
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier
 from tests.fixtures.collaborators import ProviderPrincipalResolver as _Resolver
@@ -349,10 +352,28 @@ def test_composite_bearer_slot_skips_excluded_prefixes() -> None:
     ) == PresentedCredential("compact.jwt.value")
 
 
-def _untyped_routing_token() -> str:
+def _untyped_routing_token(token_type: object = None) -> str:
+    header: dict[str, object] = {"alg": "HS256", "kid": "shared"}
+    if token_type is not None:
+        header["typ"] = token_type
     return _compact_jwt(
-        json.dumps({"alg": "HS256", "kid": "shared"}, separators=(",", ":")).encode(),
+        json.dumps(header, separators=(",", ":")).encode(),
         json.dumps({"iss": _JWT_ISSUER, "aud": _JWT_AUDIENCE}, separators=(",", ":")).encode(),
+    )
+
+
+def _untyped_verifier(
+    token_types: frozenset[str] = frozenset({"at+jwt", "application/at+jwt"}),
+) -> AsyncRecordingJWTVerifier:
+    return AsyncRecordingJWTVerifier(
+        InvalidCredentials(),
+        JWTValidationConfig(
+            issuer=_JWT_ISSUER,
+            audiences=frozenset({_JWT_AUDIENCE}),
+            algorithms=frozenset({"HS256"}),
+            token_types=token_types,
+            allow_missing_token_type=True,
+        ),
     )
 
 
@@ -389,3 +410,100 @@ async def test_composite_bearer_routes_a_missing_type_header_only_when_opted_in(
 
     assert isinstance(outcome, InvalidCredentials)
     assert len(verifier.calls) == (1 if allow_missing_token_type else 0)
+
+
+@pytest.mark.parametrize(("token_type", "expected_calls"), [("at+jwt", 1), ("JWT", 0), ("", 0)])
+async def test_opted_in_selector_still_matches_a_present_type_against_token_types(
+    token_type: str, expected_calls: int
+) -> None:
+    verifier = _untyped_verifier()
+    _, mechanism_value = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(
+            BearerTokenSlot(
+                name="untyped",
+                selector=BearerSlotSelector(issuers=frozenset({_JWT_ISSUER}), allow_missing_token_type=True),
+                verifier=verifier,  # type: ignore[arg-type]
+            ),
+        ),
+    ).build(_Resolver())
+
+    await mechanism_value.authenticator.authenticate(
+        _untyped_routing_token(token_type),
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert len(verifier.calls) == expected_calls
+
+
+async def test_composite_bearer_authenticates_an_untyped_token_end_to_end(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    signing_key, verification_key = jwt_key_material["HS256"]
+    validation = JWTValidationConfig(
+        issuer=_JWT_ISSUER,
+        audiences=frozenset({_JWT_AUDIENCE}),
+        algorithms=frozenset({"HS256"}),
+        allow_missing_token_type=True,
+    )
+    _, mechanism_value = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(
+            BearerTokenSlot(
+                name="untyped",
+                selector=BearerSlotSelector(
+                    issuers=frozenset({_JWT_ISSUER}),
+                    audiences=frozenset({_JWT_AUDIENCE}),
+                    allow_missing_token_type=True,
+                ),
+                verifier=PyJWTVerifier(config=validation, key=verification_key, require_key_id=False),
+            ),
+        ),
+    ).build(_Resolver(), clock=lambda: _JWT_NOW)
+    claims = {
+        "iss": _JWT_ISSUER,
+        "sub": "user-1",
+        "aud": _JWT_AUDIENCE,
+        "exp": int((_JWT_NOW + timedelta(minutes=10)).timestamp()),
+        "iat": int(_JWT_NOW.timestamp()),
+        "client_id": "client-1",
+        "jti": "token-1",
+    }
+    token = jwt.encode(claims, signing_key, algorithm="HS256", headers={"typ": None})
+
+    outcome = await mechanism_value.authenticator.authenticate(token, SimpleNamespace())  # type: ignore[arg-type]
+
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims.subject == "user-1"
+    assert outcome.claims.bearer_slot == "untyped"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (
+            BearerSlotSelector(issuers=frozenset({_JWT_ISSUER}), allow_missing_token_type=True),
+            BearerSlotSelector(
+                issuers=frozenset({_JWT_ISSUER}), token_types=frozenset({"jwt"}), allow_missing_token_type=True
+            ),
+        ),
+        (
+            BearerSlotSelector(issuers=frozenset({_JWT_ISSUER})),
+            BearerSlotSelector(issuers=frozenset({_JWT_ISSUER}), allow_missing_token_type=True),
+        ),
+    ],
+    ids=["both-opted-in", "differ-only-by-opt-in"],
+)
+def test_composite_bearer_rejects_slots_an_untyped_token_could_match_ambiguously(
+    first: BearerSlotSelector, second: BearerSlotSelector
+) -> None:
+    verifier = _untyped_verifier(frozenset({"at+jwt", "application/at+jwt", "jwt"}))
+
+    with pytest.raises(ImproperlyConfiguredException, match="missing token type"):
+        CompositeBearerConfig(
+            mechanism_name="bearer",
+            slots=(
+                BearerTokenSlot(name="first", selector=first, verifier=verifier),  # type: ignore[arg-type]
+                BearerTokenSlot(name="second", selector=second, verifier=verifier),  # type: ignore[arg-type]
+            ),
+        )

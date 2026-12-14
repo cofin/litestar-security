@@ -26,7 +26,12 @@ from litestar_security.authentication import (
     PresentedCredential,
 )
 from litestar_security.providers._internal import raise_config
-from litestar_security.providers.jwt._claims import JWTClaims, JWTValidationConfig, normalize_audiences
+from litestar_security.providers.jwt._claims import (
+    JWTClaims,
+    JWTValidationConfig,
+    normalize_audiences,
+    token_type_accepted,
+)
 from litestar_security.providers.jwt._internal import is_strict_identifier, strict_identifier
 from litestar_security.providers.jwt._verification import JWTVerifier, UnverifiedJWTRoute, parse_unverified_jwt_route
 
@@ -136,6 +141,28 @@ def extend_composite_bearer(
     )
 
 
+def _reject_ambiguous_selectors(slots: tuple[BearerTokenSlot, ...]) -> None:
+    """Reject selectors that could route one token to more than one slot."""
+    selectors: dict[tuple[frozenset[str], frozenset[str], frozenset[str]], bool] = {}
+    untyped: set[tuple[frozenset[str], frozenset[str]]] = set()
+    for slot in slots:
+        selector = (slot.selector.issuers, slot.selector.audiences, slot.selector.token_types)
+        allow_missing = slot.selector.allow_missing_token_type
+        if selector in selectors:
+            if selectors[selector] != allow_missing:
+                raise_config(f"Bearer slot {slot.name} differs from another slot only by the missing token type opt-in")
+            raise_config(f"Bearer slot {slot.name} has an identical selector")
+        selectors[selector] = allow_missing
+        if allow_missing:
+            trust_domain = (slot.selector.issuers, slot.selector.audiences)
+            if trust_domain in untyped:
+                raise_config(
+                    f"Bearer slot {slot.name} shares a missing token type opt-in with another slot "
+                    "for the same issuers and audiences"
+                )
+            untyped.add(trust_domain)
+
+
 @dataclass(frozen=True, slots=True)
 class CompositeBearerConfig:
     """Own one bearer namespace and dispatch it to exactly one JWT verifier."""
@@ -153,15 +180,11 @@ class CompositeBearerConfig:
         if self.maximum_token_bytes < 1:
             raise_config("Composite bearer maximum token bytes must be positive")
         names: set[str] = set()
-        selectors: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
         for slot in slots:
             if slot.name in names:
                 raise_config(f"Duplicate bearer slot: {slot.name}")
             names.add(slot.name)
-            selector = (slot.selector.issuers, slot.selector.audiences, slot.selector.token_types)
-            if selector in selectors:
-                raise_config(f"Bearer slot {slot.name} has an identical selector")
-            selectors.add(selector)
+        _reject_ambiguous_selectors(slots)
         object.__setattr__(self, "mechanism_name", mechanism_name)
         object.__setattr__(self, "slots", slots)
 
@@ -292,14 +315,9 @@ class _CompositeBearerAuthenticator:
     @staticmethod
     def _selector_matches(selector: BearerSlotSelector, route: UnverifiedJWTRoute) -> bool:
         issuer = route.payload.get("iss")
-        token_type = route.header.get("typ")
         audiences = normalize_audiences(route.payload.get("aud"))
-        type_accepted = (
-            selector.allow_missing_token_type
-            if "typ" not in route.header
-            else isinstance(token_type, str)
-            and is_strict_identifier(token_type)
-            and token_type.lower() in selector.token_types
+        type_accepted = token_type_accepted(
+            route.header, selector.token_types, allow_missing=selector.allow_missing_token_type
         )
         return (
             isinstance(issuer, str)

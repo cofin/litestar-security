@@ -11,9 +11,10 @@ Added
   :class:`~litestar_security.providers.jwt.BearerSlotSelector` accept
   ``allow_missing_token_type=True`` to verify and route JWTs that carry no
   ``typ`` header, such as WorkOS AuthKit access tokens. It defaults to
-  ``False``; a present ``typ`` must still match ``token_types``, a selector
-  cannot opt in unless its verifier does, and the OIDC ID-token provider and
-  logout-token consumer reject verifiers that opt in
+  ``False``. A present ``typ`` must still match ``token_types``, the verifier
+  must keep the access-token profile, a selector cannot opt in unless its
+  verifier does, and two opted-in slots for the same issuers and audiences are
+  rejected at startup
   (`#133 <https://github.com/cofin/litestar-security/issues/133>`__).
 
 0.11.0
