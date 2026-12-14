@@ -533,13 +533,17 @@ def _untyped_slot(
 
 @pytest.mark.parametrize(
     ("first", "second"),
-    [(frozenset({"api"}), frozenset({"api", "other"})), (frozenset(), frozenset({"api"}))],
-    ids=["overlapping-audiences", "unrestricted-audiences"],
+    [
+        (frozenset({"api"}), frozenset({"api", "other"})),
+        (frozenset(), frozenset({"api"})),
+        (frozenset({"api"}), frozenset({"other"})),
+    ],
+    ids=["overlapping-audiences", "unrestricted-audiences", "disjoint-audiences"],
 )
-def test_composite_bearer_rejects_untyped_slots_with_overlapping_audiences(
+def test_composite_bearer_rejects_untyped_slots_for_the_same_issuer(
     first: frozenset[str], second: frozenset[str]
 ) -> None:
-    with pytest.raises(ImproperlyConfiguredException, match="overlap"):
+    with pytest.raises(ImproperlyConfiguredException, match="same issuer"):
         CompositeBearerConfig(
             mechanism_name="bearer",
             slots=(_untyped_slot("first", audiences=first), _untyped_slot("second", audiences=second, jose_type="jwt")),
@@ -548,10 +552,10 @@ def test_composite_bearer_rejects_untyped_slots_with_overlapping_audiences(
 
 @pytest.mark.parametrize(
     ("second_audiences", "second_issuer"),
-    [(frozenset({"other"}), _JWT_ISSUER), (frozenset(), "https://other-issuer.example")],
-    ids=["disjoint-audiences", "disjoint-issuers"],
+    [(frozenset(), "https://other-issuer.example"), (frozenset({"api"}), "https://other-issuer.example")],
+    ids=["unrestricted-audiences", "same-audiences"],
 )
-def test_composite_bearer_accepts_untyped_slots_that_cannot_overlap(
+def test_composite_bearer_accepts_untyped_slots_for_different_issuers(
     second_audiences: frozenset[str], second_issuer: str
 ) -> None:
     CompositeBearerConfig(

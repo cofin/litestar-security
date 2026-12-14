@@ -13,8 +13,8 @@ Added
   ``typ`` header, such as WorkOS AuthKit access tokens. It defaults to
   ``False``. A present ``typ`` must still match ``token_types``, the verifier
   must keep the access-token profile, a selector cannot opt in unless its
-  verifier does, and two opted-in slots whose issuers and audiences overlap are
-  rejected at startup
+  verifier does, and two opted-in slots for the same issuer are rejected at
+  startup
   (`#133 <https://github.com/cofin/litestar-security/issues/133>`__).
 
 0.11.0

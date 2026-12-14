@@ -156,20 +156,18 @@ def _reject_ambiguous_selectors(slots: tuple[BearerTokenSlot, ...]) -> None:
         if allow_missing:
             if any(_routes_overlap(slot.selector, other) for other in untyped):
                 raise_config(
-                    f"Bearer slot {slot.name} shares a missing token type opt-in with another slot "
-                    "whose issuers and audiences overlap"
+                    f"Bearer slot {slot.name} shares a missing token type opt-in with another slot for the same issuer"
                 )
             untyped.append(slot.selector)
 
 
 def _routes_overlap(first: BearerSlotSelector, second: BearerSlotSelector) -> bool:
-    """Return whether one token could match both selectors' issuers and audiences.
+    """Return whether one untyped token could match both selectors.
 
-    An empty audience set matches every audience, as in ``_selector_matches``.
+    Without ``typ`` only the issuer and audiences tell slots apart, and a token may
+    carry several audiences, so any two selectors that share an issuer can match it.
     """
-    return bool(first.issuers & second.issuers) and (
-        not first.audiences or not second.audiences or bool(first.audiences & second.audiences)
-    )
+    return bool(first.issuers & second.issuers)
 
 
 @dataclass(frozen=True, slots=True)
