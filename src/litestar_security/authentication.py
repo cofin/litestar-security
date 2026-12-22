@@ -584,6 +584,8 @@ class AuthenticationRegistry(Generic[UserT]):
             if mechanism.authenticator.participates_by_default:
                 default_names.append(name)
 
+        self._validate_bearer_prefix_overlaps(slots_by_name, mechanisms_by_slot)
+
         if self.require_default and not default_names:
             message = "A required default authentication plan needs at least one participating mechanism"
             raise ImproperlyConfiguredException(detail=message)
@@ -689,6 +691,28 @@ class AuthenticationRegistry(Generic[UserT]):
             if getattr(slot_value, "accept_authorization_bearer", False) is True:
                 slots_by_name[slot_key] = replace(cast("Any", slot_value), coexists_with_bearer_slot=True)
         return tuple(slots_by_name[name] for name in slot_names)
+
+    @staticmethod
+    def _validate_bearer_prefix_overlaps(
+        slots_by_name: Mapping[str, CredentialSlot[Any]],
+        mechanisms_by_slot: Mapping[str, AuthenticationMechanism[Any, Any, UserT]],
+    ) -> None:
+        bearer_mechanism = mechanisms_by_slot.get("authorization.bearer")
+        if bearer_mechanism is None:
+            return
+        opaque_prefixes = cast("tuple[str, ...]", getattr(bearer_mechanism.authenticator, "opaque_prefixes", ()))
+        if not opaque_prefixes:
+            return
+        api_key_prefixes = tuple(
+            cast("str", getattr(slot, "bearer_prefix", ""))
+            for slot in slots_by_name.values()
+            if getattr(slot, "accept_authorization_bearer", False) is True
+        )
+        for opaque_prefix in opaque_prefixes:
+            for api_key_prefix in api_key_prefixes:
+                if opaque_prefix.startswith(api_key_prefix) or api_key_prefix.startswith(opaque_prefix):
+                    message = "Opaque bearer slot prefix overlaps with an API key Bearer prefix"
+                    raise ImproperlyConfiguredException(detail=message)
 
 
 @dataclass(slots=True)

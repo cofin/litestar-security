@@ -35,6 +35,7 @@ from litestar_security.providers.jwt import (
     BearerTokenSlot,
     CompositeBearerConfig,
     JWTValidationConfig,
+    OpaqueTokenSlot,
 )
 from tests.fixtures.collaborators import build_api_key_store
 
@@ -396,3 +397,59 @@ def test_registry_coordinates_api_key_bearer_prefix_with_custom_bearer_slot() ->
         ),
         InvalidCredentials,
     )
+
+
+@pytest.mark.parametrize("opaque_prefixes", [("lsk_",), ("lsk",), ("lsk_v2_",)])
+def test_registry_rejects_overlapping_api_key_and_opaque_bearer_prefixes(opaque_prefixes: tuple[str, ...]) -> None:
+    class _OpaqueVerifier:
+        async def verify(self, token: str, *, now: datetime) -> InvalidCredentials:
+            del token, now
+            return InvalidCredentials()
+
+    api_key_slot, api_key_mechanism, _ = APIKeyConfig(
+        store=build_api_key_store(), pepper=b"p" * 32, accept_authorization_bearer=True
+    ).build(_Resolver(), clock=lambda: _JWT_NOW)
+    bearer_slot, bearer_mechanism = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(OpaqueTokenSlot(name="opaque", verifier=_OpaqueVerifier(), prefixes=opaque_prefixes),),
+    ).build(opaque_resolver=_Resolver(), clock=lambda: _JWT_NOW)
+
+    with pytest.raises(ImproperlyConfiguredException, match="overlaps with an API key Bearer prefix"):
+        AuthenticationRegistry(
+            slots=(api_key_slot, bearer_slot),
+            mechanisms=(api_key_mechanism, bearer_mechanism),  # type: ignore[arg-type]
+        )
+
+
+def test_registry_allows_disjoint_and_catch_all_opaque_slots_with_api_key_bearer() -> None:
+    class _OpaqueVerifier:
+        async def verify(self, token: str, *, now: datetime) -> InvalidCredentials:
+            del token, now
+            return InvalidCredentials()
+
+    api_key_slot, api_key_mechanism, _ = APIKeyConfig(
+        store=build_api_key_store(), pepper=b"p" * 32, accept_authorization_bearer=True
+    ).build(_Resolver(), clock=lambda: _JWT_NOW)
+    bearer_slot, bearer_mechanism = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(
+            OpaqueTokenSlot(name="google", verifier=_OpaqueVerifier(), prefixes=("opaque.",)),
+            OpaqueTokenSlot(name="fallback", verifier=_OpaqueVerifier()),
+        ),
+    ).build(opaque_resolver=_Resolver(), clock=lambda: _JWT_NOW)
+
+    registry = AuthenticationRegistry(
+        slots=(api_key_slot, bearer_slot),
+        mechanisms=(api_key_mechanism, bearer_mechanism),  # type: ignore[arg-type]
+    )
+
+    compiled_bearer_slot = registry.get_slot("authorization.bearer")
+    assert (
+        compiled_bearer_slot.extract(
+            type("Connection", (), {"scope": {"headers": [(b"authorization", b"Bearer lsk_key_secret")]}})()
+        )
+        == NoCredentials()
+    )
+    assert compiled_bearer_slot.extract(
+        type("Connection", (), {"scope": {"headers": [(b"authorization", b"Bearer opaque.token")]}})()
+    ) == PresentedCredential("opaque.token")

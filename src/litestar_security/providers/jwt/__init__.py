@@ -10,6 +10,7 @@ from litestar_security.providers.jwt._bearer import (
     BearerSlotSelector,
     BearerTokenSlot,
     CompositeBearerConfig,
+    OpaqueTokenSlot,
     extend_composite_bearer,
 )
 from litestar_security.providers.jwt._capabilities import VerifiedCapability
@@ -22,6 +23,15 @@ from litestar_security.providers.jwt._keyring import (
     build_local_jwks_handler,
 )
 from litestar_security.providers.jwt._keys import SigningKey, VerificationKey
+from litestar_security.providers.jwt._opaque import (
+    OpaqueTokenClaims,
+    OpaqueTokenValidationConfig,
+    OpaqueTokenVerifier,
+    SyncOpaqueTokenVerifier,
+    normalize_opaque_verifier,
+)
+from litestar_security.providers.jwt._opaque import is_valid_opaque_token as is_valid_opaque_token
+from litestar_security.providers.jwt._opaque import normalize_opaque_claims as normalize_opaque_claims
 from litestar_security.providers.jwt._signing import SyncTokenSigner, TokenSigner, normalize_signer
 from litestar_security.providers.jwt._verification import JWTVerifier, SyncJWTVerifier, normalize_verifier
 from litestar_security.providers.jwt._verification import PyJWTVerifier as PyJWTVerifier
@@ -38,8 +48,13 @@ __all__ = (
     "JWTVerifier",
     "LocalJWKSConfig",
     "LocalKeyRing",
+    "OpaqueTokenClaims",
+    "OpaqueTokenSlot",
+    "OpaqueTokenValidationConfig",
+    "OpaqueTokenVerifier",
     "SigningKey",
     "SyncJWTVerifier",
+    "SyncOpaqueTokenVerifier",
     "SyncTokenSigner",
     "TokenSigner",
     "VerificationKey",
@@ -48,6 +63,7 @@ __all__ = (
     "build_access_token_claims",
     "build_local_jwks_handler",
     "extend_composite_bearer",
+    "normalize_opaque_verifier",
     "normalize_signer",
     "normalize_verifier",
 )
