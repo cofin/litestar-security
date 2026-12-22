@@ -69,6 +69,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
     __slots__ = (
         "_api_key_lifespan",
         "_api_key_service",
+        "_bearer_lifespan",
         "_exclusion_lifespan",
         "_headers_hooks",
         "_jwks_lifespan",
@@ -102,6 +103,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         self._headers_hooks: tuple[CSPHook, ...] = ()
         self._api_key_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
         self._api_key_service: object | None = None
+        self._bearer_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
         self._local_auth_route_handlers: tuple[Router, ...] | None = None
         self._mfa_route_handlers: tuple[Router, ...] | None = None
         self._oauth_route_handlers: tuple[Router, ...] | None = None
@@ -155,6 +157,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             native_csrf=native_csrf, session_cookie=session_cookie, csrf_extra_cookies=csrf_extra_cookies
         )
         self._configure_api_key_lifespan(app_config)
+        self._configure_bearer_lifespan(app_config, runtime.registry)
         openapi_config = app_config.openapi_config
         schemes: OpenAPISchemeSet | None = None
         if openapi_config is not None:
@@ -377,6 +380,29 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
 
             self._api_key_lifespan = api_key_lifespan
         self._append_lifespan(app_config, self._api_key_lifespan)
+
+    def _configure_bearer_lifespan(self, app_config: AppConfig, registry: AuthenticationRegistry[UserT]) -> None:
+        bearer_mechanism = registry.get_mechanism_for_slot("authorization.bearer")
+        if bearer_mechanism is None or not getattr(bearer_mechanism.authenticator, "has_closable_verifiers", False):
+            return
+        if self._bearer_lifespan is None:
+            authenticator = bearer_mechanism.authenticator
+
+            @asynccontextmanager
+            async def bearer_lifespan(_app: Litestar) -> AsyncGenerator[None, None]:
+                try:
+                    yield
+                finally:
+                    primary_error = sys.exc_info()[1]
+                    try:
+                        await cast("Any", authenticator).aclose()
+                    except BaseException as exc:
+                        if primary_error is None:
+                            message = "Bearer verifier shutdown failed"
+                            raise ImproperlyConfiguredException(detail=message) from exc
+
+            self._bearer_lifespan = bearer_lifespan
+        self._append_lifespan(app_config, self._bearer_lifespan)
 
     @staticmethod
     def _converts_to_problem_details(app_config: AppConfig) -> bool:

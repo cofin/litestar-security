@@ -125,6 +125,8 @@ class OIDCMetadata:
     end_session_endpoint: str | None
     algorithms: frozenset[str]
     revocation_endpoint: str | None = None
+    introspection_endpoint: str | None = None
+    userinfo_endpoint: str | None = None
 
 
 class OIDCDiscoveryClient:
@@ -302,6 +304,16 @@ class OIDCDiscoveryClient:
             revocation_endpoint=optional_url_value(
                 await self._metadata_url(
                     document, "revocation_endpoint", resolved, required=False, allowed_origins=oauth_origins
+                )
+            ),
+            introspection_endpoint=optional_url_value(
+                await self._metadata_url(
+                    document, "introspection_endpoint", resolved, required=False, allowed_origins=oauth_origins
+                )
+            ),
+            userinfo_endpoint=optional_url_value(
+                await self._metadata_url(
+                    document, "userinfo_endpoint", resolved, required=False, allowed_origins=oauth_origins
                 )
             ),
         )

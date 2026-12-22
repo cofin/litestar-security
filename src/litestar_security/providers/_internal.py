@@ -15,7 +15,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from math import isfinite
 from time import perf_counter
-from typing import Any, Generic, Literal, NoReturn, TypeAlias, TypeVar
+from typing import Any, Generic, Literal, NoReturn, TypeAlias, TypeVar, cast
+from urllib.parse import quote_plus, urlsplit
 
 import httpx2
 from anyio import CapacityLimiter, fail_after, getaddrinfo, to_thread
@@ -32,9 +33,15 @@ JSONValue: TypeAlias = bool | int | float | str | list["JSONValue"] | dict[str, 
 AddressResolver: TypeAlias = Callable[[str, int], Awaitable[Sequence[str]]]
 AddressResolutionReason: TypeAlias = Literal["unavailable", "empty", "invalid", "non_public"]
 BoundedBodyReason: TypeAlias = Literal["unsupported_encoding", "too_large"]
+EndpointPinReason: TypeAlias = Literal["invalid_url", "unavailable", "empty", "invalid", "non_public", "non_loopback"]
 VerifierT = TypeVar("VerifierT")
 ResultT = TypeVar("ResultT")
 MAXIMUM_WORKER_TOKENS = 1_024
+_DEFAULT_HTTP_PORT = 80
+_DEFAULT_HTTPS_PORT = 443
+_MAXIMUM_TCP_PORT = 65_535
+_LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_LITERAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
 class AddressResolutionError(Exception):
@@ -42,6 +49,14 @@ class AddressResolutionError(Exception):
 
     def __init__(self, reason: AddressResolutionReason) -> None:
         self.reason: AddressResolutionReason = reason
+        super().__init__(reason)
+
+
+class EndpointPinError(Exception):
+    """Message-free outbound endpoint validation or DNS-pinning failure."""
+
+    def __init__(self, reason: EndpointPinReason) -> None:
+        self.reason: EndpointPinReason = reason
         super().__init__(reason)
 
 
@@ -146,6 +161,12 @@ async def read_bounded_body(response: httpx2.Response, maximum_bytes: int) -> by
     if content_encoding not in {"", "identity"}:
         reason = "unsupported_encoding"
         raise BoundedBodyError(reason)
+    content_length = response.headers.get("content-length")
+    if content_length is not None and (
+        not content_length.isascii() or not content_length.isdecimal() or int(content_length) > maximum_bytes
+    ):
+        reason = "too_large"
+        raise BoundedBodyError(reason)
     body = bytearray()
     async for chunk in response.aiter_bytes():
         if len(chunk) > maximum_bytes - len(body):
@@ -153,6 +174,110 @@ async def read_bounded_body(response: httpx2.Response, maximum_bytes: int) -> by
             raise BoundedBodyError(reason)
         body.extend(chunk)
     return bytes(body)
+
+
+def validate_https_endpoint(
+    value: object, *, allow_loopback_http: bool = False, message: str = "Endpoint must be an exact HTTPS URL"
+) -> str:
+    """Validate an operator-configured HTTPS endpoint with optional loopback HTTP."""
+    if not isinstance(value, str) or value.__class__ is not str:
+        raise_config(message)
+    if not value or value != value.strip() or "*" in value or "\\" in value:
+        raise_config(message)
+    try:
+        split = urlsplit(value)
+        port = split.port
+    except ValueError:
+        raise_config(message)
+    scheme_allowed = split.scheme == "https" or (
+        allow_loopback_http and split.scheme == "http" and split.hostname in _LOOPBACK_HTTP_HOSTS
+    )
+    if (
+        not scheme_allowed
+        or not split.netloc
+        or split.hostname is None
+        or split.username is not None
+        or split.password is not None
+        or split.query
+        or split.fragment
+        or (port is not None and not 1 <= port <= _MAXIMUM_TCP_PORT)
+    ):
+        raise_config(message)
+    return value
+
+
+async def pin_endpoint(
+    endpoint: str,
+    *,
+    resolver: AddressResolver = resolve_addresses,
+    allow_private_hosts: bool = False,
+    allow_loopback_http: bool = False,
+) -> tuple[httpx2.URL, str, str]:
+    """Validate an outbound endpoint and pin DNS resolution to prevent rebinding."""
+    reason: EndpointPinReason
+    try:
+        url = httpx2.URL(endpoint)
+    except (httpx2.InvalidURL, TypeError) as exc:
+        reason = "invalid_url"
+        raise EndpointPinError(reason) from exc
+    hostname = url.raw_host.decode("ascii")
+    scheme = url.scheme
+    scheme_allowed = scheme == "https" or (
+        allow_loopback_http and scheme == "http" and hostname in _LOOPBACK_HTTP_HOSTS
+    )
+    if not scheme_allowed or not hostname or bool(url.userinfo):
+        reason = "invalid_url"
+        raise EndpointPinError(reason)
+    default_port = _DEFAULT_HTTPS_PORT if scheme == "https" else _DEFAULT_HTTP_PORT
+    port = url.port or default_port
+    authority_host = f"[{hostname}]" if ":" in hostname else hostname
+    host = authority_host if port == default_port else f"{authority_host}:{port}"
+    if allow_private_hosts:
+        return url, host, hostname
+    if scheme == "http":
+        if hostname in _LITERAL_LOOPBACK_HOSTS:
+            return url, host, hostname
+        selected = await _resolve_loopback_address(hostname, port, resolver=resolver)
+        return url.copy_with(host=selected), host, hostname
+    try:
+        addresses = await resolve_public_addresses(hostname, port, resolver=resolver)
+    except AddressResolutionError as exc:
+        raise EndpointPinError(exc.reason) from exc
+    return url.copy_with(host=addresses[0]), host, hostname
+
+
+def oauth_basic_auth(client_id: str, client_secret: str) -> httpx2.BasicAuth:
+    """Build RFC 6749 section 2.3.1 HTTP Basic credentials with form-encoded parts."""
+    return httpx2.BasicAuth(quote_plus(client_id, safe=""), quote_plus(client_secret, safe=""))
+
+
+async def read_bounded_json_object(
+    response: httpx2.Response, *, maximum_bytes: int, maximum_depth: int = 32
+) -> dict[str, JSONValue]:
+    """Read a bounded ``application/json`` object with duplicate-key and depth checks."""
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise ValueError
+    body = await read_bounded_body(response, maximum_bytes)
+    try:
+        document = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_non_finite)
+    except (RecursionError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError from exc
+    if not isinstance(document, dict):
+        raise TypeError
+    typed_document = cast("dict[str, JSONValue]", document)
+    validate_depth(typed_document, maximum=maximum_depth)
+    return typed_document
+
+
+def parse_retry_after(headers: Mapping[str, str], *, maximum_seconds: int = 86_400) -> int | None:
+    """Parse a bounded positive integer ``Retry-After`` delay in seconds."""
+    value = headers.get("retry-after")
+    if value is not None and value.isascii() and value.isdigit():
+        parsed = int(value)
+        if 1 <= parsed <= maximum_seconds:
+            return parsed
+    return None
 
 
 def positive_finite(value: object) -> bool:
@@ -278,3 +403,30 @@ def safe_observe(metrics: SecurityMetrics, name: str, value: float) -> None:
     """Observe ``value`` for ``name`` while suppressing metric sink failures."""
     with suppress(Exception):
         metrics.observe(name, value)
+
+
+async def _resolve_loopback_address(host: str, port: int, *, resolver: AddressResolver) -> str:
+    reason: EndpointPinReason
+    try:
+        addresses = tuple(await resolver(host, port))
+    except (OSError, RuntimeError) as exc:
+        reason = "unavailable"
+        raise EndpointPinError(reason) from exc
+    if not addresses:
+        reason = "empty"
+        raise EndpointPinError(reason)
+    try:
+        parsed = tuple(ipaddress.ip_address(address) for address in addresses)
+    except ValueError as exc:
+        reason = "invalid"
+        raise EndpointPinError(reason) from exc
+    for address in parsed:
+        candidate = (
+            address.ipv4_mapped
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None
+            else address
+        )
+        if not candidate.is_loopback:
+            reason = "non_loopback"
+            raise EndpointPinError(reason)
+    return str(parsed[0])

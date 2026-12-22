@@ -1,6 +1,7 @@
 """Generic OAuth provider and hardened HTTP boundary contracts."""
 
 import asyncio
+import base64
 import gzip
 import json
 from collections.abc import Callable, Coroutine, Sequence
@@ -977,3 +978,40 @@ async def test_callable_client_secret_sanitizes_factory_failures(mode: str) -> N
         with pytest.raises(OAuthProviderError) as exc_info:
             await failing_client.exchange_code(code=SecretStr("code-1"), transaction=_transaction(), now=_NOW)
     assert "key material" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("client_id", "client_secret", "expected_pair"),
+    [
+        ("client-id", "client-secret", "client-id:client-secret"),
+        (
+            "id+with/slash:colon",
+            "sec%ret=val&more \u00a3\u20ac",
+            "id%2Bwith%2Fslash%3Acolon:sec%25ret%3Dval%26more+%C2%A3%E2%82%AC",
+        ),
+    ],
+    ids=["plain-credentials", "rfc6749-reserved-and-unicode"],
+)
+async def test_basic_client_auth_form_encodes_credentials_per_rfc6749(
+    client_id: str, client_secret: str, expected_pair: str
+) -> None:
+    seen_headers: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen_headers.append(request.headers["authorization"])
+        if request.url.path == "/oauth/revoke":
+            return httpx2.Response(200, request=request)
+        return _json_response(
+            request, {"access_token": "access-token", "token_type": "Bearer", "expires_in": 60, "scope": "openid"}
+        )
+
+    config = replace(_config(client_secret=SecretStr(client_secret)), client_id=client_id)
+    async with _client(handler, config=config) as client:
+        await client.exchange_code(code=SecretStr("code-1"), transaction=_transaction(), now=_NOW)
+        await client.revoke(
+            SecretStr("access-token"),
+            token_type_hint="access_token",  # noqa: S106 - RFC 7009 token type hint
+        )
+
+    expected = f"Basic {base64.b64encode(expected_pair.encode('ascii')).decode('ascii')}"
+    assert seen_headers == [expected, expected]

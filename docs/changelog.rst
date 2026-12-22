@@ -1,6 +1,57 @@
 Changelog
 =========
 
+0.13.0
+------
+
+Added
+~~~~~
+
+* Added opaque OAuth 2.0 bearer token verification alongside JWT slots in
+  :class:`~litestar_security.providers.jwt.CompositeBearerConfig`
+  (`#144 <https://github.com/cofin/litestar-security/issues/144>`__):
+
+  * Added :class:`~litestar_security.providers.jwt.OpaqueTokenClaims`,
+    :class:`~litestar_security.providers.jwt.OpaqueTokenValidationConfig`,
+    :class:`~litestar_security.providers.jwt.OpaqueTokenVerifier`,
+    :class:`~litestar_security.providers.jwt.SyncOpaqueTokenVerifier`,
+    :func:`~litestar_security.providers.jwt.normalize_opaque_verifier`, and
+    :class:`~litestar_security.providers.jwt.OpaqueTokenSlot` in
+    ``litestar_security.providers.jwt``.
+  * Extended :class:`~litestar_security.providers.jwt.CompositeBearerConfig`
+    and :func:`~litestar_security.providers.jwt.extend_composite_bearer` to
+    support mixed JWT + opaque and opaque-only bearer compositions, routing
+    valid JWS tokens strictly to JWT slots, rejecting malformed JOSE and JWE
+    tokens locally without forwarding to opaque verifiers, checking prefix
+    overlaps across opaque slots and
+    ``APIKeyConfig(accept_authorization_bearer=True)`` at startup, omitting
+    ``bearerFormat="JWT"`` in OpenAPI when opaque slots are present, and
+    closing closable composite bearer verifiers during
+    :class:`~litestar_security.SecurityPlugin` shutdown.
+  * Added :class:`~litestar_security.providers.oauth.OAuthIntrospectionVerifier`
+    (supporting :rfc:`7662` ``CLIENT_SECRET_BASIC``, ``CLIENT_SECRET_POST``,
+    and ``bearer_token`` auth plus optional ``userinfo_endpoint`` enrichment),
+    :class:`~litestar_security.providers.oauth.GoogleTokenInfoVerifier`
+    (with :data:`~litestar_security.providers.oauth.GOOGLE_ISSUER`,
+    :data:`~litestar_security.providers.oauth.GOOGLE_TOKENINFO_ENDPOINT`, and
+    :data:`~litestar_security.providers.oauth.GOOGLE_USERINFO_ENDPOINT`),
+    :class:`~litestar_security.providers.oauth.CachedOpaqueTokenVerifier`, and
+    :class:`~litestar_security.providers.oauth.OpaqueTokenCachePolicy` in
+    ``litestar_security.providers.oauth`` with per-request DNS pinning,
+    bounded JSON reading, SHA-256 cache keys, and single-flight coalescing.
+* :class:`~litestar_security.providers.oidc.OIDCDiscoveryClient` now parses
+  and pins optional ``introspection_endpoint`` and ``userinfo_endpoint`` URLs
+  onto :class:`~litestar_security.providers.oidc.OIDCMetadata`.
+
+Fixed
+~~~~~
+
+* :class:`~litestar_security.providers.oauth.OAuthProviderClient` now
+  percent-encodes ``client_id`` and ``client_secret`` using
+  ``application/x-www-form-urlencoded`` rules before HTTP Basic encoding per
+  :rfc:`6749` Section 2.3.1, while keeping ``GitHubOAuthProvider.revoke`` on
+  standard :rfc:`7617` Basic auth.
+
 0.12.1
 ------
 

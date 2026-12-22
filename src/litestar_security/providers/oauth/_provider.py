@@ -1,7 +1,6 @@
 """Generic OAuth provider contracts and hardened async HTTP boundary."""
 
 import asyncio
-import ipaddress
 import json
 import math
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -11,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from inspect import iscoroutinefunction
 from typing import Literal, NoReturn, Protocol, TypeAlias, cast, runtime_checkable
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode
 
 import httpx2
 from typing_extensions import Self
@@ -19,12 +18,16 @@ from typing_extensions import Self
 from litestar_security._internal import FrozenDict
 from litestar_security.providers._internal import (
     AddressResolver,
-    public_address,
+    EndpointPinError,
+    oauth_basic_auth,
+    parse_retry_after,
+    pin_endpoint,
     raise_config,
     reject_non_finite,
     resolve_addresses,
     unique_object,
     validate_depth,
+    validate_https_endpoint,
 )
 from litestar_security.providers.oauth._transactions import OAuthTransaction, OAuthTransactionStart, SecretStr
 
@@ -61,7 +64,6 @@ _MAXIMUM_EXPIRES_SECONDS = 315_360_000
 _SCOPE_SEPARATORS = frozenset({" ", ","})
 _RESPONSE_MODES = frozenset({"query", "form_post"})
 _MAXIMUM_JSON_DEPTH = 16
-_MAXIMUM_TCP_PORT = 65_535
 _SCOPE_ASCII_MINIMUM = 0x21
 _SCOPE_ASCII_MAXIMUM = 0x7E
 _HTTP_OK = 200
@@ -208,24 +210,7 @@ class OAuthEndpointConfig:
 
     @staticmethod
     def _validate_endpoint(value: str) -> None:
-        if value.__class__ is not str or value != value.strip() or "*" in value or "\\" in value:
-            raise_config("OAuth endpoints must be exact HTTPS URLs")
-        try:
-            split = urlsplit(value)
-            port = split.port
-        except ValueError:
-            raise_config("OAuth endpoints must be exact HTTPS URLs")
-        if (
-            split.scheme != "https"
-            or not split.netloc
-            or split.hostname is None
-            or split.username is not None
-            or split.password is not None
-            or split.query
-            or split.fragment
-            or (port is not None and not 1 <= port <= _MAXIMUM_TCP_PORT)
-        ):
-            raise_config("OAuth endpoints must be exact HTTPS URLs")
+        validate_https_endpoint(value, message="OAuth endpoints must be exact HTTPS URLs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -740,7 +725,7 @@ class OAuthProviderClient:
         effective_client_id = self.config.client_id if client_id is None else client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_BASIC:
             secret = self._resolve_client_secret(client_secret)
-            return httpx2.BasicAuth(effective_client_id, secret.get_secret_value()), request_data
+            return oauth_basic_auth(effective_client_id, secret.get_secret_value()), request_data
         request_data["client_id"] = effective_client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_POST:
             secret = self._resolve_client_secret(client_secret)
@@ -760,32 +745,9 @@ class OAuthProviderClient:
 
     async def _pinned_endpoint(self, endpoint: str) -> tuple[httpx2.URL, str, str]:
         try:
-            url = httpx2.URL(endpoint)
-        except (httpx2.InvalidURL, TypeError):
+            return await pin_endpoint(endpoint, resolver=self._resolver)
+        except EndpointPinError:
             _raise_provider()
-        hostname = url.raw_host.decode("ascii")
-        if url.scheme != "https" or not hostname or bool(url.userinfo):
-            _raise_provider()
-        port = url.port or 443
-        try:
-            literal = ipaddress.ip_address(hostname)
-        except ValueError:
-            addresses = tuple(await self._resolver(hostname, port))
-        else:
-            addresses = (str(literal),)
-        if not addresses:
-            _raise_provider()
-        try:
-            parsed = tuple(ipaddress.ip_address(address) for address in addresses)
-        except ValueError:
-            _raise_provider()
-        if any(not public_address(address) for address in parsed):
-            _raise_provider()
-        selected = str(parsed[0])
-        default_port = 443
-        authority_host = f"[{hostname}]" if ":" in hostname else hostname
-        host = authority_host if port == default_port else f"{authority_host}:{port}"
-        return url.copy_with(host=selected), host, hostname
 
     def _require_open(self) -> None:
         if self._closed:
@@ -1120,11 +1082,7 @@ class GitHubOAuthProvider:
     def _raise_github_response(response: httpx2.Response) -> NoReturn:
         retry_after: int | None = None
         if response.status_code in {httpx2.codes.FORBIDDEN, httpx2.codes.TOO_MANY_REQUESTS}:
-            value = response.headers.get("retry-after")
-            if value is not None and value.isascii() and value.isdigit():
-                parsed = int(value)
-                if 1 <= parsed <= _GITHUB_MAXIMUM_RETRY_AFTER:
-                    retry_after = parsed
+            retry_after = parse_retry_after(response.headers, maximum_seconds=_GITHUB_MAXIMUM_RETRY_AFTER)
         raise OAuthProviderError(retry_after=retry_after)
 
 

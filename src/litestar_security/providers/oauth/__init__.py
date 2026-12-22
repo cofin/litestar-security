@@ -41,6 +41,14 @@ from litestar_security.providers.oauth._apple import (
     parse_apple_user,
 )
 from litestar_security.providers.oauth._local import OAuthLocalAuthTransport
+from litestar_security.providers.oauth._opaque import (
+    GOOGLE_ISSUER,
+    GOOGLE_TOKENINFO_ENDPOINT,
+    GOOGLE_USERINFO_ENDPOINT,
+    GoogleTokenInfoVerifier,
+    OAuthIntrospectionVerifier,
+)
+from litestar_security.providers.oauth._opaque_cache import CachedOpaqueTokenVerifier, OpaqueTokenCachePolicy
 from litestar_security.providers.oauth._provider import (
     GitHubOAuthProvider,
     InvalidProviderGrantError,
@@ -121,6 +129,9 @@ __all__ = (
     "APPLE_PRIVATE_RELAY_DOMAIN",
     "APPLE_REVOCATION_ENDPOINT",
     "APPLE_TOKEN_ENDPOINT",
+    "GOOGLE_ISSUER",
+    "GOOGLE_TOKENINFO_ENDPOINT",
+    "GOOGLE_USERINFO_ENDPOINT",
     "OAUTH_BINDING_COOKIE_NAME",
     "OIDC_FRONTCHANNEL_LOGOUT",
     "AESGCMOAuthTransactionProtector",
@@ -136,7 +147,9 @@ __all__ = (
     "AppleServerNotificationVerifier",
     "AppleUserName",
     "AppleUserProfile",
+    "CachedOpaqueTokenVerifier",
     "GitHubOAuthProvider",
+    "GoogleTokenInfoVerifier",
     "InvalidOAuthCallback",
     "InvalidProviderGrantError",
     "LinkedProviderAccount",
@@ -154,6 +167,7 @@ __all__ = (
     "OAuthEndpointConfig",
     "OAuthFormPostCallback",
     "OAuthHTTPPolicy",
+    "OAuthIntrospectionVerifier",
     "OAuthLifecycle",
     "OAuthLifecycleService",
     "OAuthLink",
@@ -191,6 +205,7 @@ __all__ = (
     "OIDCLogoutTokenConsumer",
     "OIDCReauthenticationPolicy",
     "OIDCSessionLogoutStore",
+    "OpaqueTokenCachePolicy",
     "ProtectedOAuthSecret",
     "ProtectedResourceConfig",
     "ProtectedResourceMetadata",

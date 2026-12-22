@@ -35,6 +35,8 @@ from litestar_security import (
 )
 from litestar_security.providers import (
     BearerSlotSelector,
+    BearerTokenSlot,
+    CompositeBearerConfig,
     GoogleIAPAudienceResolver,
     GoogleIAPClaims,
     GoogleIAPConfig,
@@ -46,8 +48,19 @@ from litestar_security.providers import (
     JWTClaims,
     JWTValidationConfig,
     JWTVerifier,
+    OIDCMetadata,
+    OpaqueTokenClaims,
+    OpaqueTokenSlot,
+    OpaqueTokenValidationConfig,
+    OpaqueTokenVerifier,
+    SyncOpaqueTokenVerifier,
+    extend_composite_bearer,
+    normalize_opaque_verifier,
 )
 from litestar_security.providers.oauth import (
+    GOOGLE_ISSUER,
+    GOOGLE_TOKENINFO_ENDPOINT,
+    GOOGLE_USERINFO_ENDPOINT,
     AppleClientSecretSigner,
     AppleNativeExchange,
     AppleNativeExchangeOutcome,
@@ -57,8 +70,13 @@ from litestar_security.providers.oauth import (
     AppleServerNotificationPayload,
     AppleServerNotificationVerifier,
     AppleUserProfile,
+    CachedOpaqueTokenVerifier,
+    GoogleTokenInfoVerifier,
     OAuthFormPostCallback,
+    OAuthIntrospectionVerifier,
     OAuthProviderRegistration,
+    OpaqueTokenCachePolicy,
+    SecretStr,
     apple_jwks_source,
     aware_utc,
     is_private_relay_email,
@@ -178,6 +196,46 @@ def iap_audience_contract(
         GoogleIAPConfig(audience=frozenset({"backend"}), identity_resolver=resolver, jwks=jwks),
         GoogleIAPConfig(audience=request_audience, identity_resolver=resolver, jwks=jwks, name="second"),
     )
+
+
+def opaque_bearer_contract(
+    jwt_slot: BearerTokenSlot,
+    jwt_resolver: IdentityResolver[JWTClaims, User],
+    opaque_resolver: IdentityResolver[OpaqueTokenClaims, User],
+    sync_verifier: SyncOpaqueTokenVerifier,
+    metadata: OIDCMetadata,
+) -> tuple[OpaqueTokenVerifier, OpaqueTokenVerifier, str | None, str | None]:
+    """Prove opaque verifiers, cache, CompositeBearerConfig overloads, and OIDCMetadata type-check."""
+    validation = OpaqueTokenValidationConfig(issuer=GOOGLE_ISSUER, audiences=frozenset({"api"}))
+    introspection = OAuthIntrospectionVerifier(
+        validation,
+        introspection_endpoint="https://idp.example/introspect",
+        userinfo_endpoint=GOOGLE_USERINFO_ENDPOINT,
+        client_id="rs",
+        client_secret=SecretStr("secret"),
+    )
+    google = GoogleTokenInfoVerifier(
+        audiences="1234.apps.googleusercontent.com", tokeninfo_endpoint=GOOGLE_TOKENINFO_ENDPOINT
+    )
+    cached: OpaqueTokenVerifier = CachedOpaqueTokenVerifier(google, policy=OpaqueTokenCachePolicy())
+    normalized = normalize_opaque_verifier(sync_verifier)
+    opaque_slot = OpaqueTokenSlot(name="google", verifier=cached, prefixes=("opaque.",))
+    _, jwt_only = CompositeBearerConfig(mechanism_name="jwt", slots=(jwt_slot,)).build(jwt_resolver)
+    _, opaque_only = CompositeBearerConfig(mechanism_name="opaque", slots=(opaque_slot,)).build(
+        opaque_resolver=opaque_resolver
+    )
+    _, mixed = CompositeBearerConfig(mechanism_name="bearer", slots=(jwt_slot, opaque_slot)).build(
+        jwt_resolver, opaque_resolver=opaque_resolver
+    )
+    extended = extend_composite_bearer(jwt_only, opaque_slot, opaque_resolver)
+    assert_type(jwt_only.resolver, IdentityResolver[JWTClaims, User])
+    assert_type(opaque_only.resolver, IdentityResolver[OpaqueTokenClaims, User])
+    assert_type(mixed.resolver, IdentityResolver[JWTClaims | OpaqueTokenClaims, User])
+    assert_type(introspection, OAuthIntrospectionVerifier)
+    assert_type(google.config.issuer, str)
+    assert_type(normalized, OpaqueTokenVerifier)
+    assert_type(extended.scheme_name, str | None)
+    return cached, introspection, metadata.introspection_endpoint, metadata.userinfo_endpoint
 
 
 anonymous: Principal[User] = Principal[User].anonymous()
