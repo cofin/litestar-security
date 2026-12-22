@@ -503,6 +503,12 @@ If the issuer signs other token kinds with the same key, check the claims that
 only an access token carries in the identity resolver before returning a
 principal.
 
+To combine signed JWT ``BearerTokenSlot`` entries with opaque OAuth 2.0 access
+tokens (such as Google ``tokeninfo`` or :rfc:`7662` introspection) in the same
+``CompositeBearerConfig``, add one or more ``OpaqueTokenSlot`` entries. See
+:doc:`providers` for opaque verifier configuration, prefix routing, and
+bounded caching.
+
 Stale keys fail closed by default
 ---------------------------------
 

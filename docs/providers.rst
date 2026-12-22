@@ -8,8 +8,9 @@ Choose the provider that matches where identity is established:
 * Google IAP verifies the assertion added by the IAP proxy for one exact
   audience.
 * API keys authenticate service clients from a digest-only application store.
-* Workload JWTs authenticate non-user services through a pinned issuer,
-  audience, and JWKS endpoint.
+* Workload JWTs and opaque OAuth 2.0 bearer tokens authenticate callers
+  through pinned issuers, audiences, JWKS endpoints, RFC 7662 introspection,
+  or Google ``tokeninfo``.
 
 Adding a provider makes its authentication mechanism available. Route policy
 decides where it is accepted, and an application ``authorization_resolver``
@@ -529,9 +530,166 @@ When ``accept_authorization_bearer=True`` is combined with
 ``CompositeBearerConfig``, ``ServiceTokenConfig``, or ``LocalAuth`` Bearer
 tokens in the same ``SecurityConfig``, ``litestar-security`` automatically
 routes ``Authorization: Bearer <prefix>_...`` credentials to the API key slot
-while non-prefixed Bearer tokens continue through the JWT slot, and projects
-both the header ``APIKey`` scheme and ``APIKeyBearer`` HTTP Bearer scheme into
-OpenAPI.
+while non-prefixed Bearer tokens continue through the JWT or opaque slot, and
+projects both the header ``APIKey`` scheme and ``APIKeyBearer`` HTTP Bearer
+scheme into OpenAPI. Startup validation rejects any prefix overlap between an
+API key prefix and an ``OpaqueTokenSlot``.
+
+Opaque OAuth 2.0 access tokens
+------------------------------
+
+Some OAuth 2.0 providers, including Google and RFC 7662 authorization servers,
+issue opaque bearer access tokens instead of self-contained JWTs. Use
+:class:`~litestar_security.providers.jwt.OpaqueTokenSlot` inside
+:class:`~litestar_security.providers.jwt.CompositeBearerConfig` to accept
+opaque tokens on their own or alongside signed JWT slots and prefixed API keys.
+
+Google access tokens
+~~~~~~~~~~~~~~~~~~~~
+
+Use :class:`~litestar_security.providers.oauth.GoogleTokenInfoVerifier` with
+:class:`~litestar_security.providers.oauth.CachedOpaqueTokenVerifier` to
+verify Google OAuth 2.0 access tokens through
+``oauth2.googleapis.com/tokeninfo`` over ``POST`` with an ``Authorization``
+header (never in the URL query string):
+
+.. code-block:: python
+
+   from datetime import timedelta
+
+   from litestar_security import Principal, SecurityConfig
+   from litestar_security.providers.jwt import (
+       BearerSlotSelector,
+       BearerTokenSlot,
+       CompositeBearerConfig,
+       OpaqueTokenClaims,
+       OpaqueTokenSlot,
+   )
+   from litestar_security.providers.oauth import (
+       CachedOpaqueTokenVerifier,
+       GOOGLE_USERINFO_ENDPOINT,
+       GoogleTokenInfoVerifier,
+       OpaqueTokenCachePolicy,
+   )
+
+
+   class OpaqueUserResolver:
+       async def resolve(self, claims: OpaqueTokenClaims) -> Principal[dict[str, str]]:
+           account_key = f"{claims.issuer}:{claims.subject}"
+           return Principal(
+               id=account_key,
+               display_name=claims.email if claims.email_verified else account_key,
+               user={"id": account_key},
+           )
+
+
+   google_verifier = CachedOpaqueTokenVerifier(
+       GoogleTokenInfoVerifier(
+           audiences="1234567890-app.apps.googleusercontent.com",
+           required_scopes=frozenset({"openid", "https://www.googleapis.com/auth/userinfo.email"}),
+           userinfo_endpoint=GOOGLE_USERINFO_ENDPOINT,
+       ),
+       policy=OpaqueTokenCachePolicy(ttl=timedelta(seconds=60), maximum_entries=1_024),
+   )
+
+   slot, mechanism = CompositeBearerConfig(
+       mechanism_name="bearer",
+       slots=(
+           BearerTokenSlot(
+               name="local-jwt",
+               selector=BearerSlotSelector(
+                   issuers=frozenset({jwt_validation.issuer}),
+                   audiences=jwt_validation.audiences,
+               ),
+               verifier=jwt_verifier,
+           ),
+           OpaqueTokenSlot(
+               name="google-oauth",
+               verifier=google_verifier,
+               prefixes=("ya29.",),
+           ),
+       ),
+   ).build(jwt_resolver, opaque_resolver=OpaqueUserResolver())
+
+   security = SecurityConfig(slots=(slot,), mechanisms=(mechanism,))
+
+When a composite bearer mechanism contains any ``OpaqueTokenSlot``, OpenAPI
+omits ``bearerFormat: "JWT"`` on the HTTP bearer scheme and ``SecurityPlugin``
+closes any verifier exposing ``aclose()`` during application shutdown.
+
+RFC 7662 token introspection
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For authorization servers that expose an :rfc:`7662` introspection endpoint,
+use :class:`~litestar_security.providers.oauth.OAuthIntrospectionVerifier`
+with :class:`~litestar_security.providers.jwt.OpaqueTokenValidationConfig`.
+:class:`~litestar_security.providers.oidc.OIDCDiscoveryClient` also parses
+optional ``introspection_endpoint`` and ``userinfo_endpoint`` URLs onto
+:class:`~litestar_security.providers.oidc.OIDCMetadata` under the same HTTPS
+and origin-pinning rules as other OAuth endpoints:
+
+.. code-block:: python
+
+   from litestar_security.providers.jwt import OpaqueTokenValidationConfig
+   from litestar_security.providers.oauth import (
+       CachedOpaqueTokenVerifier,
+       OAuthClientAuth,
+       OAuthIntrospectionVerifier,
+       SecretStr,
+   )
+
+
+   introspection_verifier = CachedOpaqueTokenVerifier(
+       OAuthIntrospectionVerifier(
+           OpaqueTokenValidationConfig(
+               issuer=metadata.issuer,
+               audiences=frozenset({"orders-api"}),
+               required_scopes=frozenset({"orders:read"}),
+           ),
+           introspection_endpoint=metadata.introspection_endpoint,
+           userinfo_endpoint=metadata.userinfo_endpoint,
+           client_id="orders-resource-server",
+           client_secret=SecretStr(application_secret_store.get_str("oauth/introspection-secret")),
+           client_auth=OAuthClientAuth.CLIENT_SECRET_BASIC,
+       )
+   )
+
+``OAuthIntrospectionVerifier`` supports ``CLIENT_SECRET_BASIC`` (with
+:rfc:`6749` form-encoded credentials), ``CLIENT_SECRET_POST``, and a separate
+resource-server ``bearer_token``. Both ``client_secret`` and ``bearer_token``
+accept a ``SecretStr`` or a synchronous factory callable.
+
+Optional ``userinfo_endpoint`` enrichment runs only after primary
+introspection or ``tokeninfo`` checks succeed (active state, audience or
+client ID, expiry, and scopes), expects a JSON response, and fails closed if
+``userinfo`` returns a conflicting ``sub``.
+
+Routing, caching, and resolver rules
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **JOSE isolation**: Valid 3-segment JWS tokens route strictly to
+  ``BearerTokenSlot``. Malformed JWS tokens and 5-segment JWE tokens whose
+  first segment decodes to a JOSE header fail locally with ``401`` and never
+  trigger outbound calls to an ``OpaqueTokenSlot``.
+* **Prefix routing**: Multiple ``OpaqueTokenSlot`` entries must have
+  non-overlapping ``prefixes``, and at most one slot may act as a catch-all
+  with ``prefixes=()``. ``APIKeyConfig(accept_authorization_bearer=True)``
+  cannot overlap any opaque slot prefix.
+* **Identity keys and audiences**: Key application records on
+  ``(claims.issuer, claims.subject)`` rather than bare ``claims.email``, and
+  check ``claims.email_verified`` before using an email address. Pin exact
+  OAuth client IDs in ``audiences`` or ``client_ids``. Avoid accepting shared
+  CLI client IDs (such as the Google Cloud CLI client ID) unless paired with
+  strict ``required_scopes`` and downstream authorization checks.
+* **Revocation window**: ``CachedOpaqueTokenVerifier`` keys entries by the
+  SHA-256 digest of the token (never storing raw bearer strings), caches only
+  ``Authenticated`` outcomes, coalesces concurrent identical lookups, and
+  caps each entry at ``min(policy.ttl, expires_at - now)`` (maximum 5 minutes).
+  Revoked tokens remain accepted until the cached entry expires unless your
+  application calls ``invalidate(token)`` or ``clear()``.
+* **Maximum lifetime**: Setting ``OpaqueTokenValidationConfig.maximum_lifetime``
+  rejects responses that omit ``iat``. Google ``tokeninfo`` commonly omits
+  ``iat``, so leave ``maximum_lifetime=None`` unless your issuer returns it.
 
 Tenant authorization
 --------------------
