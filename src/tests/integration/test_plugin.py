@@ -138,6 +138,8 @@ from litestar_security.providers.jwt import (
     JWTValidationConfig,
     LocalJWKSConfig,
     LocalKeyRing,
+    OpaqueTokenClaims,
+    OpaqueTokenSlot,
     PyJWTVerifier,
     SigningKey,
     VerificationKey,
@@ -5055,3 +5057,127 @@ def test_generated_handlers_carry_the_wire_dto_and_document_what_they_send() -> 
     sessions = handlers["list_sessions/sessions"]
     assert sessions.return_dto is not Empty
     assert sessions.dto is Empty
+
+
+def test_plugin_bearer_lifespan_closes_opaque_verifier_and_wraps_shutdown_errors() -> None:
+    class _ClosingOpaque:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.closed = 0
+            self.fail = fail
+
+        async def verify(self, token: str, *, now: datetime) -> InvalidCredentials:
+            del token, now
+            return InvalidCredentials()
+
+        async def aclose(self) -> None:
+            self.closed += 1
+            if self.fail:
+                msg = "opaque shutdown failure"
+                raise RuntimeError(msg)
+
+    class _Resolver:
+        async def resolve(self, claims: OpaqueTokenClaims) -> Principal[object]:
+            return Principal(id=claims.subject or "anon")
+
+    @get("/ping", auth=public())
+    async def ping() -> dict[str, str]:
+        return {"status": "ok"}
+
+    ok_verifier = _ClosingOpaque()
+    ok_slot, ok_mechanism = CompositeBearerConfig(
+        mechanism_name="bearer", slots=(OpaqueTokenSlot(name="ok", verifier=ok_verifier),)
+    ).build(opaque_resolver=_Resolver())
+    app = Litestar(
+        route_handlers=[ping],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(slots=(ok_slot,), mechanisms=(ok_mechanism,)))],
+    )
+    with TestClient(app) as client:
+        assert client.get("/ping").status_code == HTTP_200_OK
+    assert ok_verifier.closed == 1
+
+    failing_verifier = _ClosingOpaque(fail=True)
+    fail_slot, fail_mechanism = CompositeBearerConfig(
+        mechanism_name="bearer", slots=(OpaqueTokenSlot(name="fail", verifier=failing_verifier),)
+    ).build(opaque_resolver=_Resolver())
+    failing_app = Litestar(
+        route_handlers=[ping],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(slots=(fail_slot,), mechanisms=(fail_mechanism,)))],
+    )
+    with (
+        pytest.RaisesGroup(
+            ImproperlyConfiguredException,
+            flatten_subgroups=True,
+            check=lambda error: "Bearer verifier shutdown failed" in repr(error),
+        ),
+        TestClient(failing_app),
+    ):
+        pass
+    assert failing_verifier.closed == 1
+
+
+def test_local_auth_tokens_extends_opaque_only_composite_bearer(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    signing_key, _ = jwt_key_material["EdDSA"]
+    backend = InMemorySecurityBackend()
+    key_ring = LocalKeyRing(
+        issuer="https://local.example",
+        active_signing_key=SigningKey(key_id="k1", algorithm="EdDSA", private_key=signing_key),
+    )
+    local_audience = "local-api"
+    local_auth = LocalAuth.tokens(
+        accounts=backend.accounts,
+        key_ring=key_ring,
+        token_audience=local_audience,
+        secrets=LocalAuthSecrets(
+            purpose_tokens=PurposeTokenCodec(b"p" * 32),
+            refresh_codec=RefreshTokenCodec(b"r" * 32),
+            refresh_receipts=RefreshReceiptSealer(active_key=RefreshReceiptKey("rk1", b"s" * 32)),
+        ),
+        register_routes=False,
+    )
+
+    class _OpaqueVerifier:
+        async def verify(self, token: str, *, now: datetime) -> Authenticated[OpaqueTokenClaims] | InvalidCredentials:
+            presented = token
+            if presented.endswith(".valid"):
+                return Authenticated(
+                    claims=OpaqueTokenClaims(
+                        issuer="https://idp.example",
+                        subject="ext-1",
+                        audiences=frozenset({"api"}),
+                        client_id="c1",
+                        scopes=frozenset({"openid"}),
+                        expires_at=now + timedelta(minutes=10),
+                    ),
+                    evidence=AuthenticationEvidence(mechanism="bearer", slot="opaque", authenticated_at=now),
+                )
+            return InvalidCredentials()
+
+    class _OpaqueResolver:
+        async def resolve(self, claims: OpaqueTokenClaims) -> Principal[object]:
+            return Principal(id=f"opaque:{claims.subject}")
+
+    slot, mechanism = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(OpaqueTokenSlot(name="opaque", verifier=_OpaqueVerifier(), prefixes=("opaque.",)),),
+    ).build(opaque_resolver=_OpaqueResolver())
+
+    @get("/me", auth=required("bearer"))
+    async def me(request: Request) -> dict[str, str]:
+        return {"id": request.user.id, "slot": request.auth.evidence[0].slot}
+
+    app = Litestar(
+        route_handlers=[me],
+        openapi_config=OpenAPIConfig(title="API", version="1.0.0"),
+        plugins=[SecurityPlugin(SecurityConfig(slots=(slot,), mechanisms=(mechanism,), local_auth=local_auth))],
+    )
+    with TestClient(app) as client:
+        opaque_resp = client.get("/me", headers={"Authorization": "Bearer opaque.valid"})
+        schema = client.get("/schema/openapi.json").json()
+
+    assert opaque_resp.status_code == HTTP_200_OK
+    assert opaque_resp.json() == {"id": "opaque:ext-1", "slot": "opaque"}
+    assert "bearerFormat" not in schema["components"]["securitySchemes"]["bearer"]

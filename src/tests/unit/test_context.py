@@ -648,6 +648,9 @@ for name in accounts.__all__:
         ("litestar_security.accounts.controllers", "LOCAL_AUTH_TAGS", "litestar_security.accounts.controllers._local"),
         ("litestar_security.accounts.controllers", "build_mfa_routes", "litestar_security.accounts.controllers._mfa"),
         ("litestar_security.providers", "OAuthConfig", "litestar_security.providers.oauth"),
+        ("litestar_security.providers", "OAuthIntrospectionVerifier", "litestar_security.providers.oauth"),
+        ("litestar_security.providers", "GoogleTokenInfoVerifier", "litestar_security.providers.oauth"),
+        ("litestar_security.providers", "CachedOpaqueTokenVerifier", "litestar_security.providers.oauth"),
         ("litestar_security.providers", "OIDCMetadata", "litestar_security.providers.oidc"),
     ],
 )

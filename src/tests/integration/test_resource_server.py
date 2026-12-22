@@ -21,6 +21,7 @@ from litestar_security.authentication import (
 )
 from litestar_security.context import Principal
 from litestar_security.providers.api_key import APIKeyClaims, APIKeyConfig
+from litestar_security.providers.jwt import CompositeBearerConfig, OpaqueTokenClaims, OpaqueTokenSlot
 from litestar_security.providers.oauth import ProtectedResourceConfig, build_protected_resource_handler
 from tests.fixtures.collaborators import build_api_key_store
 
@@ -414,3 +415,37 @@ def test_api_key_bearer_scheme_controls_resource_metadata_challenge_advertisemen
         )
     else:
         assert "www-authenticate" not in response.headers
+
+
+def test_opaque_composite_bearer_advertises_resource_metadata_challenge() -> None:
+    class _RejectingOpaque:
+        async def verify(self, token: str, *, now: datetime) -> NoCredentials:
+            del token, now
+            return NoCredentials()
+
+    class _OpaqueResolver:
+        async def resolve(self, claims: OpaqueTokenClaims) -> Principal[object]:
+            return Principal(id=claims.subject or "anon")
+
+    slot, mechanism = CompositeBearerConfig(
+        mechanism_name="bearer", slots=(OpaqueTokenSlot(name="opaque", verifier=_RejectingOpaque()),)
+    ).build(opaque_resolver=_OpaqueResolver())
+
+    @get("/private")
+    async def private() -> str:  # pragma: no cover - unauthenticated request never reaches handler
+        return "private"
+
+    config = SecurityConfig[object](
+        slots=(slot,),
+        mechanisms=(mechanism,),
+        require_default=True,
+        protected_resource=ProtectedResourceConfig(resource="https://api.example.com/mcp"),
+    )
+
+    with create_test_client([private], plugins=[SecurityPlugin(config)]) as client:
+        response = client.get("/private")
+
+    assert response.status_code == HTTP_401_UNAUTHORIZED
+    assert response.headers["www-authenticate"] == (
+        'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"'
+    )

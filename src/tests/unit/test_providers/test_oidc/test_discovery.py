@@ -753,3 +753,37 @@ async def test_oidc_discovery_close_is_idempotent_and_closes_injected_transport(
     assert transport.was_closed is True
     with pytest.raises(OIDCDiscoveryError):
         await client.discover(_OIDC_ISSUER)
+
+
+async def test_oidc_discovery_parses_and_pins_introspection_and_userinfo_endpoints() -> None:
+    extra = {
+        "introspection_endpoint": "https://oauth.example/introspect",
+        "userinfo_endpoint": "https://oauth.example/userinfo",
+    }
+    client, _transport, resolver = _oidc_client(
+        lambda _request: _oidc_response(_oidc_document(**extra)),
+        policy=DiscoveryPolicy(
+            allowed_issuers=frozenset({_OIDC_ISSUER}), allowed_oauth_origins=frozenset({"https://oauth.example"})
+        ),
+        answers={"issuer.example": ("93.184.216.34",), "oauth.example": ("93.184.216.35",)},
+    )
+
+    metadata = await _discover_and_close(client)
+
+    assert metadata.introspection_endpoint == extra["introspection_endpoint"]
+    assert metadata.userinfo_endpoint == extra["userinfo_endpoint"]
+    assert ("oauth.example", 443) in resolver.calls
+
+
+@pytest.mark.parametrize(
+    ("field", "url"),
+    [
+        ("introspection_endpoint", "https://untrusted.example/introspect"),
+        ("userinfo_endpoint", "https://untrusted.example/userinfo"),
+    ],
+)
+async def test_oidc_discovery_rejects_untrusted_introspection_and_userinfo_origins(field: str, url: str) -> None:
+    client, _transport, _resolver = _oidc_client(lambda _request: _oidc_response(_oidc_document(**{field: url})))
+
+    with pytest.raises(OIDCDiscoveryError, match=f"{field} origin is not allowed"):
+        await _discover_and_close(client)

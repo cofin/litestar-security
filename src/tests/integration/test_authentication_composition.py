@@ -1,9 +1,10 @@
 """Request-level authentication composition and trust-domain isolation."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+import httpx2
 import jwt
 import pytest
 from litestar import Litestar, Request, get
@@ -28,10 +29,13 @@ from litestar_security.providers.jwt import (
     CompositeBearerConfig,
     JWTClaims,
     JWTValidationConfig,
+    OpaqueTokenClaims,
+    OpaqueTokenSlot,
     PyJWTVerifier,
     VerificationKey,
     extend_composite_bearer,
 )
+from litestar_security.providers.oauth import CachedOpaqueTokenVerifier, GoogleTokenInfoVerifier, OpaqueTokenCachePolicy
 from litestar_security.providers.oidc import ServiceTokenConfig
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier, build_api_key_store
 
@@ -444,3 +448,124 @@ async def test_api_key_authorization_bearer_coexists_with_service_token_config(
     assert api_key_response.json() == {"id": "api-key:cli-1", "mechanism": "api-key"}
     assert jwt_response.status_code == HTTP_200_OK
     assert jwt_response.json() == {"id": "user-1", "mechanism": "service-jwt"}
+
+
+class _OpaqueResolver:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def resolve(self, claims: OpaqueTokenClaims) -> Principal[object]:
+        subject = claims.subject or "unknown"
+        self.calls.append(subject)
+        return Principal(id=f"opaque:{subject}", display_name=claims.email or subject)
+
+
+async def test_mixed_jwt_google_opaque_and_api_key_bearers_compose_and_close_on_shutdown(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    signing_key, verification_key = jwt_key_material["RS256"]
+    issuer, audience = _PROFILES["external"]
+    jwt_verifier = _RecordingVerifier(
+        PyJWTVerifier(
+            config=JWTValidationConfig(issuer=issuer, audiences=frozenset({audience}), algorithms=frozenset({"RS256"})),
+            key=verification_key,
+            require_key_id=True,
+        )
+    )
+    google_calls = 0
+
+    async def _resolve_public(_host: str, _port: int) -> Sequence[str]:
+        return ("93.184.216.34",)
+
+    def google_handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal google_calls
+        google_calls += 1
+        if request.headers.get("authorization") == "Bearer gtok.valid-user":
+            return httpx2.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "aud": "1234.apps.googleusercontent.com",
+                    "azp": "1234.apps.googleusercontent.com",
+                    "sub": "google-sub-1",
+                    "scope": "openid https://www.googleapis.com/auth/userinfo.email",
+                    "exp": str(int((_NOW + timedelta(minutes=30)).timestamp())),
+                    "email": "ada@example.com",
+                    "email_verified": "true",
+                },
+                request=request,
+            )
+        return httpx2.Response(
+            400, headers={"content-type": "application/json"}, json={"error": "invalid_token"}, request=request
+        )
+
+    google_inner = GoogleTokenInfoVerifier(
+        audiences="1234.apps.googleusercontent.com",
+        transport=httpx2.MockTransport(google_handler),
+        resolver=_resolve_public,
+    )
+    google_cached = CachedOpaqueTokenVerifier(google_inner, policy=OpaqueTokenCachePolicy(ttl=timedelta(seconds=60)))
+    jwt_resolver = _Resolver("jwt")
+    opaque_resolver = _OpaqueResolver()
+    bearer_slot, bearer_mechanism = CompositeBearerConfig(
+        mechanism_name="bearer",
+        slots=(
+            BearerTokenSlot(
+                name="external-jwt",
+                selector=BearerSlotSelector(issuers=frozenset({issuer}), audiences=frozenset({audience})),
+                verifier=jwt_verifier,
+            ),
+            OpaqueTokenSlot(name="google-opaque", verifier=google_cached, prefixes=("gtok.",)),
+        ),
+    ).build(jwt_resolver, opaque_resolver=opaque_resolver, clock=lambda: _NOW)
+
+    api_key_store = build_api_key_store()
+    api_key_slot, api_key_mechanism, api_key_service = APIKeyConfig(
+        store=api_key_store, pepper=b"p" * 32, accept_authorization_bearer=True
+    ).build(_APIKeyResolver(), clock=lambda: _NOW)
+    issued = await api_key_service.issue(subject_id="machine-9")
+
+    @get("/items", auth=any_of("api-key", "bearer"))
+    async def items(request: Request) -> dict[str, object]:
+        return {
+            "id": request.user.id,
+            "mechanism": request.auth.evidence[0].mechanism,
+            "slot": request.auth.evidence[0].slot,
+        }
+
+    app = Litestar(
+        route_handlers=[items],
+        openapi_config=OpenAPIConfig(title="API", version="1.0.0"),
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(slots=(api_key_slot, bearer_slot), mechanisms=(api_key_mechanism, bearer_mechanism))
+            )
+        ],
+    )
+    jwt_token = _token(signing_key, issuer, audience)
+    unknown_jwt = _token(signing_key, "https://untrusted.example", audience)
+
+    with TestClient(app) as client:
+        jwt_resp = client.get("/items", headers={"Authorization": f"Bearer {jwt_token}"})
+        opaque_resp_1 = client.get("/items", headers={"Authorization": "Bearer gtok.valid-user"})
+        opaque_resp_2 = client.get("/items", headers={"Authorization": "Bearer gtok.valid-user"})
+        api_key_resp = client.get("/items", headers={"Authorization": f"Bearer {issued.value}"})
+        unknown_jwt_resp = client.get("/items", headers={"Authorization": f"Bearer {unknown_jwt}"})
+        bad_opaque_resp = client.get("/items", headers={"Authorization": "Bearer gtok.revoked"})
+        schema = client.get("/schema/openapi.json").json()
+
+    assert jwt_resp.status_code == HTTP_200_OK
+    assert jwt_resp.json() == {"id": "jwt:user-1", "mechanism": "bearer", "slot": "external-jwt"}
+    assert opaque_resp_1.status_code == HTTP_200_OK
+    assert opaque_resp_1.json() == {"id": "opaque:google-sub-1", "mechanism": "bearer", "slot": "google-opaque"}
+    assert opaque_resp_2.status_code == HTTP_200_OK
+    assert api_key_resp.status_code == HTTP_200_OK
+    assert api_key_resp.json() == {"id": "api-key:machine-9", "mechanism": "api-key", "slot": "api-key"}
+    assert unknown_jwt_resp.status_code == HTTP_401_UNAUTHORIZED
+    assert bad_opaque_resp.status_code == HTTP_401_UNAUTHORIZED
+    assert google_calls == 2
+    assert google_cached.closed is True
+    assert google_inner.closed is True
+    bearer_scheme = schema["components"]["securitySchemes"]["bearer"]
+    assert bearer_scheme["scheme"] == "bearer"
+    assert "bearerFormat" not in bearer_scheme
