@@ -21,11 +21,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "anyio>=4.10",
-  "cryptography>=44",
   "httpx2>=2.14.0",
   "litestar>=2.25.0",
-  "msgspec>=0.19",
   "PyJWT[crypto]>=2.13",
   "typing-extensions>=4.12",
 ]

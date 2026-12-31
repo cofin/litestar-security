@@ -352,6 +352,7 @@ class RouteCompiler(Generic[UserT]):
     converts_to_problem_details: bool = False
     raised_error_schema: RaisedErrorSchema | None = None
     schemes: OpenAPISchemeSet | None = field(default=None, repr=False)
+    route_config_type: type[Any] | None = field(default=None, repr=False)
     _policy_compiler: PolicyCompiler[UserT] = field(init=False, repr=False)
     _exclude_pattern: Pattern[str] | None = field(init=False, repr=False)
     _reported_exclusions: tuple[tuple[str, Pattern[str]], ...] = field(init=False, repr=False)
@@ -361,6 +362,7 @@ class RouteCompiler(Generic[UserT]):
         init=False, repr=False, default_factory=dict[BaseRouteHandler, SecurityRuntimePlan]
     )
     _openapi_router_opt: Mapping[str, object] | None = field(init=False, default=None, repr=False)
+    _openapi_router_config: Any = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Create the policy compiler, exclusion patterns, and OpenAPI scheme set."""
@@ -405,6 +407,7 @@ class RouteCompiler(Generic[UserT]):
             self._openapi_router_opt = (
                 dict(cast("Mapping[str, object]", router_opt)) if isinstance(router_opt, Mapping) else None
             )
+            self._openapi_router_config = self._layer_route_config(openapi_router)
             prepared_router = prepare_route_entry(
                 openapi_router, prefix="", ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
             )
@@ -829,85 +832,175 @@ class RouteCompiler(Generic[UserT]):
             return self._resolve_flat_opt_policy(path, scope_type, route_handler)
         return self._resolve_layered_opt_policy(path, scope_type, route_handler, layers)
 
+    def _layer_route_config(self, layer: object) -> Any:  # noqa: ANN401 - dynamic SecurityRouteConfig instance
+        if self.route_config_type is None:
+            return None
+        configs = layer_attr(layer, "plugin_configs")
+        if not isinstance(configs, Sequence) or isinstance(configs, (str, bytes)):
+            return None
+        matched: list[Any] = [
+            item for item in cast("Sequence[object]", configs) if isinstance(item, self.route_config_type)
+        ]
+        if not matched:
+            return None
+        merged: Any = matched[0]
+        for item in matched[1:]:
+            merged = item.merge(merged)
+        return merged
+
+    @staticmethod
+    def _policy_from_route_config(cfg: object) -> AuthenticationPolicy | None:
+        if cfg is None:
+            return None
+        if getattr(cfg, "exclude_from_auth", None) is True:
+            return exclude()
+        auth = getattr(cfg, "auth", None)
+        return cast("AuthenticationPolicy", auth) if auth is not None else None
+
+    def _validate_layer_sources(
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: BaseRouteHandler,
+        opt_state: tuple[AuthenticationPolicy | None, bool | None],
+        cfg: object,
+    ) -> tuple[AuthenticationPolicy | None, bool | None]:
+        opt_policy, opt_excluded = opt_state
+        cfg_policy = cast("AuthenticationPolicy | None", getattr(cfg, "auth", None)) if cfg is not None else None
+        cfg_excluded = cast("bool | None", getattr(cfg, "exclude_from_auth", None)) if cfg is not None else None
+        if opt_policy is not None and cfg_policy is not None:
+            self._raise_handler_error(
+                path, scope_type, route_handler, "Route declares auth in both opt and SecurityRouteConfig"
+            )
+        if (opt_excluded is True or cfg_excluded is True) and (opt_policy is not None or cfg_policy is not None):
+            self._raise_handler_error(path, scope_type, route_handler, "Route declares both auth and exclude_from_auth")
+        if opt_excluded is not None and cfg_excluded is not None and opt_excluded != cfg_excluded:
+            self._raise_handler_error(
+                path,
+                scope_type,
+                route_handler,
+                "Route declares conflicting exclude_from_auth in opt and SecurityRouteConfig",
+            )
+        return (cfg_policy if cfg_policy is not None else opt_policy, cfg_excluded)
+
     def _resolve_flat_opt_policy(
         self, path: str, scope_type: str, route_handler: BaseRouteHandler
     ) -> AuthenticationPolicy | None:
-        excluded = bool(route_handler.opt.get(self.exclude_opt_key))
+        cfg = self._layer_route_config(route_handler)
+        opt_excluded = (
+            bool(route_handler.opt[self.exclude_opt_key]) if self.exclude_opt_key in route_handler.opt else None
+        )
         handler_policy = self._policy_from_opt(path, scope_type, route_handler, route_handler.opt)
-        if excluded and handler_policy is not None:
-            self._raise_handler_error(path, scope_type, route_handler, "Route declares both auth and exclude_from_auth")
+        effective_policy, cfg_excluded = self._validate_layer_sources(
+            path, scope_type, route_handler, (handler_policy, opt_excluded), cfg
+        )
+        if cfg_excluded is True:
+            return exclude()
+        if effective_policy is not None:
+            return effective_policy
+        if cfg_excluded is False:
+            return None
+        return exclude() if opt_excluded else None
+
+    def _collect_owner_policies(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...]
+    ) -> tuple[dict[str, object], list[tuple[AuthenticationPolicy | None, bool | None, bool]]]:
+        merged_opt: dict[str, object] = {}
+        owners: list[tuple[AuthenticationPolicy | None, bool | None, bool]] = []
+        for layer in layers[:-1]:
+            layer_opt = layer_attr(layer, "opt")
+            opt_map: Mapping[str, object] = (
+                cast("Mapping[str, object]", layer_opt) if isinstance(layer_opt, Mapping) else {}
+            )
+            if opt_map:
+                merged_opt.update(opt_map)
+            opt_excluded = bool(opt_map[self.exclude_opt_key]) if self.exclude_opt_key in opt_map else None
+            opt_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
+            cfg = self._layer_route_config(layer)
+            layer_policy, cfg_excluded = self._validate_layer_sources(
+                path, scope_type, route_handler, (opt_policy, opt_excluded), cfg
+            )
+            layer_excluded = cfg_excluded if cfg_excluded is not None else opt_excluded
+            owners.append((layer_policy, layer_excluded, cfg_excluded is not None))
+        return merged_opt, owners
+
+    @staticmethod
+    def _resolve_owner_fallback(
+        owners: Sequence[tuple[AuthenticationPolicy | None, bool | None, bool]],
+        *,
+        excluded: bool,
+        handler_policy: AuthenticationPolicy | None,
+    ) -> AuthenticationPolicy | None:
+        for owner_policy, owner_excluded, from_cfg in reversed(owners):
+            if owner_policy is not None:
+                return owner_policy
+            if owner_excluded is False:
+                return None
+            if owner_excluded is True and (from_cfg or excluded):
+                return exclude()
         return exclude() if excluded else handler_policy
 
     def _resolve_layered_opt_policy(
         self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...]
     ) -> AuthenticationPolicy | None:
-        merged_opt: dict[str, object] = {}
-        owners: list[tuple[AuthenticationPolicy | None, bool]] = []
-        for layer in layers[:-1]:
-            layer_opt = layer_attr(layer, "opt")
-            if not isinstance(layer_opt, Mapping):
-                continue
-            opt_map = cast("Mapping[str, object]", layer_opt)
-            merged_opt.update(opt_map)
-            layer_excluded = bool(opt_map.get(self.exclude_opt_key))
-            layer_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
-            if layer_excluded and layer_policy is not None:
-                self._raise_handler_error(
-                    path, scope_type, route_handler, "Route declares both auth and exclude_from_auth"
-                )
-            owners.append((layer_policy, layer_excluded))
-
+        merged_opt, owners = self._collect_owner_policies(path, scope_type, route_handler, layers)
         merged_opt.update(route_handler.opt)
         excluded = bool(merged_opt.get(self.exclude_opt_key))
+        handler_cfg = self._layer_route_config(route_handler)
         handler_policy = self._policy_from_opt(path, scope_type, route_handler, route_handler.opt)
         handler_declared_exclude = bool(route_handler.opt.get(self.exclude_opt_key)) and not any(
-            owner_excluded for _, owner_excluded in owners
+            owner_excluded is True for _, owner_excluded, _ in owners
         )
         handler_declared_policy = handler_policy is not None and all(
-            owner_policy is not handler_policy for owner_policy, _ in owners
+            owner_policy is not handler_policy for owner_policy, _, _ in owners
         )
-        if handler_declared_exclude and handler_declared_policy:
-            self._raise_handler_error(path, scope_type, route_handler, "Route declares both auth and exclude_from_auth")
+        effective_handler_policy, cfg_excluded = self._validate_layer_sources(
+            path,
+            scope_type,
+            route_handler,
+            (handler_policy if handler_declared_policy else None, True if handler_declared_exclude else None),
+            handler_cfg,
+        )
+        if handler_declared_exclude or cfg_excluded is True:
+            return exclude()
+        if effective_handler_policy is not None:
+            return effective_handler_policy
+        if cfg_excluded is False:
+            return None
+        return self._resolve_owner_fallback(owners, excluded=excluded, handler_policy=handler_policy)
 
-        resolved: AuthenticationPolicy | None = None
-        if handler_declared_exclude:
-            resolved = exclude()
-        elif handler_declared_policy:
-            resolved = handler_policy
-        else:
-            for owner_policy, owner_excluded in reversed(owners):
-                if owner_policy is not None:
-                    resolved = owner_policy
-                    break
-                if owner_excluded and excluded:
-                    resolved = exclude()
-                    break
-            else:
-                resolved = exclude() if excluded else handler_policy
-        return resolved
+    def _policy_from_openapi_layer(
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: HTTPRouteHandler,
+        opt_map: Mapping[str, object] | None,
+        cfg: object,
+    ) -> AuthenticationPolicy | None:
+        policy = self._policy_from_route_config(cfg)
+        if policy is not None or opt_map is None:
+            return policy
+        opt_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
+        if opt_policy is not None:
+            return opt_policy
+        return exclude() if opt_map.get(self.exclude_opt_key) else None
 
     def _nearest_non_application_policy(
         self, path: str, scope_type: str, route_handler: HTTPRouteHandler, layers: tuple[object, ...] | None
     ) -> AuthenticationPolicy | None:
         """Resolve the policy an owning layer declares for a Litestar OpenAPI handler."""
-        if layers is not None:
-            for layer in reversed(layers[1:-1]):
-                layer_opt = layer_attr(layer, "opt")
-                if not isinstance(layer_opt, Mapping):
-                    continue  # pragma: no cover - Litestar ownership layers expose opt as mappings
-                opt_map = cast("Mapping[str, object]", layer_opt)
-                policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
-                if policy is not None:
-                    return policy
-                if opt_map.get(self.exclude_opt_key):
-                    return exclude()
-            return None
-        if self._openapi_router_opt is not None:
-            policy = self._policy_from_opt(path, scope_type, route_handler, self._openapi_router_opt)
+        if layers is None:
+            return self._policy_from_openapi_layer(
+                path, scope_type, route_handler, self._openapi_router_opt, self._openapi_router_config
+            )
+        for layer in reversed(layers[1:-1]):
+            layer_opt = layer_attr(layer, "opt")
+            opt_map = cast("Mapping[str, object]", layer_opt) if isinstance(layer_opt, Mapping) else None
+            policy = self._policy_from_openapi_layer(
+                path, scope_type, route_handler, opt_map, self._layer_route_config(layer)
+            )
             if policy is not None:
                 return policy
-            if self._openapi_router_opt.get(self.exclude_opt_key):
-                return exclude()
         return None
 
     def _policy_from_opt(
@@ -926,20 +1019,30 @@ class RouteCompiler(Generic[UserT]):
         if layers is not None:
             for layer in layers[:-1]:
                 layer_opt = layer_attr(layer, "opt")
-                if isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt:
+                layer_cfg = self._layer_route_config(layer)
+                if (isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt) or (
+                    layer_cfg is not None and layer_cfg.csrf_required is not None
+                ):
                     self._raise_handler_error(
                         path,
                         scope_type,
                         route_handler,
                         "csrf_required is supported only on individual HTTP route handlers",
                     )
-        if CSRF_REQUIRED_OPT_KEY not in route_handler.opt:
-            return None
-        if route_handler.opt[CSRF_REQUIRED_OPT_KEY] is not True:
+        handler_cfg = self._layer_route_config(route_handler)
+        if handler_cfg is not None and handler_cfg.has_outer_csrf:
             self._raise_handler_error(
-                path, scope_type, route_handler, "csrf_required must be exactly True when present"
+                path, scope_type, route_handler, "csrf_required is supported only on individual HTTP route handlers"
             )
-        return True
+        if CSRF_REQUIRED_OPT_KEY in route_handler.opt:
+            if route_handler.opt[CSRF_REQUIRED_OPT_KEY] is not True:
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "csrf_required must be exactly True when present"
+                )
+            return True
+        if handler_cfg is not None and handler_cfg.csrf_required is True:
+            return True
+        return None
 
     def _reject_csrf_metadata(
         self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...] | None
@@ -947,7 +1050,10 @@ class RouteCompiler(Generic[UserT]):
         check_layers = layers if layers is not None else (route_handler,)
         for layer in check_layers:
             layer_opt = layer_attr(layer, "opt")
-            if isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt:
+            layer_cfg = self._layer_route_config(layer)
+            if (isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt) or (
+                layer_cfg is not None and (layer_cfg.csrf_required is not None or layer_cfg.has_outer_csrf)
+            ):
                 self._raise_handler_error(
                     path, scope_type, route_handler, "csrf_required is supported only on HTTP routes"
                 )

@@ -67,11 +67,13 @@ from litestar_security import (
     SecureController,
     SecurityConfig,
     SecurityPlugin,
+    SecurityRouteConfig,
     __version__,
     csp_nonce,
 )
 from litestar_security._cli import register, security_group
 from litestar_security._compat import (
+    HAS_CONFIGURABLE_PLUGIN,
     HAS_OWNERSHIP_LAYERS,
     HAS_PROVIDER,
     HAS_TYPE_DEPENDENCY,
@@ -5280,3 +5282,112 @@ def test_local_auth_tokens_extends_opaque_only_composite_bearer(
     assert opaque_resp.status_code == HTTP_200_OK
     assert opaque_resp.json() == {"id": "opaque:ext-1", "slot": "opaque"}
     assert "bearerFormat" not in schema["components"]["securitySchemes"]["bearer"]
+
+
+@pytest.mark.skipif(not HAS_CONFIGURABLE_PLUGIN, reason="Litestar 3 ConfigurablePlugin / PluginConfig only")
+def test_configurable_plugin_route_configs_resolve_across_layers() -> None:
+    """Verify native Litestar 3 plugin_configs layer merging and CSRF enforcement."""
+    get_v3 = cast("Any", get)
+    post_v3 = cast("Any", post)
+    router_v3 = cast("Any", Router)
+
+    @get_v3("/open", plugin_configs=[SecurityRouteConfig(auth=public())])
+    async def open_route() -> dict[str, str]:
+        return {"status": "open"}
+
+    @get("/inherit")
+    async def inherited() -> dict[str, str]:
+        return {"status": "excluded"}
+
+    @get_v3("/reauth", plugin_configs=[SecurityRouteConfig(auth=required("a"))])
+    async def reauth() -> dict[str, str]:
+        return {"status": "reauth"}
+
+    @get_v3("/opt-in", plugin_configs=[SecurityRouteConfig(exclude_from_auth=False)])
+    async def opt_in() -> dict[str, str]:
+        return {"status": "opt-in"}
+
+    @post_v3("/csrf-forced", plugin_configs=[SecurityRouteConfig(csrf_required=True)])
+    async def csrf_forced() -> dict[str, str]:
+        return {"status": "csrf"}
+
+    class _ConfiguredController(Controller):
+        path = "/ctrl"
+        plugin_configs = (SecurityRouteConfig(auth=public()),)
+
+        @get("/public")
+        async def ctrl_public(self) -> dict[str, str]:
+            return {"status": "ctrl"}
+
+        @get_v3("/locked", plugin_configs=[SecurityRouteConfig(auth=required("a"))])
+        async def ctrl_locked(self) -> dict[str, str]:
+            return {"status": "locked"}
+
+    excluded_router = router_v3(
+        path="/excluded",
+        route_handlers=[inherited, reauth, opt_in],
+        plugin_configs=[SecurityRouteConfig(exclude_from_auth=True)],
+    )
+    app = Litestar(
+        route_handlers=[open_route, excluded_router, csrf_forced, _ConfiguredController],
+        csrf_config=CSRFConfig(secret=token_hex()),
+        openapi_config=None,
+        plugins=[SecurityPlugin(_compiler_config(names=("a",)))],
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/open").status_code == HTTP_200_OK
+        assert client.get("/excluded/inherit").status_code == HTTP_200_OK
+        assert client.get("/excluded/reauth").status_code == 401
+        assert client.get("/excluded/reauth", headers={"x-auth-a": "valid"}).status_code == HTTP_200_OK
+        assert client.get("/excluded/opt-in").status_code == 401
+        assert client.get("/excluded/opt-in", headers={"x-auth-a": "valid"}).status_code == HTTP_200_OK
+        assert client.get("/ctrl/public").status_code == HTTP_200_OK
+        assert client.get("/ctrl/locked").status_code == 401
+        assert client.get("/ctrl/locked", headers={"x-auth-a": "valid"}).status_code == HTTP_200_OK
+        assert client.post("/csrf-forced", headers={"x-auth-a": "valid"}).status_code == 403
+
+
+@pytest.mark.skipif(not HAS_CONFIGURABLE_PLUGIN, reason="Litestar 3 ConfigurablePlugin / PluginConfig only")
+def test_configurable_plugin_route_configs_reject_invalid_wiring() -> None:
+    """Verify native Litestar 3 plugin_configs enforce missing-plugin, CSRF scope, and opt conflict errors."""
+    get_v3 = cast("Any", get)
+    websocket_v3 = cast("Any", websocket)
+    router_v3 = cast("Any", Router)
+    config = _compiler_config(names=("a",))
+
+    @get_v3("/open", plugin_configs=[SecurityRouteConfig(auth=public())])
+    async def open_route() -> dict[str, str]:
+        return {"status": "open"}
+
+    with pytest.raises(ImproperlyConfiguredException, match="no plugin of the class SecurityPlugin"):
+        Litestar(route_handlers=[open_route], openapi_config=None)
+
+    @post("/bad-outer-csrf")
+    async def bad_outer_csrf() -> None:
+        return None
+
+    bad_router = router_v3(
+        path="/bad", route_handlers=[bad_outer_csrf], plugin_configs=[SecurityRouteConfig(csrf_required=True)]
+    )
+    with pytest.raises(ImproperlyConfiguredException, match="individual HTTP route handlers"):
+        Litestar(
+            route_handlers=[bad_router],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin(config)],
+        )
+
+    @get_v3("/conflict", auth=public(), plugin_configs=[SecurityRouteConfig(auth=required("a"))])
+    async def conflict_route() -> None:
+        return None
+
+    with pytest.raises(ImproperlyConfiguredException, match="both opt and SecurityRouteConfig"):
+        Litestar(route_handlers=[conflict_route], openapi_config=None, plugins=[SecurityPlugin(config)])
+
+    @websocket_v3("/ws-csrf", plugin_configs=[SecurityRouteConfig(csrf_required=True)])
+    async def ws_csrf(socket: WebSocket) -> None:
+        await socket.accept()
+
+    with pytest.raises(ImproperlyConfiguredException, match="supported only on HTTP routes"):
+        Litestar(route_handlers=[ws_csrf], openapi_config=None, plugins=[SecurityPlugin(config)])

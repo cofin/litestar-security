@@ -1,5 +1,6 @@
 """CLI commands for Litestar Security."""
 
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar.routes import HTTPRoute
@@ -11,15 +12,24 @@ from litestar_security._typing import MissingDependencyError
 from litestar_security.authentication import is_generated_options_handler
 from litestar_security.guards import AuthorizationPredicate
 
-try:
-    import click
-except ImportError as exc:  # pragma: no cover - verified by isolated missing-click test
-    package = "click"
-    raise MissingDependencyError(package) from exc
+
+def _load_click() -> Any:  # noqa: ANN401 - returns rich_click or click module dynamically
+    """Load ``rich_click`` when installed, falling back to plain ``click``."""
+    try:
+        return import_module("rich_click")
+    except ImportError:
+        pass
+    try:
+        return import_module("click")
+    except ImportError as exc:
+        package = "click"
+        raise MissingDependencyError(package) from exc
+
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import click
     from click import Group
     from litestar import Litestar
     from litestar.handlers.base import BaseRouteHandler
@@ -27,12 +37,17 @@ if TYPE_CHECKING:
 
     from litestar_security.authentication import SecurityRuntimePlan
 
+    _GROUP_CLASS: type[Group] = Group
+else:
+    click = _load_click()
+    _GROUP_CLASS = getattr(click, "RichGroup", click.Group)
+
 __all__ = ("register", "routes_command", "security_group")
 
 _COLUMNS = ("Path", "Method", "Policy", "Auth", "CSRF", "Guards")
 
 
-@click.group(name="security", help="Litestar Security operations.", no_args_is_help=True)
+@click.group(name="security", cls=_GROUP_CLASS, help="Litestar Security operations.", no_args_is_help=True)
 @click.version_option(version=__version__, prog_name=__project__)
 def security_group() -> None:
     """Manage Litestar Security integrations."""

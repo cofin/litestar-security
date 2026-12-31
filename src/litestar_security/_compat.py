@@ -11,7 +11,7 @@ from dataclasses import replace
 from importlib import import_module
 from inspect import getmro
 from types import MemberDescriptorType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 from litestar import di as litestar_di
 from litestar.controller import Controller
@@ -23,6 +23,7 @@ from litestar.params import BodyKwarg
 from litestar.router import Router
 from litestar.routes import BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.status_codes import HTTP_500_INTERNAL_SERVER_ERROR
+from typing_extensions import Self
 
 if TYPE_CHECKING:
     from litestar.config.app import AppConfig
@@ -33,12 +34,15 @@ if TYPE_CHECKING:
     from litestar.typing import FieldDefinition
 
 __all__ = (
+    "HAS_CONFIGURABLE_PLUGIN",
     "HAS_DTO_CODEGEN_BACKEND",
     "HAS_MIDDLEWARE_CONSTRAINTS",
     "HAS_OWNERSHIP_LAYERS",
     "HAS_PROVIDER",
     "HAS_TYPE_DEPENDENCY",
+    "ConfigurablePluginBase",
     "DTOBackendBase",
+    "PluginConfigBase",
     "WireBackendBase",
     "app_dependency_scope",
     "apply_router_docs",
@@ -100,6 +104,59 @@ HAS_TYPE_DEPENDENCY: bool = hasattr(litestar_di, "TypeDependency")
 HAS_OWNERSHIP_LAYERS: bool = hasattr(BaseRouteHandler, "ownership_layers")
 HAS_MIDDLEWARE_CONSTRAINTS: bool = _has_middleware_constraints()
 HAS_DTO_CODEGEN_BACKEND: bool = _has_dto_codegen_backend()
+HAS_CONFIGURABLE_PLUGIN: bool = (
+    _import_attr(("litestar.plugins",), "ConfigurablePlugin") is not None
+    and _import_attr(("litestar.plugins",), "PluginConfig") is not None
+)
+
+_ConfigT = TypeVar("_ConfigT")
+
+if TYPE_CHECKING:
+
+    class ConfigurablePluginBase(Generic[_ConfigT]):
+        """Static stand-in for Litestar 3 ``ConfigurablePlugin``."""
+
+        __slots__ = ()
+
+    class PluginConfigBase:
+        """Static stand-in for Litestar 3 ``PluginConfig``."""
+
+        __slots__ = ()
+        plugin_class: ClassVar[type[Any]]
+
+        def merge(self, outer: object) -> Self:
+            """Return this configuration."""
+            ...
+
+        def alters_schema(self, mode: str) -> bool:
+            """Report whether this configuration alters JSON schemas."""
+            ...
+
+elif HAS_CONFIGURABLE_PLUGIN:
+    ConfigurablePluginBase = _import_attr(("litestar.plugins",), "ConfigurablePlugin")
+    PluginConfigBase = _import_attr(("litestar.plugins",), "PluginConfig")
+else:
+
+    class ConfigurablePluginBase(Generic[_ConfigT]):
+        """Litestar 2 stand-in base when ``ConfigurablePlugin`` is absent."""
+
+        __slots__ = ()
+
+    class PluginConfigBase:
+        """Litestar 2 stand-in base when ``PluginConfig`` is absent."""
+
+        __slots__ = ()
+        plugin_class: ClassVar[type[Any]]
+
+        def merge(self, outer: object) -> Self:
+            """Return this configuration (closest layer wins)."""
+            del outer
+            return self
+
+        def alters_schema(self, mode: str) -> bool:
+            """Report whether this configuration alters JSON schemas."""
+            del mode
+            return False
 
 
 def _v2_module() -> Any:  # noqa: ANN401 - lazy Litestar 2 compatibility module

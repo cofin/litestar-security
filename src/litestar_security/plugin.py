@@ -5,8 +5,9 @@ import logging
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeAlias, TypeVar, cast
 from warnings import warn
 
 from litestar import Litestar
@@ -28,6 +29,8 @@ from litestar.types import Scope
 from litestar_security._compat import (
     HAS_PROVIDER,
     HAS_TYPE_DEPENDENCY,
+    ConfigurablePluginBase,
+    PluginConfigBase,
     app_dependency_scope,
     iter_dependency_entries,
     iter_handler_layers,
@@ -45,6 +48,7 @@ from litestar_security._openapi import (
 )
 from litestar_security.authentication import (
     AuthenticationMechanism,
+    AuthenticationPolicy,
     AuthenticationRegistry,
     CredentialSlot,
     SecurityMiddlewareWrapper,
@@ -60,7 +64,7 @@ from litestar_security.websocket import WebSocketConnectTokenIssuer
 if TYPE_CHECKING:
     from click import Group as ClickGroup
 
-__all__ = ("CurrentUser", "SecurityPlugin")
+__all__ = ("CurrentUser", "SecurityPlugin", "SecurityRouteConfig")
 
 
 UserT = TypeVar("UserT")
@@ -81,7 +85,71 @@ _SIGNATURE_NAMESPACE: Mapping[str, object] = {
 }
 
 
-class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
+@dataclass(frozen=True, slots=True)
+class SecurityRouteConfig(PluginConfigBase):
+    """Per-layer route policy configuration for :class:`SecurityPlugin` on Litestar 3.
+
+    Attach via ``plugin_configs=[SecurityRouteConfig(...)]`` on ``Litestar``,
+    ``Router``, ``Controller``, or route decorators. Closest layer wins when
+    Litestar merges layers, while ``csrf_required=True`` is valid only on
+    individual HTTP route handlers.
+    """
+
+    plugin_class: ClassVar[type[Any]]
+    auth: AuthenticationPolicy | None = None
+    exclude_from_auth: bool | None = None
+    csrf_required: bool | None = None
+    _csrf_from_outer: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Validate policy, exclusion, and CSRF override values eagerly."""
+        auth = cast("object", self.auth)
+        if auth is not None and not isinstance(auth, AuthenticationPolicy):
+            message = "Invalid Litestar Security auth policy"
+            raise ImproperlyConfiguredException(detail=message)
+        exclude_from_auth = cast("object", self.exclude_from_auth)
+        if exclude_from_auth is not None and type(exclude_from_auth) is not bool:
+            message = "exclude_from_auth must be a bool when set"
+            raise ImproperlyConfiguredException(detail=message)
+        if self.csrf_required is not None and self.csrf_required is not True:
+            message = "csrf_required must be exactly True when present"
+            raise ImproperlyConfiguredException(detail=message)
+        if auth is not None and exclude_from_auth is True:
+            message = "Route declares both auth and exclude_from_auth"
+            raise ImproperlyConfiguredException(detail=message)
+
+    @property
+    def has_outer_csrf(self) -> bool:
+        """Return whether an outer merged layer declared ``csrf_required``."""
+        return self._csrf_from_outer
+
+    def merge(self, outer: object) -> "SecurityRouteConfig":
+        """Merge an outer layer's security config with this inner layer's config.
+
+        The closest layer declaring ``auth`` or ``exclude_from_auth`` wins. If
+        this layer declares only ``csrf_required``, it inherits the outer
+        layer's ``auth`` and ``exclude_from_auth``.
+        """
+        if not isinstance(outer, SecurityRouteConfig):
+            return self
+        has_inner_policy = self.auth is not None or self.exclude_from_auth is not None
+        auth = self.auth if has_inner_policy else outer.auth
+        exclude_from_auth = self.exclude_from_auth if has_inner_policy else outer.exclude_from_auth
+        csrf_required = self.csrf_required if self.csrf_required is not None else outer.csrf_required
+        merged = SecurityRouteConfig(auth=auth, exclude_from_auth=exclude_from_auth, csrf_required=csrf_required)
+        if outer.csrf_required is not None or outer.has_outer_csrf:
+            object.__setattr__(merged, "_csrf_from_outer", True)
+        return merged
+
+    def alters_schema(self, mode: str) -> bool:
+        """Security route configuration does not alter decoded or encoded JSON schemas."""
+        del mode
+        return False
+
+
+class SecurityPlugin(
+    InitPlugin, ReceiveRoutePlugin, CLIPlugin, ConfigurablePluginBase["SecurityRouteConfig"], Generic[UserT]
+):
     """Expose the Litestar Security configuration and CLI integration points."""
 
     __slots__ = (
@@ -224,6 +292,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 converts_to_problem_details=self._converts_to_problem_details(app_config),
                 raised_error_schema=self.config.raised_error_schema,
                 schemes=schemes,
+                route_config_type=SecurityRouteConfig,
             )
         self._prepared_route_entries.update(self._route_compiler.prepare_app_config(app_config))
         self._configure_exclusion_report(app_config)
@@ -985,3 +1054,6 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if not isinstance(value, LocalAuthConfig):
             message = "Security local authentication must be a LocalAuthConfig"
             raise ImproperlyConfiguredException(detail=message)
+
+
+SecurityRouteConfig.plugin_class = SecurityPlugin

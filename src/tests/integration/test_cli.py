@@ -244,6 +244,7 @@ def test_plugin_builds_app_without_click_or_rich_and_cli_import_names_cli_extra(
 import sys
 
 sys.modules["click"] = None
+sys.modules["rich_click"] = None
 sys.modules["rich"] = None
 sys.modules["rich.console"] = None
 sys.modules["rich.table"] = None
@@ -266,6 +267,22 @@ except MissingDependencyError as error:
     assert "litestar-security[cli]" in str(error), str(error)
 else:
     raise AssertionError("expected MissingDependencyError when click is unavailable")
+"""
+    result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_falls_back_to_plain_click_when_rich_click_is_unavailable() -> None:
+    script = """
+import sys
+
+sys.modules["rich_click"] = None
+
+import click
+from litestar_security._cli import security_group
+
+assert isinstance(security_group, click.Group)
+assert security_group.name == "security"
 """
     result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603
     assert result.returncode == 0, result.stderr

@@ -1438,12 +1438,9 @@ name = "litestar-security"
 version = "0.13.0"
 source = { editable = "." }
 dependencies = [
-    { name = "anyio" },
-    { name = "cryptography" },
     { name = "httpx2", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "httpx2", version = "2.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "litestar" },
-    { name = "msgspec" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "typing-extensions" },
 ]
@@ -1520,13 +1517,10 @@ tests = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anyio", specifier = ">=4.10" },
     { name = "argon2-cffi", marker = "extra == 'argon2'", specifier = ">=25.1" },
     { name = "click", marker = "extra == 'cli'" },
-    { name = "cryptography", specifier = ">=44" },
     { name = "httpx2", specifier = ">=2.14.0" },
     { name = "litestar", specifier = ">=2.25.0" },
-    { name = "msgspec", specifier = ">=0.19" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.13" },
     { name = "pyotp", marker = "extra == 'mfa'", specifier = ">=2.10" },
     { name = "typing-extensions", specifier = ">=4.12" },

@@ -12,13 +12,10 @@ ROOT = Path(__file__).parents[1]
 EXPECTED_VERSION = "0.13.0"
 SUPPORTED_PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14")
 DIRECT_DEPENDENCIES = frozenset({
-    "anyio",
     "argon2-cffi",
     "click",
-    "cryptography",
     "httpx2",
     "litestar",
-    "msgspec",
     "pyjwt",
     "pyotp",
     "typing-extensions",

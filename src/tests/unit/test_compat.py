@@ -6,13 +6,19 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from litestar import Controller, Router, get
 from litestar.config.app import AppConfig
-from litestar.exceptions import HTTPException, LitestarDeprecationWarning, NotAuthorizedException
+from litestar.exceptions import (
+    HTTPException,
+    ImproperlyConfiguredException,
+    LitestarDeprecationWarning,
+    NotAuthorizedException,
+)
 from litestar.openapi.config import OpenAPIConfig
 from litestar.params import Body
 from litestar.status_codes import HTTP_500_INTERNAL_SERVER_ERROR
 from litestar.typing import FieldDefinition
 
 import litestar_security._compat as compat_module
+from litestar_security import SecurityPlugin, SecurityRouteConfig, public, required
 
 if TYPE_CHECKING:
     from litestar.routes import HTTPRoute
@@ -184,3 +190,32 @@ def test_openapi_handler_modules_and_options_creator_resolve() -> None:
     assert compat_module.options_handler_creator() is not None
     assert compat_module.dto_backend_cls() is not None
     assert compat_module.dto_backend_base() is not None
+
+
+def test_security_route_config_validation_and_layer_merge() -> None:
+    assert SecurityRouteConfig.plugin_class is SecurityPlugin
+    assert SecurityRouteConfig(auth=public()).alters_schema("encode") is False
+
+    with pytest.raises(ImproperlyConfiguredException, match="Invalid Litestar Security auth policy"):
+        SecurityRouteConfig(auth=cast("Any", "public"))
+    with pytest.raises(ImproperlyConfiguredException, match="exclude_from_auth must be a bool"):
+        SecurityRouteConfig(exclude_from_auth=cast("Any", 1))
+    with pytest.raises(ImproperlyConfiguredException, match="csrf_required must be exactly True"):
+        SecurityRouteConfig(csrf_required=False)
+    with pytest.raises(ImproperlyConfiguredException, match="both auth and exclude_from_auth"):
+        SecurityRouteConfig(auth=public(), exclude_from_auth=True)
+
+    excluded = SecurityRouteConfig(exclude_from_auth=True)
+    protected = SecurityRouteConfig(auth=required())
+    re_enabled = SecurityRouteConfig(exclude_from_auth=False)
+    csrf_only = SecurityRouteConfig(csrf_required=True)
+
+    assert protected.merge(excluded) == SecurityRouteConfig(auth=required(), exclude_from_auth=None)
+    assert excluded.merge(protected) == SecurityRouteConfig(auth=None, exclude_from_auth=True)
+    assert re_enabled.merge(excluded) == SecurityRouteConfig(auth=None, exclude_from_auth=False)
+    assert csrf_only.merge(protected) == SecurityRouteConfig(auth=required(), csrf_required=True)
+    inherited_csrf = protected.merge(csrf_only)
+    assert inherited_csrf.auth == required()
+    assert inherited_csrf.csrf_required is True
+    assert inherited_csrf._csrf_from_outer is True  # noqa: SLF001 - verifies outer-layer propagation flag
+    assert protected.merge(cast("Any", object())) is protected
