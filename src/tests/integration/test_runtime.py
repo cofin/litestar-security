@@ -81,7 +81,6 @@ from litestar_security.authentication import (
     AuthenticationRegistry,
     InvalidCredentials,
     NoCredentials,
-    OwnedSessionBackend,
     PresentedCredential,
     SecurityMiddleware,
     SecurityMiddlewareWrapper,
@@ -220,17 +219,10 @@ def _runtime(
     *,
     extraction: object | None = None,
     mutate_session: bool = False,
-    owned_session_backend: OwnedSessionBackend | None = None,
     plan_lookup: Callable[[Scope], SecurityRuntimePlan] | None = None,
 ) -> tuple[SecurityRuntimeConfig[object], _Slot | None, _Authenticator | None]:
     if outcome is None:
-        return (
-            SecurityRuntimeConfig(
-                registry=AuthenticationRegistry(), owned_session_backend=owned_session_backend, plan_lookup=plan_lookup
-            ),
-            None,
-            None,
-        )
+        return (SecurityRuntimeConfig(registry=AuthenticationRegistry(), plan_lookup=plan_lookup), None, None)
     slot = _Slot(extraction if extraction is not None else PresentedCredential("token"))
     authenticator = _Authenticator(outcome, mutate_session=mutate_session)
     registry = AuthenticationRegistry(
@@ -242,11 +234,7 @@ def _runtime(
             )
         ],
     )
-    return (
-        SecurityRuntimeConfig(registry=registry, owned_session_backend=owned_session_backend, plan_lookup=plan_lookup),
-        slot,
-        authenticator,
-    )
+    return (SecurityRuntimeConfig(registry=registry, plan_lookup=plan_lookup), slot, authenticator)
 
 
 def _scope(scope_type: str = "http", *, method: str = "GET", route_handler: object | None = None) -> Scope:
@@ -435,7 +423,7 @@ async def test_native_exception_dispatch_and_hooks_observe_anonymous_scope(
 
     app = Litestar(
         route_handlers=[handler],
-        middleware=[DefineMiddleware(SecurityMiddlewareWrapper, config=config)],
+        middleware=[SecurityMiddlewareWrapper(config=config)],
         after_exception=[after_exception],
         exception_handlers={NotAuthorizedException: exception_handler, ServiceUnavailableException: exception_handler},
     )
@@ -468,7 +456,7 @@ class _BareRuntimeSessionMiddleware(ASGIMiddleware):
 
 
 @pytest.mark.parametrize("middleware_kind", ["define", "asgi"])
-async def test_owned_native_session_loads_before_security_and_persists_through_401(
+async def test_native_session_loads_before_security_and_persists_through_401(
     middleware_kind: Literal["define", "asgi"],
 ) -> None:
     backend = _MemorySessionBackend()
@@ -477,11 +465,9 @@ async def test_owned_native_session_loads_before_security_and_persists_through_4
         if middleware_kind == "define"
         else _BareRuntimeSessionMiddleware(backend=backend)
     )
-    owned_session = OwnedSessionBackend(middleware=session_middleware, backend=backend)
     config, _, _ = _runtime(
         InvalidCredentials(),
         mutate_session=True,
-        owned_session_backend=owned_session,
         plan_lookup=lambda scope: (
             SecurityRuntimePlan(authenticate=False)
             if scope["path"] == "/session"
@@ -499,7 +485,7 @@ async def test_owned_native_session_loads_before_security_and_persists_through_4
 
     app = Litestar(
         route_handlers=[protected, session_value],
-        middleware=[DefineMiddleware(SecurityMiddlewareWrapper, config=config)],
+        middleware=[session_middleware, SecurityMiddlewareWrapper(config=config)],
     )
 
     async with AsyncTestClient(app=app) as client:
@@ -510,39 +496,19 @@ async def test_owned_native_session_loads_before_security_and_persists_through_4
     assert persisted.json() == {"failure_seen": True}
 
 
-@pytest.mark.parametrize("middleware_kind", ["define", "asgi"])
-async def test_wrapper_runtime_order_and_native_boundary(
-    monkeypatch: pytest.MonkeyPatch, middleware_kind: Literal["define", "asgi"]
-) -> None:
+async def test_wrapper_runtime_order_and_native_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
     builds = 0
 
-    class _ExceptionProbe:
-        def __init__(self, app: ASGIApp, debug: object) -> None:
-            nonlocal builds
-            del debug
-            builds += 1
-            self.app = app
+    def _wrap_exception_probe(app: ASGIApp) -> ASGIApp:
+        nonlocal builds
+        builds += 1
 
-        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def boundary(scope: Scope, receive: Receive, send: Send) -> None:
             events.append("inner_exception_boundary")
-            await self.app(scope, receive, send)
+            await app(scope, receive, send)
 
-    class _SessionProbe:
-        def __init__(self, app: ASGIApp, backend: object) -> None:
-            del backend
-            self.app = app
-
-        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            events.append("session")
-            scope["session"] = {}
-            await self.app(scope, receive, send)
-
-    class _BareSessionProbe(ASGIMiddleware):
-        async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
-            events.append("session")
-            scope["session"] = {}
-            await next_app(scope, receive, send)
+        return boundary
 
     async def route(_scope: Scope, _receive: Receive, _send: Send) -> None:
         events.append("route")
@@ -551,27 +517,20 @@ async def test_wrapper_runtime_order_and_native_boundary(
         events.append("csrf")
         await route(scope, receive, send)
 
-    monkeypatch.setattr(authentication, "ExceptionHandlerMiddleware", _ExceptionProbe)
-    backend = object()
-    session_middleware: DefineMiddleware | ASGIMiddleware = (
-        DefineMiddleware(_SessionProbe, backend=backend) if middleware_kind == "define" else _BareSessionProbe()
-    )
+    monkeypatch.setattr(authentication, "wrap_exception_handler", _wrap_exception_probe)
     config, _, _ = _runtime(
-        owned_session_backend=OwnedSessionBackend(middleware=session_middleware, backend=backend),
-        plan_lookup=lambda _scope: events.append("security") or SecurityRuntimePlan(authenticate=False),
+        plan_lookup=lambda _scope: events.append("security") or SecurityRuntimePlan(authenticate=False)
     )
-    wrapper = SecurityMiddlewareWrapper(app=csrf, config=config)
+    wrapper = SecurityMiddlewareWrapper(config=config)(csrf)
 
     await wrapper(_scope(), _receive, _send)
     await wrapper(_scope(), _receive, _send)
 
     assert events == [
-        "session",
         "inner_exception_boundary",
         "security",
         "csrf",
         "route",
-        "session",
         "inner_exception_boundary",
         "security",
         "csrf",

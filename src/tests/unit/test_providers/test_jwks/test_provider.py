@@ -1027,7 +1027,8 @@ async def test_jwks_jwt_verifier_rejects_bad_signature_unknown_kid_and_disallowe
         jwks_uri=_JWKS_URI,
     )
     valid_token = _signed_jwks_token(es_private, algorithm="ES256", kid="es-1")
-    tampered_token = f"{valid_token[:-2]}AA"
+    tampered_tail = "BB" if valid_token.endswith("AA") else "AA"
+    tampered_token = f"{valid_token[:-4]}{tampered_tail}{valid_token[-2:]}"
     unknown_kid_token = _signed_jwks_token(es_private, algorithm="ES256", kid="missing")
     disallowed_alg_token = _signed_jwks_token(rs_private, algorithm="RS256", kid="es-1")
 

@@ -172,20 +172,27 @@ async def test_security_wrapper_appends_queued_headers_to_every_http_response(st
     first_cookie = (b"set-cookie", b"binding=first; Path=/; HttpOnly")
     second_cookie = (b"set-cookie", b"binding=second; Path=/; HttpOnly")
 
+    original_headers = [existing]
+    original_start: Message = {"type": "http.response.start", "status": status, "headers": original_headers}
+
     async def app(scope: Scope, _receive: Receive, send: Send) -> None:
         queue_security_response_header(scope, first_cookie)
         queue_security_response_header(scope, second_cookie)
-        await send({"type": "http.response.start", "status": status, "headers": [existing]})
+        await send(original_start)
         await send({"type": "http.response.body", "body": b""})
 
     async def capture(message: Message) -> None:
         sent.append(message)
 
-    wrapper = SecurityMiddlewareWrapper(app=app, config=SecurityRuntimeConfig(registry=AuthenticationRegistry()))
-    await wrapper(_scope(), _receive, capture)
+    wrapper = SecurityMiddlewareWrapper(config=SecurityRuntimeConfig(registry=AuthenticationRegistry()))(app)
+    scope = _scope()
+    await wrapper(scope, _receive, capture)
 
+    assert sent[0] is not original_start
+    assert original_headers == [existing]
     assert sent[0]["headers"] == [existing, first_cookie, second_cookie]
     assert sent[1] == {"type": "http.response.body", "body": b""}
+    assert "_litestar_security_response_headers" not in scope
 
 
 async def test_security_response_headers_are_not_queued_or_injected_for_websocket() -> None:
@@ -199,7 +206,7 @@ async def test_security_response_headers_are_not_queued_or_injected_for_websocke
     async def capture(message: Message) -> None:
         sent.append(message)
 
-    wrapper = SecurityMiddlewareWrapper(app=app, config=SecurityRuntimeConfig(registry=AuthenticationRegistry()))
+    wrapper = SecurityMiddlewareWrapper(config=SecurityRuntimeConfig(registry=AuthenticationRegistry()))(app)
     scope = _scope("websocket")
     await wrapper(scope, _receive, capture)
 

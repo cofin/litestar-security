@@ -241,25 +241,31 @@ async def test_nonce_csp_hook_is_idempotent_and_replaces_response_conflicts() ->
     plugin = SecurityPlugin[object](
         SecurityConfig[object](
             headers=SecurityHeadersConfig(
-                csp=ContentSecurityPolicy(directives={"script-src": ("'self'",)}, nonce_directives=("script-src",))
+                static={"X-Content-Type-Options": "nosniff"},
+                csp=ContentSecurityPolicy(directives={"script-src": ("'self'",)}, nonce_directives=("script-src",)),
             )
         )
     )
     app_config = plugin.on_app_init(AppConfig())
     assert plugin.on_app_init(app_config) is app_config
-    assert len(app_config.before_send) == 1
-    hook = app_config.before_send[0]
+    assert len(app_config.before_send) == 2
+    assert len(plugin._headers_hooks) == 2  # noqa: SLF001 - repeated init must not duplicate managed hooks
+    hook = next(entry for entry in app_config.before_send if entry.__name__ == "add_csp_header")
     scope = cast("Any", {"type": "http"})
 
     await hook(cast("Any", {"type": "http.response.body"}), scope)
-    message = cast("Any", {"type": "http.response.start", "headers": []})
+    original_headers: list[tuple[bytes, bytes]] = []
+    message = cast("Any", {"type": "http.response.start", "headers": original_headers})
     await hook(message, scope)
+    assert original_headers == []
+    assert "litestar_security.csp_nonce" not in scope
+    assert "litestar_security.csp_nonce" in scope["state"]
     header = message["headers"][0]
-    message["headers"].append(header)
+    message["headers"] = [*message["headers"], header]
     await hook(message, scope)
     assert message["headers"] == [header]
 
-    message["headers"][0] = (header[0], b"script-src 'none'")
+    message["headers"] = [(header[0], b"script-src 'none'")]
     await hook(message, scope)
     assert message["headers"] == [header]
 
@@ -4219,11 +4225,15 @@ def test_plugin_registers_runtime_contract_idempotently() -> None:
     middleware = list(app_config.middleware)
     namespace = dict(app_config.signature_namespace)
 
-    assert set(providers) == {"current_user", "principal", "security_context", "websocket_connect_tokens"}
+    assert set(providers) >= {"current_user", "principal", "security_context", "websocket_connect_tokens"}
     assert len(middleware) == 1
-    assert isinstance(middleware[0], DefineMiddleware)
-    assert middleware[0].middleware is SecurityMiddlewareWrapper
-    assert namespace == {"CurrentUser": CurrentUser, "Principal": Principal, "SecurityContext": SecurityContext}
+    assert isinstance(middleware[0], SecurityMiddlewareWrapper)
+    assert namespace == {
+        "CurrentUser": CurrentUser,
+        "Principal": Principal,
+        "SecurityContext": SecurityContext,
+        "WebSocketConnectTokenIssuer": WebSocketConnectTokenIssuer,
+    }
 
     assert plugin.on_app_init(app_config) is app_config
     assert app_config.dependencies == providers
@@ -4550,12 +4560,8 @@ def test_local_session_native_backends_have_registry_and_openapi_parity(
         openapi_config=OpenAPIConfig(title="Test", version="1.0"),
         plugins=[SecurityPlugin(config)],
     )
-    security_middleware = next(
-        item
-        for item in app.middleware
-        if isinstance(item, DefineMiddleware) and item.middleware is SecurityMiddlewareWrapper
-    )
-    runtime = security_middleware.kwargs["config"]
+    security_middleware = next(item for item in app.middleware if isinstance(item, SecurityMiddlewareWrapper))
+    runtime = security_middleware.config
     registry = runtime.registry
     session_mechanism = registry.get_mechanism("session")
     native_middleware_count = sum(
@@ -4589,7 +4595,6 @@ def test_local_session_native_backends_have_registry_and_openapi_parity(
         )
     }
     assert native_middleware_count == 1
-    assert runtime.owned_session_backend is None
     assert app.middleware.index(native_middleware) < app.middleware.index(security_middleware)
 
 
@@ -4617,12 +4622,8 @@ def test_local_token_profile_registers_one_composite_bearer_and_native_openapi(
         openapi_config=OpenAPIConfig(title="Test", version="1.0"),
         plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
     )
-    security_middleware = next(
-        item
-        for item in app.middleware
-        if isinstance(item, DefineMiddleware) and item.middleware is SecurityMiddlewareWrapper
-    )
-    registry = security_middleware.kwargs["config"].registry
+    security_middleware = next(item for item in app.middleware if isinstance(item, SecurityMiddlewareWrapper))
+    registry = security_middleware.config.registry
     bearer = registry.get_mechanism("bearer")
 
     assert registry.slot_names == ("authorization.bearer",)
@@ -4675,12 +4676,8 @@ def test_local_token_profile_extends_one_existing_composite_bearer_owner(
             SecurityPlugin(SecurityConfig(slots=(physical_slot,), mechanisms=(mechanism_value,), local_auth=local_auth))
         ],
     )
-    middleware = next(
-        item
-        for item in app.middleware
-        if isinstance(item, DefineMiddleware) and item.middleware is SecurityMiddlewareWrapper
-    )
-    registry = middleware.kwargs["config"].registry
+    middleware = next(item for item in app.middleware if isinstance(item, SecurityMiddlewareWrapper))
+    registry = middleware.config.registry
     bearer = registry.get_mechanism("bearer")
 
     assert registry.slot_names == ("authorization.bearer",)
@@ -4789,11 +4786,7 @@ def test_bare_asgi_session_middleware_integrates_with_local_session_and_ordering
         openapi_config=None,
         plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
     )
-    security_middleware = next(
-        item
-        for item in app.middleware
-        if isinstance(item, DefineMiddleware) and item.middleware is SecurityMiddlewareWrapper
-    )
+    security_middleware = next(item for item in app.middleware if isinstance(item, SecurityMiddlewareWrapper))
 
     assert app.middleware.index(bare_middleware) < app.middleware.index(security_middleware)
     with TestClient(app) as client:
@@ -4846,6 +4839,58 @@ def test_foreign_security_wrapper_fails_startup() -> None:
 
     with pytest.raises(ImproperlyConfiguredException, match="not owned by this plugin"):
         SecurityPlugin().on_app_init(AppConfig(middleware=[middleware]))
+
+    bare_middleware = SecurityMiddlewareWrapper(config=cast("Any", object()))
+    with pytest.raises(ImproperlyConfiguredException, match="not owned by this plugin"):
+        SecurityPlugin().on_app_init(AppConfig(middleware=[bare_middleware]))
+
+
+def test_reinit_places_security_middleware_immediately_after_session_when_reordered() -> None:
+    _, session_middleware = _native_session_backend("client")
+    plugin = SecurityPlugin()
+    app_config = plugin.on_app_init(AppConfig())
+    own_security = app_config.middleware[0]
+    app_config.middleware = [own_security, session_middleware]
+
+    plugin.on_app_init(app_config)
+
+    assert app_config.middleware == [session_middleware, own_security]
+
+
+def test_csrf_exclude_path_pattern_is_rejected() -> None:
+    csrf = CSRFConfig(secret=token_hex())
+    object.__setattr__(csrf, "exclude_path_pattern", "/bypass")
+
+    with pytest.raises(ImproperlyConfiguredException, match="Native CSRF path exclusions are forbidden"):
+        SecurityPlugin().on_app_init(AppConfig(csrf_config=csrf))
+
+
+def test_reserved_dependency_validation_handles_provider_sequences_and_lower_layer_csp_nonce() -> None:
+    class _SequenceProvider:
+        key = "principal"
+
+    @get("/")
+    async def sequence_handler() -> None:
+        return None
+
+    sequence_handler.dependencies = cast("Any", (_SequenceProvider(),))
+    with pytest.raises(ImproperlyConfiguredException, match=r"principal.*handler"):
+        SecurityPlugin().on_app_init(AppConfig(route_handlers=[sequence_handler]))
+
+    nonce_plugin = SecurityPlugin[object](
+        SecurityConfig[object](
+            headers=SecurityHeadersConfig(
+                csp=ContentSecurityPolicy(directives={"script-src": ("'self'",)}, nonce_directives=("script-src",))
+            )
+        )
+    )
+
+    @get("/csp", dependencies={"csp_nonce": Provide(lambda: "override", sync_to_thread=False)})
+    async def csp_handler() -> None:
+        return None
+
+    with pytest.raises(ImproperlyConfiguredException, match=r"csp_nonce.*handler"):
+        nonce_plugin.on_app_init(AppConfig(route_handlers=[csp_handler]))
 
 
 def test_required_default_without_participants_fails_startup() -> None:

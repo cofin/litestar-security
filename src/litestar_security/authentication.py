@@ -16,15 +16,26 @@ from litestar.exceptions import (
     ServiceUnavailableException,
     WebSocketException,
 )
-from litestar.middleware import ASGIMiddleware, DefineMiddleware
-from litestar.middleware._internal.exceptions import ExceptionHandlerMiddleware
-from litestar.middleware.csrf import CSRFMiddleware
+from litestar.middleware import ASGIMiddleware
+from litestar.middleware.session.base import SessionMiddleware
 from litestar.openapi.spec import SecurityScheme
-from litestar.routes import HTTPRoute
 from litestar.types import ASGIApp, HTTPScope, Message, Receive, Scope, Send
 from typing_extensions import Self
 
-from litestar_security._internal import CSRF_INTERNAL_EXCLUDE_KEY, RUNTIME_PLAN_OPT_KEY, SAFE_HTTP_METHODS, FrozenDict
+from litestar_security._compat import (
+    build_middleware_constraints,
+    options_handler_creator,
+    resolve_guards,
+    wrap_csrf_middleware,
+    wrap_exception_handler,
+)
+from litestar_security._internal import (
+    CSRF_INTERNAL_EXCLUDE_KEY,
+    RUNTIME_PLAN_OPT_KEY,
+    SAFE_HTTP_METHODS,
+    FrozenDict,
+    scope_state,
+)
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -123,8 +134,7 @@ def queue_security_response_header(scope: Scope, header: tuple[bytes, bytes]) ->
     """Queue one encoded header for the next HTTP response start event."""
     if scope["type"] != ScopeType.HTTP:
         return
-    scope_data = cast("dict[str, object]", scope)
-    headers = cast("list[tuple[bytes, bytes]]", scope_data.setdefault(_SECURITY_RESPONSE_HEADERS_SCOPE_KEY, []))
+    headers = cast("list[tuple[bytes, bytes]]", scope_state(scope).setdefault(_SECURITY_RESPONSE_HEADERS_SCOPE_KEY, []))
     headers.append(header)
 
 
@@ -133,11 +143,11 @@ def is_generated_options_handler(handler: object) -> bool:
 
     This is the one predicate every compile-time and runtime bypass shares, so
     the two sites can never drift apart. The handler is matched by the module
-    and exact qualname of the closure :meth:`HTTPRoute.create_options_handler`
-    produces, both read from that method rather than spelled as string
-    literals, so a Litestar reorganization fails here instead of silently
-    reclassifying routes. An application handler that merely shares the
-    function name is not matched and is authenticated normally.
+    and exact qualname of the closure Litestar's OPTIONS factory produces, both
+    read from that callable rather than spelled as string literals, so a
+    Litestar reorganization fails here instead of silently reclassifying routes.
+    An application handler that merely shares the function name is not matched
+    and is authenticated normally.
 
     Args:
         handler: The route handler function to identify.
@@ -145,10 +155,10 @@ def is_generated_options_handler(handler: object) -> bool:
     Returns:
         True only when Litestar generated the handler to answer OPTIONS.
     """
+    creator = options_handler_creator()
     return (
-        getattr(handler, "__module__", None) == HTTPRoute.create_options_handler.__module__
-        and getattr(handler, "__qualname__", None)
-        == f"{HTTPRoute.create_options_handler.__qualname__}.<locals>.options_handler"
+        getattr(handler, "__module__", None) == getattr(creator, "__module__", None)
+        and getattr(handler, "__qualname__", None) == f"{getattr(creator, '__qualname__', '')}.<locals>.options_handler"
     )
 
 
@@ -775,20 +785,11 @@ class SecurityRuntimePlan:
 
 
 @dataclass(frozen=True, slots=True)
-class OwnedSessionBackend:
-    """Native Litestar session middleware and its configured backend."""
-
-    middleware: DefineMiddleware | ASGIMiddleware
-    backend: object
-
-
-@dataclass(frozen=True, slots=True)
 class SecurityRuntimeConfig(Generic[UserT]):
     """Per-application runtime state consumed by security middleware."""
 
     registry: AuthenticationRegistry[UserT]
     resource_metadata_url: str | None = None
-    owned_session_backend: OwnedSessionBackend | None = None
     websocket: WebSocketSecurityConfig = field(default_factory=WebSocketSecurityConfig)
     plan_lookup: Callable[[Scope], SecurityRuntimePlan] | None = field(default=None, repr=False)
     native_csrf: CSRFConfig | None = field(default=None, repr=False)
@@ -850,7 +851,7 @@ class SecurityMiddleware(Generic[UserT]):
         self.config = config
         self.evaluator = config.registry.evaluator()
         self._csrf = (
-            CSRFMiddleware(app=app, config=replace(config.native_csrf, exclude_from_csrf_key=CSRF_INTERNAL_EXCLUDE_KEY))
+            wrap_csrf_middleware(app, replace(config.native_csrf, exclude_from_csrf_key=CSRF_INTERNAL_EXCLUDE_KEY))
             if config.native_csrf is not None
             else None
         )
@@ -991,7 +992,7 @@ class SecurityMiddleware(Generic[UserT]):
                 )
                 scope["auth"] = current_context
                 route_handler = cast("Any", cast("Mapping[str, object]", scope).get("route_handler"))
-                if route_handler.resolve_guards():
+                if resolve_guards(route_handler):
                     await route_handler.authorize_connection(connection=connection)
 
             refresh_hook = refresh_authorization
@@ -1160,41 +1161,41 @@ class SecurityMiddleware(Generic[UserT]):
         )
 
 
-class SecurityMiddlewareWrapper(Generic[UserT]):
-    """Lazily build session -> native exception -> security."""
+class SecurityMiddlewareWrapper(ASGIMiddleware, Generic[UserT]):
+    """Compose Litestar's native exception boundary around security middleware."""
 
-    __slots__ = ("_wrapped", "app", "config")
+    scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET, ScopeType.ASGI)
+    constraints = build_middleware_constraints(SessionMiddleware)
 
-    def __init__(self, app: ASGIApp, config: SecurityRuntimeConfig[UserT]) -> None:
-        """Initialize the lazy first-party middleware composition."""
-        self.app = app
+    def __init__(self, config: SecurityRuntimeConfig[UserT]) -> None:
+        """Initialize the middleware factory with compiled security configuration."""
         self.config = config
-        self._wrapped: ASGIApp | None = None
+        self._wrapped_apps: dict[ASGIApp, ASGIApp] = {}
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Build the wrapper once and dispatch the connection."""
-        if self._wrapped is None:
-            self._wrapped = self._build_stack()
+    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+        """Build the wrapped inner boundary once per downstream app and dispatch."""
+        wrapped = self._wrapped_apps.get(next_app)
+        if wrapped is None:
+            wrapped = wrap_exception_handler(SecurityMiddleware(app=next_app, config=self.config))
+            self._wrapped_apps[next_app] = wrapped
 
         async def send_with_security_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
-                scope_data = cast("dict[str, object]", scope)
-                queued = cast("list[tuple[bytes, bytes]]", scope_data.pop(_SECURITY_RESPONSE_HEADERS_SCOPE_KEY, []))
-                message["headers"] = [*message.get("headers", []), *queued]
+                queued = cast(
+                    "list[tuple[bytes, bytes]] | None",
+                    scope_state(scope).pop(_SECURITY_RESPONSE_HEADERS_SCOPE_KEY, None),
+                )
+                if queued:
+                    message = cast(
+                        "Message",
+                        {
+                            **message,
+                            "headers": [*cast("Sequence[tuple[bytes, bytes]]", message.get("headers", ())), *queued],
+                        },
+                    )
             await send(message)
 
-        await self._wrapped(scope, receive, send_with_security_headers)
-
-    def _build_stack(self) -> ASGIApp:
-        security = SecurityMiddleware(app=self.app, config=self.config)
-        wrapped: ASGIApp = ExceptionHandlerMiddleware(app=security, debug=None)
-        if self.config.owned_session_backend is not None:
-            session = self.config.owned_session_backend
-            if isinstance(session.middleware, DefineMiddleware):
-                wrapped = session.middleware.middleware(app=wrapped, backend=session.backend)
-            else:
-                wrapped = session.middleware(wrapped)
-        return wrapped
+        await wrapped(scope, receive, send_with_security_headers)
 
 
 async def _resolve_principal_authorization(

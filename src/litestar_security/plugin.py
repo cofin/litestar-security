@@ -12,11 +12,10 @@ from litestar import Litestar
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.controller import Controller
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.enums import ScopeType
 from litestar.exceptions import ImproperlyConfiguredException, LitestarWarning
-from litestar.handlers.base import BaseRouteHandler
-from litestar.middleware import DefineMiddleware
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.middleware.session.base import SessionMiddleware
 from litestar.openapi.spec import SecurityScheme, Tag
 from litestar.plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
@@ -24,6 +23,13 @@ from litestar.router import Router
 from litestar.routes import BaseRoute
 from litestar.types import Scope
 
+from litestar_security._compat import (
+    HAS_TYPE_DEPENDENCY,
+    app_dependency_scope,
+    iter_dependency_entries,
+    iter_handler_layers,
+    make_provider,
+)
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, merge_route_tags
 from litestar_security._internal import SAFE_HTTP_METHODS
 from litestar_security._openapi import OpenAPISchemeSet, RouteCompiler, merge_openapi_tags, prepare_openapi_config
@@ -52,9 +58,6 @@ UserT = TypeVar("UserT")
 CurrentUser: TypeAlias = NamedDependency[UserT]
 
 
-_RESERVED_DEPENDENCIES = ("principal", "security_context", "current_user", "websocket_connect_tokens")
-
-
 _REQUIRED_CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -62,6 +65,7 @@ _SIGNATURE_NAMESPACE: Mapping[str, object] = {
     "CurrentUser": CurrentUser,
     "Principal": Principal,
     "SecurityContext": SecurityContext,
+    "WebSocketConnectTokenIssuer": WebSocketConnectTokenIssuer,
 }
 
 
@@ -84,23 +88,47 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         "_rate_limit_lifespan",
         "_route_compiler",
         "_runtime_config",
+        "_type_providers",
         "config",
     )
 
     def __init__(self, config: SecurityConfig[UserT] | None = None) -> None:
         """Initialize the plugin."""
         self.config = config if config is not None else SecurityConfig[UserT]()
-        self._providers = {
-            "principal": Provide(self._provide_principal, sync_to_thread=False, use_cache=False),
-            "security_context": Provide(self._provide_security_context, sync_to_thread=False, use_cache=False),
-            "current_user": Provide(self._provide_current_user, sync_to_thread=False, use_cache=False),
-            "websocket_connect_tokens": Provide(
-                self._provide_websocket_connect_tokens, sync_to_thread=False, use_cache=False
+        self._providers: dict[str, Any] = {
+            "principal": make_provider(self._provide_principal, key="principal", scope="handler", sync_to_thread=False),
+            "security_context": make_provider(
+                self._provide_security_context, key="security_context", scope="handler", sync_to_thread=False
+            ),
+            "current_user": make_provider(
+                self._provide_current_user, key="current_user", scope="handler", sync_to_thread=False
+            ),
+            "websocket_connect_tokens": make_provider(
+                self._provide_websocket_connect_tokens,
+                key="websocket_connect_tokens",
+                scope="handler",
+                sync_to_thread=False,
             ),
         }
+        self._type_providers: dict[type[Any], Any] = (
+            {
+                Principal: make_provider(self._provide_principal, key=Principal, scope="handler", sync_to_thread=False),
+                SecurityContext: make_provider(
+                    self._provide_security_context, key=SecurityContext, scope="handler", sync_to_thread=False
+                ),
+                WebSocketConnectTokenIssuer: make_provider(
+                    self._provide_websocket_connect_tokens,
+                    key=WebSocketConnectTokenIssuer,
+                    scope="handler",
+                    sync_to_thread=False,
+                ),
+            }
+            if HAS_TYPE_DEPENDENCY
+            else {}
+        )
         self._route_compiler: RouteCompiler[UserT] | None = None
         self._runtime_config: SecurityRuntimeConfig[UserT] | None = None
-        self._middleware: DefineMiddleware | None = None
+        self._middleware: ASGIMiddleware | None = None
         self._jwks_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
         self._headers_hooks: tuple[CSPHook, ...] = ()
         self._api_key_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
@@ -140,8 +168,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         self._configure_jwks_lifespan(app_config)
         self._validate_dependency_map(app_config.dependencies, "application")
         self._validate_native_security(app_config)
+        csp_nonce_provider = app_config.dependencies.get("csp_nonce") if self._has_csp_nonces() else None
         for dependencies, owner in self._iter_owned_dependency_maps(app_config):
-            self._validate_dependency_map(dependencies, owner)
+            self._validate_dependency_map(dependencies, owner, csp_nonce_provider=csp_nonce_provider)
 
         native_sessions: list[tuple[int, object]] = [
             (index, middleware)
@@ -185,23 +214,37 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 schemes=schemes,
             )
         self._configure_exclusion_report(app_config)
+        self._install_dependencies_and_middleware(app_config, middleware)
+        return app_config
+
+    def _install_dependencies_and_middleware(self, app_config: AppConfig, middleware: ASGIMiddleware) -> None:
         app_config.dependencies.update(self._providers)
+        if self._type_providers:
+            app_dependencies = cast("dict[Any, Any]", app_config.dependencies)
+            for key, provider in self._type_providers.items():
+                app_dependencies.setdefault(key, provider)
         for name, value in _SIGNATURE_NAMESPACE.items():
             app_config.signature_namespace.setdefault(name, value)
 
-        plugin_middleware = [
+        plugin_middleware: list[object] = [
             item
             for item in app_config.middleware
-            if isinstance(item, DefineMiddleware) and item.middleware is SecurityMiddlewareWrapper
+            if isinstance(item, SecurityMiddlewareWrapper)
+            or (isinstance(item, DefineMiddleware) and cast("object", item.middleware) is SecurityMiddlewareWrapper)
         ]
         if any(item is not middleware for item in plugin_middleware):
             message = "Application config already contains a security middleware not owned by this plugin"
             raise ImproperlyConfiguredException(detail=message)
         if middleware in app_config.middleware:
             app_config.middleware.remove(middleware)
-        insertion_index = native_sessions[0][0] + 1 if native_sessions else len(app_config.middleware)
-        app_config.middleware.insert(insertion_index, middleware)
-        return app_config
+        native_session_index = next(
+            (index for index, item in enumerate(app_config.middleware) if self._is_native_session_middleware(item)),
+            None,
+        )
+        if native_session_index is not None:
+            app_config.middleware.insert(native_session_index + 1, middleware)
+        else:
+            app_config.middleware.append(middleware)
 
     def receive_route(self, route: BaseRoute) -> None:
         """Compile every initial or dynamically registered route.
@@ -239,7 +282,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         native_csrf: CSRFConfig | None = None,
         session_cookie: str | None = None,
         csrf_extra_cookies: frozenset[str] = frozenset(),
-    ) -> tuple[SecurityRuntimeConfig[UserT], DefineMiddleware]:
+    ) -> tuple[SecurityRuntimeConfig[UserT], ASGIMiddleware]:
         if self._runtime_config is None:
             slots = list(self.config.slots)
             mechanisms = list(self.config.mechanisms)
@@ -317,7 +360,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 csrf_session_cookie=session_cookie,
                 csrf_extra_cookies=csrf_extra_cookies,
             )
-            self._middleware = DefineMiddleware(SecurityMiddlewareWrapper, config=self._runtime_config)
+            self._middleware = SecurityMiddlewareWrapper(config=self._runtime_config)
         elif (
             self._runtime_config.native_csrf,
             self._runtime_config.csrf_session_cookie,
@@ -325,7 +368,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         ) != (native_csrf, session_cookie, csrf_extra_cookies):
             message = "SecurityPlugin cannot share different native CSRF or session cookie configurations"
             raise ImproperlyConfiguredException(detail=message)
-        return self._runtime_config, cast("DefineMiddleware", self._middleware)
+        return self._runtime_config, cast("ASGIMiddleware", self._middleware)
 
     def _build_configured_providers(
         self,
@@ -360,7 +403,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             )
             raise ImproperlyConfiguredException(detail=message)
         return WebSocketConnectTokenIssuer(
-            app=scope["litestar_app"],
+            app=Litestar.from_scope(scope),
             store=connect_token_store,
             clock=websocket_config.clock,
             ttl=websocket_config.connect_token_ttl,
@@ -461,10 +504,21 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             self._exclusion_lifespan = exclusion_lifespan
         self._append_lifespan(app_config, self._exclusion_lifespan)
 
-    def _validate_dependency_map(self, dependencies: Mapping[str, object] | None, owner: str) -> None:
-        for name in _RESERVED_DEPENDENCIES:
-            if dependencies and name in dependencies and dependencies[name] is not self._providers[name]:
-                message = f"Reserved security dependency {name!r} collides at the {owner} ownership level"
+    def _has_csp_nonces(self) -> bool:
+        headers = self.config.headers
+        return headers is not None and headers.csp is not None and bool(headers.csp.nonce_directives)
+
+    def _validate_dependency_map(
+        self, dependencies: object, owner: str, *, csp_nonce_provider: object | None = None
+    ) -> None:
+        if dependencies is None:
+            return
+        expected: dict[object, object] = dict(self._providers.items())
+        if csp_nonce_provider is not None:
+            expected["csp_nonce"] = csp_nonce_provider
+        for key, provider in iter_dependency_entries(dependencies):
+            if key in expected and provider is not expected[key]:
+                message = f"Reserved security dependency {key!r} collides at the {owner} ownership level"
                 raise ImproperlyConfiguredException(detail=message)
 
     @staticmethod
@@ -476,7 +530,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             message = "OpenAPI config contains competing root native security declarations"
             raise ImproperlyConfiguredException(detail=message)
         for route_handler in app_config.route_handlers:
-            for layer in SecurityPlugin._iter_route_handler_layers(route_handler):
+            for layer in iter_handler_layers(route_handler):
                 native_security = getattr(layer, "security", None)
                 if isinstance(native_security, Sequence) and not isinstance(native_security, str) and native_security:
                     owner = SecurityPlugin._owner_name(layer).title()
@@ -516,7 +570,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if not isinstance(config, CSRFConfig):
             message = "Native CSRF configuration must be a Litestar CSRFConfig"
             raise ImproperlyConfiguredException(detail=message)
-        if config.exclude is not None:
+        if config.exclude is not None or getattr(config, "exclude_path_pattern", None) is not None:
             message = (
                 "Native CSRF path exclusions are forbidden; use compiled route policy (`auth=`) or csrf_required=True"
             )
@@ -564,7 +618,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             return
         route_handlers = self._local_auth_route_handlers
         if route_handlers is None:
-            route_handlers = local_auth.build_route_handlers(wire=self.config.wire_policy())
+            route_handlers = local_auth.build_route_handlers(
+                wire=self.config.wire_policy(), dependency_scope=app_dependency_scope(app_config)
+            )
             self._local_auth_route_handlers = route_handlers
         self._append_route_handlers(app_config, route_handlers)
 
@@ -676,6 +732,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 route_prefix=prefixes.pop(),
                 docs=docs,
                 wire=self.config.wire_policy(),
+                dependency_scope=app_dependency_scope(app_config),
             )
             route_handlers = (router,)
             self._mfa_route_handlers = route_handlers
@@ -687,7 +744,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             return
         route_handlers = self._oauth_route_handlers
         if route_handlers is None:
-            route_handlers = oauth.build_route_handlers(wire=self.config.wire_policy())
+            route_handlers = oauth.build_route_handlers(
+                wire=self.config.wire_policy(), dependency_scope=app_dependency_scope(app_config)
+            )
             self._oauth_route_handlers = route_handlers
         self._append_route_handlers(app_config, route_handlers)
 
@@ -844,14 +903,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         return None
 
     @staticmethod
-    def _iter_owned_dependency_maps(app_config: AppConfig) -> Iterator[tuple[Mapping[str, object] | None, str]]:
+    def _iter_owned_dependency_maps(app_config: AppConfig) -> Iterator[tuple[object, str]]:
         seen: set[int] = set()
         for route_handler in app_config.route_handlers:
-            for layer in SecurityPlugin._iter_route_handler_layers(route_handler):
+            for layer in iter_handler_layers(route_handler):
                 if id(layer) in seen:
                     continue
                 seen.add(id(layer))
-                yield (SecurityPlugin._layer_dependencies(layer), SecurityPlugin._owner_name(layer))
+                yield (getattr(layer, "dependencies", None), SecurityPlugin._owner_name(layer))
 
     @staticmethod
     def _provide_principal(scope: Scope) -> Principal[Any]:
@@ -880,28 +939,3 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if not isinstance(value, LocalAuthConfig):
             message = "Security local authentication must be a LocalAuthConfig"
             raise ImproperlyConfiguredException(detail=message)
-
-    @staticmethod
-    def _iter_route_handler_layers(route_handler: object) -> Iterator[object]:
-        if isinstance(route_handler, Router):
-            for route in route_handler.routes:
-                candidates = (
-                    *cast("tuple[BaseRouteHandler, ...]", getattr(route, "route_handlers", ())),
-                    getattr(route, "route_handler", None),
-                )
-                for handler in candidates:
-                    if isinstance(handler, BaseRouteHandler):
-                        yield from handler.ownership_layers
-        elif isinstance(route_handler, type) and issubclass(route_handler, Controller):
-            yield route_handler
-            for name in dir(route_handler):
-                value = getattr(route_handler, name)
-                if isinstance(value, BaseRouteHandler):
-                    yield value
-        elif isinstance(route_handler, BaseRouteHandler):
-            yield route_handler
-
-    @staticmethod
-    def _layer_dependencies(layer: object) -> Mapping[str, object] | None:
-        dependencies = getattr(layer, "dependencies", None)
-        return cast("Mapping[str, object]", dependencies) if isinstance(dependencies, Mapping) else None

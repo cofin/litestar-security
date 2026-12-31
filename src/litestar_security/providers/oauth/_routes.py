@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import msgspec
 from litestar import Controller, Request, Response, Router, get, post
 from litestar.datastructures import CacheControlHeader, Cookie
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.enums import RequestEncodingType
 from litestar.exceptions import (
     ClientException,
@@ -22,7 +22,6 @@ from litestar.exceptions import (
     TooManyRequestsException,
 )
 from litestar.exceptions.responses import create_exception_response  # pyright: ignore[reportUnknownVariableType] - Litestar returns an unparameterized Response
-from litestar.middleware._internal.exceptions.middleware import get_exception_handler  # pyright: ignore[reportUnknownVariableType] - Litestar types the resolved handler unparameterized
 from litestar.openapi.datastructures import ResponseSpec
 from litestar.params import Body, FromPath, FromQuery, JSONBody, QueryParameter, SkipValidation
 from litestar.response import Redirect
@@ -36,9 +35,8 @@ from litestar.status_codes import (
     HTTP_429_TOO_MANY_REQUESTS,
     HTTP_503_SERVICE_UNAVAILABLE,
 )
-from litestar.types import Empty
-from litestar.utils.scope.state import ScopeState
 
+from litestar_security._compat import make_provider, resolve_exception_handler, resolve_exception_handlers
 from litestar_security._docs import ROUTE_TAGS, RouteDocs, apply_route_docs, raised_denial
 from litestar_security._dto import apply_wire_dtos
 from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, FrozenDict
@@ -1569,20 +1567,23 @@ class OAuthConfig:
         self.route_prefix = normalized_prefix
         self.register_routes = register_routes
         self.response_modes = resolved_modes
-        self._route_handlers: dict[WirePolicy, tuple[Router, ...]] = {}
+        self._route_handlers: dict[tuple[WirePolicy, str], tuple[Router, ...]] = {}
 
-    def build_route_handlers(self, *, wire: "WirePolicy | None" = None) -> tuple[Router, ...]:
+    def build_route_handlers(
+        self, *, wire: "WirePolicy | None" = None, dependency_scope: str = "app"
+    ) -> tuple[Router, ...]:
         """Build and cache generated OAuth routes.
 
-        One router is cached per wire policy rather than one overall, so a
-        router stays a pure function of the configuration that caches it and two
-        applications sharing this configuration with different casing each get
-        their own.
+        One router is cached per wire policy and dependency scope rather than
+        one overall, so a router stays a pure function of the configuration
+        that caches it and two applications sharing this configuration with
+        different casing each get their own.
 
         Args:
             wire: How the generated bodies are spelled on the wire. Defaults to
                 the field names as Python spells them, with unknown members
                 rejected.
+            dependency_scope: Lifetime scope for singleton service providers.
 
         Returns:
             One router, or an empty tuple when ``register_routes`` is ``False``.
@@ -1591,9 +1592,12 @@ class OAuthConfig:
         if not self.register_routes:
             return ()
         policy = WirePolicy() if wire is None else wire
-        cached = self._route_handlers.get(policy)
+        cache_key = (policy, dependency_scope)
+        cached = self._route_handlers.get(cache_key)
         if cached is None:
-            cached = self._route_handlers[policy] = (build_oauth_routes(self, policy),)
+            cached = self._route_handlers[cache_key] = (
+                build_oauth_routes(self, policy, dependency_scope=dependency_scope),
+            )
         return cached
 
     @staticmethod
@@ -1640,13 +1644,16 @@ class OAuthConfig:
         )
 
 
-def build_oauth_routes(config: OAuthConfig, wire: "WirePolicy | None" = None) -> Router:
+def build_oauth_routes(
+    config: OAuthConfig, wire: "WirePolicy | None" = None, *, dependency_scope: str = "app"
+) -> Router:
     """Build native generated OAuth lifecycle routes.
 
     Args:
         config: Validated provider route configuration.
         wire: How the request and response bodies are spelled. Defaults to the
             field names as Python spells them, with unknown members rejected.
+        dependency_scope: Lifetime scope for singleton service providers.
 
     Returns:
         One no-store router.
@@ -1660,13 +1667,15 @@ def build_oauth_routes(config: OAuthConfig, wire: "WirePolicy | None" = None) ->
     def provide_callback_redirects() -> _CallbackRedirects:
         return callback_redirects
 
-    oidc_dependencies: dict[str, Provide] = {}
+    oidc_dependencies: dict[str, Any] = {}
     if config.oidc_service is not None:
 
         def provide_oidc_service() -> OIDCLogoutLifecycleService:
             return cast("OIDCLogoutLifecycleService", config.oidc_service)
 
-        oidc_dependencies["oidc_service"] = Provide(provide_oidc_service, sync_to_thread=False, use_cache=False)
+        oidc_dependencies["oidc_service"] = make_provider(
+            provide_oidc_service, key="oidc_service", scope=dependency_scope, sync_to_thread=False
+        )
 
     route_handlers: list[type[Controller]] = [_OAuthController]
     if "query" in config.response_modes:
@@ -1686,9 +1695,14 @@ def build_oauth_routes(config: OAuthConfig, wire: "WirePolicy | None" = None) ->
                 opt={GENERATED_ROUTE_OPT_KEY: True},
                 exception_handlers=_oauth_exception_handlers(),
                 dependencies={
-                    "oauth_service": Provide(provide_oauth_service, sync_to_thread=False, use_cache=False),
-                    "oauth_callback_redirects": Provide(
-                        provide_callback_redirects, sync_to_thread=False, use_cache=False
+                    "oauth_service": make_provider(
+                        provide_oauth_service, key="oauth_service", scope=dependency_scope, sync_to_thread=False
+                    ),
+                    "oauth_callback_redirects": make_provider(
+                        provide_callback_redirects,
+                        key="oauth_callback_redirects",
+                        scope=dependency_scope,
+                        sync_to_thread=False,
                     ),
                     **oidc_dependencies,
                 },
@@ -1736,9 +1750,8 @@ def _oauth_exception_handlers() -> (
         redundant to mypy yet required by pyright because Litestar types that
         helper with an unparameterized ``Response``.
         """
-        state = cast("Any", ScopeState.from_scope(request.scope))
-        handlers = state.exception_handlers
-        application_handler = None if handlers is Empty else cast("Any", get_exception_handler(handlers, mapped))
+        handlers = resolve_exception_handlers(request.route_handler)
+        application_handler = resolve_exception_handler(handlers, mapped)
         if application_handler is not None:
             return cast("Response[Any]", application_handler(request, mapped))
         return cast("Response[Any]", create_exception_response(request=request, exc=mapped))  # type: ignore[redundant-cast]

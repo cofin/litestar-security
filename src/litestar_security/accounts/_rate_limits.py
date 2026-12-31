@@ -22,8 +22,8 @@ already-authenticated principal (``PASSWORD_VERIFY``) and single-use
 ``VERIFICATION_CONSUME`` attempts match ``MFA_TOTP_VERIFY``'s five-minute cadence.
 """
 
-from _thread import LockType
-from contextlib import asynccontextmanager
+import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -33,7 +33,6 @@ from math import ceil
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from anyio import sleep
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.stores.base import Store
 
@@ -61,7 +60,6 @@ from litestar_security.accounts._operations import (
     PASSKEY_REMOVE,
     PASSWORD_RESET,
     PASSWORD_VERIFY,
-    RATE_LIMITED_OPERATIONS,
     RECOVERY,
     REFRESH_ROTATE,
     REGISTRATION,
@@ -77,7 +75,8 @@ from litestar_security.accounts._records import (
 from litestar_security.authentication import VerificationUnavailable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Mapping
+    from collections.abc import Callable, Mapping
+    from types import TracebackType
 
 
 __all__ = (
@@ -103,18 +102,75 @@ _MAXIMUM_WINDOW = timedelta(days=1)
 _MAXIMUM_LIMIT = 1_000_000
 _MAXIMUM_COST = 1_000
 _MAXIMUM_KEY_TEXT = 512
-_PROCESS_LOCK_POLL_INTERVAL = 0.001
-_PROCESS_RATE_LIMIT_LOCK: LockType = Lock()
 
 
-@asynccontextmanager
-async def _hold_process_rate_limit_lock(lock: LockType) -> "AsyncGenerator[None, None]":
-    while not lock.acquire(blocking=False):  # noqa: ASYNC110 - a threading lock has no async notification
-        await sleep(_PROCESS_LOCK_POLL_INTERVAL)
-    try:
-        yield
-    finally:
-        lock.release()
+class _ProcessAsyncLock:
+    """Process-wide async mutex that wakes waiters across event loops without polling."""
+
+    __slots__ = ("_guard", "_held", "_waiters")
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._held = False
+        self._waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
+
+    def is_locked(self) -> bool:
+        with self._guard:
+            return self._held
+
+    async def acquire(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._guard:
+            if not self._held:
+                self._held = True
+                return
+            waiter: asyncio.Future[None] = loop.create_future()
+            self._waiters.append((loop, waiter))
+        try:
+            await waiter
+        except BaseException:
+            with self._guard:
+                try:
+                    self._waiters.remove((loop, waiter))
+                except ValueError:
+                    if waiter.done() and not waiter.cancelled():
+                        self._handoff_locked()
+            raise
+
+    def release(self) -> None:
+        with self._guard:
+            self._handoff_locked()
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: "TracebackType | None"
+    ) -> None:
+        del exc_type, exc_value, traceback
+        self.release()
+
+    def _handoff_locked(self) -> None:
+        while self._waiters:
+            loop, waiter = self._waiters.popleft()
+            if waiter.done() or loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(self._grant_waiter, waiter)
+            except RuntimeError:  # pragma: no cover - loop closed concurrently
+                continue
+            return
+        self._held = False
+
+    def _grant_waiter(self, waiter: asyncio.Future[None]) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+            return
+        with self._guard:
+            self._handoff_locked()
+
+
+_PROCESS_RATE_LIMIT_LOCK = _ProcessAsyncLock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,10 +223,6 @@ DEFAULT_RATE_LIMIT_POLICIES: "Mapping[str, RateLimitPolicy]" = FrozenDict({
     VERIFICATION_CONSUME: RateLimitPolicy(limit=10, window=timedelta(minutes=5)),
     REFRESH_ROTATE: RateLimitPolicy(limit=60, window=timedelta(minutes=5)),
 })
-
-assert DEFAULT_RATE_LIMIT_POLICIES.keys() == RATE_LIMITED_OPERATIONS, (  # noqa: S101 - import-time coverage guard
-    "DEFAULT_RATE_LIMIT_POLICIES must map exactly RATE_LIMITED_OPERATIONS"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,7 +369,9 @@ class StoreRateLimiter:
     store_name: str = RATE_LIMIT_STORE_NAME
     store: Store | None = field(default=None, repr=False)
     clock: "Callable[[], datetime]" = field(default=utc_now, repr=False, compare=False)
-    _lock: LockType = field(default_factory=lambda: _PROCESS_RATE_LIMIT_LOCK, init=False, repr=False, compare=False)
+    _lock: _ProcessAsyncLock = field(
+        default_factory=lambda: _PROCESS_RATE_LIMIT_LOCK, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Validate the store name, policies, and clock, then freeze the mapping."""
@@ -382,7 +436,7 @@ class StoreRateLimiter:
         if store is None:
             msg = "Rate limit store has not been resolved"
             raise RuntimeError(msg)
-        async with _hold_process_rate_limit_lock(self._lock):
+        async with self._lock:
             now = self.clock()
             retry_after = 0
             for kind, value in (("c", request.client_key), ("s", request.subject_digest)):

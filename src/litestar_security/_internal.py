@@ -1,6 +1,6 @@
 """Runtime primitives shared across the package with no first-party dependency."""
 
-from typing import TYPE_CHECKING, NoReturn, TypeVar
+from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 from typing_extensions import Self
 
@@ -10,6 +10,7 @@ __all__ = (
     "RUNTIME_PLAN_OPT_KEY",
     "SAFE_HTTP_METHODS",
     "FrozenDict",
+    "scope_state",
 )
 
 _KT = TypeVar("_KT")
@@ -58,3 +59,9 @@ class FrozenDict(dict[_KT, _VT]):
 
     def __reduce__(self) -> tuple[type[Self], tuple[dict[_KT, _VT]]]:
         return (type(self), (dict(self),))
+
+
+def scope_state(scope: object) -> dict[str, object]:
+    """Return the mutable ``scope["state"]`` dictionary without touching top-level keys."""
+    scope_data = cast("dict[str, object]", scope)
+    return cast("dict[str, object]", scope_data.setdefault("state", {}))
