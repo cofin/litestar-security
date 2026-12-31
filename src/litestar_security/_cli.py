@@ -6,7 +6,7 @@ from litestar.routes import HTTPRoute
 
 from litestar_security.__metadata__ import __project__, __version__
 from litestar_security._compat import get_cli_console, iter_http_handlers, resolve_guards, unwrap_guard_callable
-from litestar_security._internal import RUNTIME_PLAN_OPT_KEY, SAFE_HTTP_METHODS
+from litestar_security._internal import SAFE_HTTP_METHODS, resolve_handler_plan
 from litestar_security._typing import MissingDependencyError
 from litestar_security.authentication import is_generated_options_handler
 from litestar_security.guards import AuthorizationPredicate
@@ -90,18 +90,7 @@ def _handlers(route: "BaseRoute") -> "list[tuple[str, BaseRouteHandler]]":
 
 
 def _plan_for(app: "Litestar", route_handler: "BaseRouteHandler") -> "SecurityRuntimePlan | None":
-    plugins = getattr(app, "plugins", None)
-    if plugins is not None and hasattr(plugins, "get"):
-        try:
-            plugin = plugins.get("SecurityPlugin")
-        except KeyError:
-            plugin = None
-        plan_lookup = getattr(plugin, "plan_for", None)
-        if callable(plan_lookup):
-            resolved = cast("SecurityRuntimePlan | None", plan_lookup(route_handler))
-            if resolved is not None:
-                return resolved
-    return cast("SecurityRuntimePlan | None", route_handler.opt.get(RUNTIME_PLAN_OPT_KEY))
+    return cast("SecurityRuntimePlan | None", resolve_handler_plan(app, route_handler))
 
 
 def _render_plain(rows: "Sequence[tuple[str, ...]]", summary: str, warning: str | None) -> None:

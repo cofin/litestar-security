@@ -72,6 +72,7 @@ from litestar_security import (
     csp_nonce,
 )
 from litestar_security._cli import register, security_group
+from litestar_security._compat import iter_http_handlers
 from litestar_security._docs import RouteDocs
 from litestar_security._dto import wire_struct
 from litestar_security.accounts import (
@@ -571,7 +572,11 @@ def _http_plan(app: Litestar, path: str, method: str = "GET") -> SecurityRuntime
     route_value = next(
         route_value for route_value in app.routes if isinstance(route_value, HTTPRoute) and route_value.path == path
     )
-    return cast("SecurityRuntimePlan", route_value.route_handler_map[method][0].opt["litestar_security_plan"])
+    handler = dict(iter_http_handlers(route_value))[method]
+    plugin = app.plugins.get(SecurityPlugin)
+    plan = plugin.plan_for(handler)
+    assert plan is not None
+    return plan
 
 
 def _operation_security(app: Litestar, path: str) -> list[dict[str, list[str]]] | None:
@@ -3861,14 +3866,16 @@ def test_session_capable_routes_require_and_derive_declared_csrf_enforcement() -
         for route_value in app.routes
         if isinstance(route_value, HTTPRoute) and route_value.path == "/bearer"
     )
-    assert bearer_route.route_handler_map["POST"][0].opt[csrf_config.exclude_from_csrf_key] is True
-    assert session_route.route_handler_map["OPTIONS"][0].opt[csrf_config.exclude_from_csrf_key] is True
+    bearer_post = dict(iter_http_handlers(bearer_route))["POST"]
+    assert bearer_post.opt[csrf_config.exclude_from_csrf_key] is True
+    assert _http_plan(app, "/session", "OPTIONS").csrf_required is False
     assert app.openapi_schema.paths["/session"].post.security == [{"session": []}]
     assert app.openapi_schema.paths["/hybrid"].post.security == [{"session": []}, {"bearer": []}]
     assert app.openapi_schema.paths["/bearer"].post.security == [{"bearer": []}]
 
     with TestClient(app) as client:
         auth_headers = {"x-auth-session": "valid"}
+        assert client.options("/session").status_code == 204
         assert client.post("/session", headers=auth_headers).status_code == 403
         assert client.post("/bearer", headers={"x-auth-bearer": "valid"}).status_code == 201
         assert client.post("/hybrid", headers={"x-auth-bearer": "valid"}).status_code == 403
@@ -3881,11 +3888,11 @@ def test_session_capable_routes_require_and_derive_declared_csrf_enforcement() -
             == 201
         )
 
-    bearer_route.route_handler_map["POST"][0].opt["litestar_security_csrf"] = False
+    bearer_post.opt["litestar_security_csrf"] = False
     with pytest.raises(ImproperlyConfiguredException, match=r"Conflicting compiled native CSRF.*POST /bearer"):
         security_plugin.receive_route(bearer_route)
-    bearer_route.route_handler_map["POST"][0].opt["litestar_security_csrf"] = True
-    bearer_route.route_handler_map["POST"][0].opt[csrf_config.exclude_from_csrf_key] = False
+    bearer_post.opt["litestar_security_csrf"] = True
+    bearer_post.opt[csrf_config.exclude_from_csrf_key] = False
     with pytest.raises(ImproperlyConfiguredException, match=r"Conflicting compiled native CSRF.*POST /bearer"):
         security_plugin.receive_route(bearer_route)
     session_route.route_handler_map["POST"][0].opt[csrf_config.exclude_from_csrf_key] = True

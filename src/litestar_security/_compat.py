@@ -5,7 +5,8 @@ Litestar 2 helpers live in :mod:`litestar_security._v2`, which is imported
 lazily only when Litestar 2 features are detected so Litestar 3 never loads it.
 """
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from copy import copy
 from dataclasses import replace
 from importlib import import_module
 from inspect import getmro
@@ -35,21 +36,29 @@ __all__ = (
     "HAS_OWNERSHIP_LAYERS",
     "HAS_PROVIDER",
     "HAS_TYPE_DEPENDENCY",
+    "DTOBackendBase",
+    "WireBackendBase",
     "app_dependency_scope",
+    "apply_router_docs",
     "build_annotation_for_backend",
     "build_middleware_constraints",
     "clone_handler",
     "dto_backend_base",
     "dto_backend_cls",
     "get_cli_console",
+    "handler_ownership_layers",
+    "init_dto_subclass",
     "is_body_field",
     "iter_dependency_entries",
     "iter_handler_layers",
     "iter_http_handlers",
     "iter_router_entries",
+    "join_paths",
     "make_provider",
     "openapi_handler_modules",
     "options_handler_creator",
+    "prepare_route_entry",
+    "register_union_backend",
     "replace_openapi_config",
     "resolve_exception_handler",
     "resolve_exception_handlers",
@@ -57,6 +66,7 @@ __all__ = (
     "resolve_response_class",
     "resolve_security",
     "resolve_signature_namespace",
+    "transform_router_handlers",
     "unwrap_guard_callable",
     "wrap_csrf_middleware",
     "wrap_exception_handler",
@@ -366,3 +376,297 @@ def build_annotation_for_backend(
         message = "Litestar build_annotation_for_backend is unavailable"
         raise RuntimeError(message)
     return helper(model_type, field_definition, transfer_model)
+
+
+if TYPE_CHECKING:
+    from litestar.dto._backend import DTOBackend as DTOBackendBase
+    from litestar.dto._backend import DTOBackend as WireBackendBase
+else:
+    DTOBackendBase = dto_backend_cls()
+    WireBackendBase = dto_backend_base()
+
+
+def init_dto_subclass(cls: type[Any]) -> None:
+    """Initialize Litestar 2 per-subclass backend storage; no-op on Litestar 3."""
+    if HAS_DTO_CODEGEN_BACKEND:
+        _v2_module().init_dto_subclass(cls)
+
+
+def register_union_backend(dto_cls: type[Any], handler_id: str, build: Callable[[], Any]) -> Any:  # noqa: ANN401 - returns DTOBackend on v3 or None on v2
+    """Register or return one return-only union DTO backend across v2 and v3."""
+    if HAS_DTO_CODEGEN_BACKEND:
+        return _v2_module().register_union_backend(dto_cls, handler_id, build)
+    return build()
+
+
+def handler_ownership_layers(handler: BaseRouteHandler) -> tuple[object, ...] | None:
+    """Return Litestar 2 ownership layers, or ``None`` on Litestar 3."""
+    if HAS_OWNERSHIP_LAYERS:
+        return cast("tuple[object, ...]", _v2_module().handler_ownership_layers(handler))
+    return None
+
+
+def join_paths(*parts: str) -> str:
+    """Join route path segments into one normalized absolute Litestar path."""
+    segments = [part.strip("/") for part in parts if part and part.strip("/")]
+    return "/" + "/".join(segments)
+
+
+def _iter_controller_handler_items(controller_cls: type[Controller]) -> list[tuple[str, BaseRouteHandler]]:
+    items: list[tuple[str, BaseRouteHandler]] = []
+    seen_names: set[str] = set()
+    for base in controller_cls.__mro__:
+        if base in {Controller, object}:
+            continue
+        for attr_name, value in base.__dict__.items():
+            if attr_name in seen_names:
+                continue
+            seen_names.add(attr_name)
+            if isinstance(value, BaseRouteHandler):
+                items.append((attr_name, value))
+    return items
+
+
+def _clone_handler_docs(
+    handler: BaseRouteHandler,
+    *,
+    renames: Mapping[str, str],
+    rename_tags: Callable[[Sequence[str] | None, Mapping[str, str]], tuple[str, ...] | None],
+    transform_operation_id: Callable[[str | None], str | None],
+    transform_route_name: Callable[[str | None], str | None],
+) -> BaseRouteHandler:
+    changes: dict[str, Any] = {"name": transform_route_name(handler.name)}
+    if hasattr(handler, "tags"):
+        changes["tags"] = rename_tags(cast("Sequence[str] | None", getattr(handler, "tags", None)), renames)
+    if hasattr(handler, "operation_id"):
+        changes["operation_id"] = transform_operation_id(cast("str | None", getattr(handler, "operation_id", None)))
+    return cast("BaseRouteHandler", clone_handler(handler, **changes))
+
+
+def apply_router_docs(
+    router: Router,
+    *,
+    renames: Mapping[str, str],
+    rename_tags: Callable[[Sequence[str] | None, Mapping[str, str]], tuple[str, ...] | None],
+    transform_operation_id: Callable[[str | None], str | None],
+    transform_route_name: Callable[[str | None], str | None],
+) -> Router:
+    """Rewrite tags, operation IDs, and route names on a freshly built router across v2 and v3."""
+    if HAS_OWNERSHIP_LAYERS:
+        return cast(
+            "Router",
+            _v2_module().apply_route_docs_v2(
+                router,
+                renames=renames,
+                rename_tags=rename_tags,
+                transform_operation_id=transform_operation_id,
+                transform_route_name=transform_route_name,
+            ),
+        )
+
+    def _transform_entry(entry: object) -> object:
+        result: object = entry
+        if isinstance(entry, Router):
+            cloned = copy(entry)
+            cloned.tags = list(rename_tags(cloned.tags, renames) or ())
+            children = tuple(
+                _transform_entry(child) for child in cast("Sequence[object]", getattr(entry, "route_handlers", ()))
+            )
+            cast("Any", cloned).route_handlers = children
+            result = cloned
+        elif isinstance(entry, type) and issubclass(entry, Controller):
+            updated_attrs: dict[str, Any] = {"__module__": entry.__module__}
+            controller_tags = cast("Sequence[str] | None", getattr(entry, "tags", None))
+            if controller_tags is not None:
+                updated_attrs["tags"] = rename_tags(controller_tags, renames)
+            for attr_name, handler in _iter_controller_handler_items(entry):
+                updated_attrs[attr_name] = _clone_handler_docs(
+                    handler,
+                    renames=renames,
+                    rename_tags=rename_tags,
+                    transform_operation_id=transform_operation_id,
+                    transform_route_name=transform_route_name,
+                )
+            result = type(entry.__name__, (entry,), updated_attrs)
+        elif isinstance(entry, BaseRouteHandler):
+            result = _clone_handler_docs(
+                entry,
+                renames=renames,
+                rename_tags=rename_tags,
+                transform_operation_id=transform_operation_id,
+                transform_route_name=transform_route_name,
+            )
+        return result
+
+    return cast("Router", _transform_entry(router))
+
+
+def _merge_namespace(base_ns: Mapping[str, Any], layer: object) -> dict[str, Any]:
+    merged = dict(base_ns)
+    layer_ns = getattr(layer, "signature_namespace", None)
+    if isinstance(layer_ns, Mapping):
+        merged.update(cast("Mapping[str, Any]", layer_ns))
+    return merged
+
+
+def _transform_controller_handlers(
+    controller_cls: type[Controller],
+    namespace: Mapping[str, Any],
+    transform: Callable[[BaseRouteHandler, Mapping[str, Any]], Mapping[str, Any]],
+) -> type[Controller]:
+    next_ns = _merge_namespace(namespace, controller_cls)
+    updated_attrs: dict[str, Any] = {}
+    for attr_name, handler in _iter_controller_handler_items(controller_cls):
+        changes = transform(handler, _merge_namespace(next_ns, handler))
+        if changes:
+            updated_attrs[attr_name] = clone_handler(handler, **changes)
+    if not updated_attrs:
+        return controller_cls
+    updated_attrs["__module__"] = controller_cls.__module__
+    return type(controller_cls.__name__, (controller_cls,), updated_attrs)
+
+
+def _walk_router_handlers(
+    entry: object,
+    namespace: Mapping[str, Any],
+    transform: Callable[[BaseRouteHandler, Mapping[str, Any]], Mapping[str, Any]],
+) -> object:
+    result: object = entry
+    if isinstance(entry, Router):
+        next_ns = _merge_namespace(namespace, entry)
+        old_children = tuple(cast("Sequence[object]", getattr(entry, "route_handlers", ())))
+        new_children = tuple(_walk_router_handlers(child, next_ns, transform) for child in old_children)
+        if any(new is not old for new, old in zip(new_children, old_children, strict=True)):
+            cloned = copy(entry)
+            cast("Any", cloned).route_handlers = new_children
+            result = cloned
+    elif isinstance(entry, type) and issubclass(entry, Controller):
+        result = _transform_controller_handlers(entry, namespace, transform)
+    elif isinstance(entry, BaseRouteHandler):
+        changes = transform(entry, _merge_namespace(namespace, entry))
+        if changes:
+            result = clone_handler(entry, **changes)
+    return result
+
+
+def transform_router_handlers(
+    router: Router, transform: Callable[[BaseRouteHandler, Mapping[str, Any]], Mapping[str, Any]]
+) -> Router:
+    """Apply handler attribute changes across a freshly built router on v2 and v3."""
+    if HAS_OWNERSHIP_LAYERS:
+        for handler in iter_router_entries(router):
+            if isinstance(handler, BaseRouteHandler):
+                changes = transform(handler, resolve_signature_namespace(handler))
+                for name, value in changes.items():
+                    setattr(handler, name, value)
+        return router
+    return cast("Router", _walk_router_handlers(router, {}, transform))
+
+
+def _prepare_router(
+    router: Router,
+    *,
+    prefix: str,
+    ancestor_layers: tuple[object, ...],
+    prepare_handler: Callable[[BaseRouteHandler, str, str, tuple[object, ...]], Mapping[str, Any]],
+) -> Router:
+    if HAS_OWNERSHIP_LAYERS:
+        return cast(
+            "Router",
+            _v2_module().prepare_v2_router(
+                router,
+                prefix=prefix,
+                ancestor_layers=ancestor_layers,
+                join_paths=join_paths,
+                prepare_handler=prepare_handler,
+            ),
+        )
+    next_prefix = join_paths(prefix, router.path)
+    next_layers = (*ancestor_layers, router)
+    old_children = tuple(cast("Sequence[object]", getattr(router, "route_handlers", ())))
+    new_children = tuple(
+        prepare_route_entry(child, prefix=next_prefix, ancestor_layers=next_layers, prepare_handler=prepare_handler)
+        for child in old_children
+    )
+    if any(new is not old for new, old in zip(new_children, old_children, strict=True)):
+        cloned = copy(router)
+        cast("Any", cloned).route_handlers = new_children
+        return cloned
+    return router
+
+
+def _prepare_controller(
+    controller_cls: type[Controller],
+    *,
+    prefix: str,
+    ancestor_layers: tuple[object, ...],
+    prepare_handler: Callable[[BaseRouteHandler, str, str, tuple[object, ...]], Mapping[str, Any]],
+) -> type[Controller]:
+    next_prefix = join_paths(prefix, cast("str", getattr(controller_cls, "path", "")))
+    next_layers = (*ancestor_layers, controller_cls)
+    updated_attrs: dict[str, Any] = {}
+    for attr_name, handler in _iter_controller_handler_items(controller_cls):
+        changes = _prepare_single_handler(
+            handler, prefix=next_prefix, ancestor_layers=next_layers, prepare_handler=prepare_handler
+        )
+        if changes:
+            updated_attrs[attr_name] = clone_handler(handler, **changes)
+    if not updated_attrs:
+        return controller_cls
+    updated_attrs["__module__"] = controller_cls.__module__
+    return type(controller_cls.__name__, (controller_cls,), updated_attrs)
+
+
+def prepare_route_entry(
+    entry: object,
+    *,
+    prefix: str,
+    ancestor_layers: tuple[object, ...],
+    prepare_handler: Callable[[BaseRouteHandler, str, str, tuple[object, ...]], Mapping[str, Any]],
+) -> object:
+    """Walk one app route entry before registration and clone any handler needing changes."""
+    result: object = entry
+    if isinstance(entry, Router):
+        result = _prepare_router(entry, prefix=prefix, ancestor_layers=ancestor_layers, prepare_handler=prepare_handler)
+    elif isinstance(entry, type) and issubclass(entry, Controller):
+        result = _prepare_controller(
+            entry, prefix=prefix, ancestor_layers=ancestor_layers, prepare_handler=prepare_handler
+        )
+    elif isinstance(entry, BaseRouteHandler):
+        changes = _prepare_single_handler(
+            entry, prefix=prefix, ancestor_layers=ancestor_layers, prepare_handler=prepare_handler
+        )
+        if changes:
+            result = clone_handler(entry, **changes)
+    return result
+
+
+def _prepare_single_handler(
+    handler: BaseRouteHandler,
+    *,
+    prefix: str,
+    ancestor_layers: tuple[object, ...],
+    prepare_handler: Callable[[BaseRouteHandler, str, str, tuple[object, ...]], Mapping[str, Any]],
+) -> dict[str, Any]:
+    scope_type = (
+        "http"
+        if hasattr(handler, "http_methods")
+        else ("websocket" if type(handler).__name__.lower().startswith("websocket") else "asgi")
+    )
+    layers = (*ancestor_layers, handler)
+    paths = sorted(handler.paths) or ["/"]
+    merged: dict[str, Any] = {}
+    for handler_path in paths:
+        full_path = join_paths(prefix, handler_path)
+        changes = prepare_handler(handler, full_path, scope_type, layers)
+        if not changes:
+            continue
+        if merged and merged != dict(changes):
+            from litestar.exceptions import ImproperlyConfiguredException  # noqa: PLC0415 - localized error path
+
+            methods = getattr(handler, "http_methods", None)
+            method = ",".join(sorted(cast("Sequence[str]", methods))) if methods else scope_type
+            message = f"Conflicting compiled security runtime plan for {method} {full_path}"
+            raise ImproperlyConfiguredException(detail=message)
+        merged = dict(changes)
+    return merged

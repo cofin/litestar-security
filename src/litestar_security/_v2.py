@@ -3,8 +3,8 @@
 This module must never be imported when running against Litestar 3 (``main``).
 """
 
-from collections.abc import Iterator, Sequence
-from copy import copy
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from copy import copy, deepcopy
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,12 +25,18 @@ if TYPE_CHECKING:
     from litestar.types import ASGIApp
 
 __all__ = (
+    "V2DTOBackendBase",
+    "apply_route_docs_v2",
     "clone_handler",
     "dto_codegen_backend_cls",
+    "handler_ownership_layers",
+    "init_dto_subclass",
     "iter_handler_layers",
     "iter_router_entries",
     "make_provider",
     "openapi_controller_modules",
+    "prepare_v2_router",
+    "register_union_backend",
     "replace_openapi_config",
     "reset_resolved_security",
     "resolve_exception_handlers",
@@ -41,6 +47,15 @@ __all__ = (
     "wrap_csrf_middleware",
     "wrap_exception_handler",
 )
+
+
+class V2DTOBackendBase(DTOCodegenBackend):
+    """Litestar 2 ``DTOCodegenBackend`` base preserving caller-chosen transfer struct names."""
+
+    __slots__ = ()
+
+    def _create_transfer_model_name(self, model_name: str) -> str:
+        return model_name
 
 
 def make_provider(
@@ -161,5 +176,94 @@ def replace_openapi_config(config: OpenAPIConfig, **changes: object) -> OpenAPIC
 
 
 def dto_codegen_backend_cls() -> type[Any]:
-    """Return Litestar 2's ``DTOCodegenBackend`` base class."""
-    return DTOCodegenBackend
+    """Return Litestar 2's ``DTOCodegenBackend`` subclass."""
+    return V2DTOBackendBase
+
+
+def init_dto_subclass(cls: type[Any]) -> None:
+    """Give each narrowed Litestar 2 DTO subclass its own ``_dto_backends`` registry."""
+    cls._dto_backends = {}
+
+
+def register_union_backend(dto_cls: type[Any], handler_id: str, build: Callable[[], Any]) -> Any:  # noqa: ANN401 - matches AbstractDTO.create_for_field_definition return contract
+    """Register one return-only union backend on a Litestar 2 DTO class."""
+    backends = cast("dict[str, dict[str, Any]]", dto_cls._dto_backends).setdefault(handler_id, {})  # noqa: SLF001 - Litestar 2 backend registry
+    if "return_backend" not in backends:
+        backends["return_backend"] = build()
+    return None
+
+
+def handler_ownership_layers(handler: BaseRouteHandler) -> tuple[object, ...]:
+    """Return Litestar 2's ownership layers for one registered handler."""
+    return tuple(handler.ownership_layers)
+
+
+def apply_route_docs_v2(
+    router: Router,
+    *,
+    renames: Mapping[str, str],
+    rename_tags: Callable[[Sequence[str] | None, Mapping[str, str]], tuple[str, ...] | None],
+    transform_operation_id: Callable[[str | None], str | None],
+    transform_route_name: Callable[[str | None], str | None],
+) -> Router:
+    """Apply tag renames and handler ID/name transforms to a freshly built Litestar 2 router."""
+    handlers: dict[int, HTTPRouteHandler] = {
+        id(handler): handler
+        for route in router.routes
+        for handler in cast("tuple[HTTPRouteHandler, ...]", getattr(route, "route_handlers", ()))
+    }
+    retagged: set[int] = set()
+    for handler in handlers.values():
+        layer: Any = handler
+        while layer is not router:
+            if id(layer) not in retagged:
+                retagged.add(id(layer))
+                layer.tags = rename_tags(layer.tags, renames)
+            layer = layer.owner
+        if id(router) not in retagged:
+            retagged.add(id(router))
+            router.tags = list(rename_tags(router.tags, renames) or ())
+        handler.operation_id = transform_operation_id(cast("str | None", handler.operation_id))
+        handler.name = transform_route_name(handler.name)
+    return router
+
+
+def _iter_v2_route_handlers(route: object) -> Iterator[tuple[int | None, BaseRouteHandler]]:
+    route_handlers = cast("tuple[BaseRouteHandler, ...] | None", getattr(route, "route_handlers", None))
+    if route_handlers is not None:
+        yield from enumerate(route_handlers)
+        return
+    single = cast("BaseRouteHandler | None", getattr(route, "route_handler", None))
+    if single is not None:
+        yield None, single
+
+
+def prepare_v2_router(
+    router: Router,
+    *,
+    prefix: str,
+    ancestor_layers: tuple[object, ...],
+    join_paths: Callable[[str, str], str],
+    prepare_handler: Callable[[BaseRouteHandler, str, str, tuple[object, ...]], Mapping[str, Any]],
+) -> Router:
+    """Prepare handlers inside a Litestar 2 router without mutating the caller's router."""
+    pending: list[tuple[int, int | None, Mapping[str, Any]]] = []
+    for route_index, route in enumerate(router.routes):
+        full_path = join_paths(prefix, route.path)
+        scope_type = route.scope_type.value
+        for handler_index, handler in _iter_v2_route_handlers(route):
+            layers = (*ancestor_layers, *handler.ownership_layers)
+            changes = prepare_handler(handler, full_path, scope_type, layers)
+            if changes:
+                pending.append((route_index, handler_index, changes))
+    if not pending:
+        return router
+    copied = deepcopy(router)
+    for route_index, handler_index, changes in pending:
+        route = cast("Any", copied.routes[route_index])
+        target = route.route_handlers[handler_index] if handler_index is not None else route.route_handler
+        for name, value in changes.items():
+            setattr(target, name, value)
+        if "security" in changes:
+            reset_resolved_security(cast("HTTPRouteHandler", target))
+    return copied

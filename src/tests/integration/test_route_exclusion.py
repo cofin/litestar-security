@@ -133,7 +133,9 @@ async def _declared_asgi(scope: Scope, receive: Receive, send: Send) -> None:
 def _plan(app: Litestar, route_type: type[BaseRoute], path: str) -> SecurityRuntimePlan:
     route = next(value for value in app.routes if isinstance(value, route_type) and value.path == path)
     handler = cast("BaseRouteHandler", route.route_handler)  # type: ignore[attr-defined]
-    return cast("SecurityRuntimePlan", handler.opt["litestar_security_plan"])
+    plan = app.plugins.get(SecurityPlugin).plan_for(handler)
+    assert plan is not None
+    return plan
 
 
 @pytest.fixture(name="static_directory")

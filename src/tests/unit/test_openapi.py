@@ -1,11 +1,14 @@
 """Unit tests for pure OpenAPI configuration projection."""
 
+import warnings
 from types import MappingProxyType
 
 import pytest
-from litestar.exceptions import ImproperlyConfiguredException
+from litestar import get
+from litestar.exceptions import ImproperlyConfiguredException, LitestarDeprecationWarning
 from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.spec import Components, SecurityScheme, Tag
+from litestar.routes import HTTPRoute
 
 from litestar_security._openapi import OpenAPISchemeSet, RouteCompiler, merge_openapi_tags, prepare_openapi_config
 from litestar_security.authentication import (
@@ -166,3 +169,47 @@ def test_route_compiler_normalizes_schemes_from_openapi_config_and_caller_input(
 
     built = RouteCompiler(registry, openapi_config=OpenAPIConfig(title="T", version="1.0"))
     assert built.schemes == OpenAPISchemeSet.from_registry(registry)
+
+
+def test_prepare_and_merge_openapi_emit_no_litestar_deprecation_warning() -> None:
+    config = OpenAPIConfig(title="NoWarn", version="1.0")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", LitestarDeprecationWarning)
+        with_schemes = prepare_openapi_config(config, _scheme_set())
+        with_tags = merge_openapi_tags(with_schemes, [Tag(name="auth", description="Auth")])
+
+    assert with_tags.tags == [Tag(name="auth", description="Auth")]
+
+
+def test_receive_route_never_mutates_handler_opt_security_or_responses() -> None:
+    @get("/late", sync_to_thread=False)
+    def late() -> str:
+        return "ok"
+
+    registry = AuthenticationRegistry(
+        slots=(_OpenAPISlot("token"),),
+        mechanisms=(
+            AuthenticationMechanism(
+                authenticator=_OpenAPIAuthenticator("token", "token"),  # type: ignore[arg-type]
+                resolver=_OpenAPIResolver(),
+                scheme_name="Token",
+                security_scheme=SecurityScheme(type="http", scheme="bearer"),
+            ),
+        ),
+    )
+    compiler = RouteCompiler(registry, openapi_config=OpenAPIConfig(title="T", version="1.0"))
+    route = HTTPRoute(path="/late", route_handlers=[late])
+    handler = route.route_handlers[0]
+    original_opt = dict(handler.opt)
+    original_security = handler.security
+    original_responses = handler.responses
+
+    compiler.receive_route(route)
+
+    assert handler.opt == original_opt
+    assert handler.security == original_security
+    assert handler.responses == original_responses
+    plan = compiler.plan_for(handler)
+    assert plan is not None
+    assert plan.participant_names == frozenset({"token"})

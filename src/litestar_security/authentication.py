@@ -791,7 +791,7 @@ class SecurityRuntimeConfig(Generic[UserT]):
     registry: AuthenticationRegistry[UserT]
     resource_metadata_url: str | None = None
     websocket: WebSocketSecurityConfig = field(default_factory=WebSocketSecurityConfig)
-    plan_lookup: Callable[[Scope], SecurityRuntimePlan] | None = field(default=None, repr=False)
+    plan_lookup: Callable[[Scope], SecurityRuntimePlan | None] | None = field(default=None, repr=False)
     native_csrf: CSRFConfig | None = field(default=None, repr=False)
     csrf_session_cookie: str | None = None
     csrf_extra_cookies: frozenset[str] = frozenset()
@@ -821,8 +821,8 @@ class SecurityRuntimeConfig(Generic[UserT]):
         """Resolve generated OPTIONS, custom lookup, route opt, then default."""
         if self._is_generated_options(scope):
             return SecurityRuntimePlan(authenticate=False)
-        if self.plan_lookup is not None:
-            return self.plan_lookup(scope)
+        if self.plan_lookup is not None and (looked_up := self.plan_lookup(scope)) is not None:
+            return looked_up
         route_handler = cast("Mapping[str, object]", scope).get("route_handler")
         opt = cast("Mapping[str, object] | None", getattr(route_handler, "opt", None))
         if isinstance(opt, Mapping) and isinstance(plan := opt.get(RUNTIME_PLAN_OPT_KEY), SecurityRuntimePlan):

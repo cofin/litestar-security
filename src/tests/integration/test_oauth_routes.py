@@ -657,11 +657,42 @@ def test_oauth_config_caches_routes_and_plugin_registers_once() -> None:
     assert config.build_route_handlers() is config.build_route_handlers()
     assert set(config.build_route_handlers()[0].dependencies) == {"oauth_service", "oauth_callback_redirects"}
 
-    plugin: SecurityPlugin[object] = SecurityPlugin(SecurityConfig(oauth=config))
+    class _StubSlot:
+        name = "slot-bearer"
+
+        def extract(self, _connection: Any) -> object:
+            return NoCredentials()
+
+    class _StubAuthenticator:
+        name = "bearer"
+        slot = "slot-bearer"
+        participates_by_default = True
+
+        async def authenticate(self, _credential: object, _connection: object) -> object:
+            return InvalidCredentials()
+
+    class _StubResolver:
+        async def resolve(self, claims: str) -> Principal[object]:
+            return Principal(id=claims)
+
+    plugin: SecurityPlugin[object] = SecurityPlugin(
+        SecurityConfig(
+            slots=(_StubSlot(),),  # type: ignore[arg-type]
+            mechanisms=(
+                AuthenticationMechanism(
+                    authenticator=_StubAuthenticator(),  # type: ignore[arg-type]
+                    resolver=_StubResolver(),
+                ),
+            ),
+            oauth=config,
+        )
+    )
     app_config = plugin.on_app_init(AppConfig())
+    first_handlers = list(app_config.route_handlers)
     second = plugin.on_app_init(app_config)
 
-    assert second.route_handlers.count(config.build_route_handlers()[0]) == 1
+    assert len(second.route_handlers) == 1
+    assert second.route_handlers == first_handlers
 
 
 def test_oauth_config_can_disable_generated_routes() -> None:

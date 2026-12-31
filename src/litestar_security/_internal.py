@@ -10,6 +10,7 @@ __all__ = (
     "RUNTIME_PLAN_OPT_KEY",
     "SAFE_HTTP_METHODS",
     "FrozenDict",
+    "resolve_handler_plan",
     "scope_state",
 )
 
@@ -65,3 +66,20 @@ def scope_state(scope: object) -> dict[str, object]:
     """Return the mutable ``scope["state"]`` dictionary without touching top-level keys."""
     scope_data = cast("dict[str, object]", scope)
     return cast("dict[str, object]", scope_data.setdefault("state", {}))
+
+
+def resolve_handler_plan(app: object, handler: object) -> object | None:
+    """Resolve one handler's compiled runtime plan from ``SecurityPlugin`` or ``handler.opt``."""
+    plugins = getattr(app, "plugins", None)
+    if plugins is not None and hasattr(plugins, "get"):
+        try:
+            plugin = plugins.get("SecurityPlugin")
+        except KeyError:
+            plugin = None
+        plan_lookup = getattr(plugin, "plan_for", None)
+        if callable(plan_lookup):
+            resolved = cast("object | None", plan_lookup(handler))
+            if resolved is not None:
+                return resolved
+    opt = getattr(handler, "opt", None)
+    return cast("dict[str, object]", opt).get(RUNTIME_PLAN_OPT_KEY) if isinstance(opt, dict) else None

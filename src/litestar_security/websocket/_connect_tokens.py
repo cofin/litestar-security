@@ -20,7 +20,7 @@ from litestar.app import Litestar
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.handlers import WebsocketRouteHandler
 
-from litestar_security._internal import RUNTIME_PLAN_OPT_KEY
+from litestar_security._internal import resolve_handler_plan
 from litestar_security.context import CredentialRestrictions, Principal, SecurityContext
 from litestar_security.websocket._internal import (
     HTTP_ORIGIN_PREFIXES,
@@ -361,7 +361,7 @@ class WebSocketConnectTokenIssuer:
         if handler.name != route_name:
             message = f"WebSocket connect token route {route_name!r} does not match its registered handler name"
             raise ImproperlyConfiguredException(detail=message)
-        plan = handler.opt.get(RUNTIME_PLAN_OPT_KEY)
+        plan = resolve_handler_plan(self.app, handler)
         if plan is None:
             message = f"WebSocket connect token route {route_name!r} has no compiled security runtime plan"
             raise ImproperlyConfiguredException(detail=message)

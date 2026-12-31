@@ -32,13 +32,20 @@ from litestar_security._compat import (
 )
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, merge_route_tags
 from litestar_security._internal import SAFE_HTTP_METHODS
-from litestar_security._openapi import OpenAPISchemeSet, RouteCompiler, merge_openapi_tags, prepare_openapi_config
+from litestar_security._openapi import (
+    OPENAPI_SECURITY_OPT_KEY,
+    OpenAPISchemeSet,
+    RouteCompiler,
+    merge_openapi_tags,
+    prepare_openapi_config,
+)
 from litestar_security.authentication import (
     AuthenticationMechanism,
     AuthenticationRegistry,
     CredentialSlot,
     SecurityMiddlewareWrapper,
     SecurityRuntimeConfig,
+    SecurityRuntimePlan,
     VerificationUnavailable,
 )
 from litestar_security.config import MFAConfig, PasskeyConfig, SecurityConfig
@@ -84,6 +91,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         "_middleware",
         "_oauth_lifespan",
         "_oauth_route_handlers",
+        "_prepared_route_entries",
         "_providers",
         "_rate_limit_lifespan",
         "_route_compiler",
@@ -137,6 +145,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         self._local_auth_route_handlers: tuple[Router, ...] | None = None
         self._mfa_route_handlers: tuple[Router, ...] | None = None
         self._oauth_route_handlers: tuple[Router, ...] | None = None
+        self._prepared_route_entries: dict[int, object] = {}
         self._oauth_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
         self._rate_limit_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
         self._exclusion_lifespan: Callable[[Litestar], AbstractAsyncContextManager[None]] | None = None
@@ -213,9 +222,22 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 raised_error_schema=self.config.raised_error_schema,
                 schemes=schemes,
             )
+        self._prepared_route_entries.update(self._route_compiler.prepare_app_config(app_config))
         self._configure_exclusion_report(app_config)
         self._install_dependencies_and_middleware(app_config, middleware)
         return app_config
+
+    def plan_for(self, route_handler: object) -> SecurityRuntimePlan | None:
+        """Return the compiled security runtime plan for one registered route handler."""
+        if self._route_compiler is None:
+            return None
+        return self._route_compiler.plan_for(route_handler)
+
+    def _lookup_runtime_plan(self, scope: Scope) -> SecurityRuntimePlan | None:
+        if self._route_compiler is None:
+            return None
+        route_handler = cast("Mapping[str, object]", scope).get("route_handler")
+        return self._route_compiler.plan_for(route_handler) if route_handler is not None else None
 
     def _install_dependencies_and_middleware(self, app_config: AppConfig, middleware: ASGIMiddleware) -> None:
         app_config.dependencies.update(self._providers)
@@ -356,6 +378,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 registry=registry,
                 resource_metadata_url=resource_metadata_url,
                 websocket=self.config.websocket,
+                plan_lookup=self._lookup_runtime_plan,
                 native_csrf=native_csrf,
                 csrf_session_cookie=session_cookie,
                 csrf_extra_cookies=csrf_extra_cookies,
@@ -532,7 +555,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         for route_handler in app_config.route_handlers:
             for layer in iter_handler_layers(route_handler):
                 native_security = getattr(layer, "security", None)
-                if isinstance(native_security, Sequence) and not isinstance(native_security, str) and native_security:
+                layer_opt = getattr(layer, "opt", None)
+                if (
+                    isinstance(native_security, Sequence)
+                    and not isinstance(native_security, str)
+                    and native_security
+                    and not (isinstance(layer_opt, Mapping) and OPENAPI_SECURITY_OPT_KEY in layer_opt)
+                ):
                     owner = SecurityPlugin._owner_name(layer).title()
                     message = f"{owner} contains competing native Litestar security declarations"
                     raise ImproperlyConfiguredException(detail=message)
@@ -881,10 +910,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if handler not in lifespan_handlers:
             lifespan_handlers.append(handler)
 
-    @staticmethod
-    def _append_route_handlers(app_config: AppConfig, route_handlers: Sequence[Router]) -> None:
+    def _append_route_handlers(self, app_config: AppConfig, route_handlers: Sequence[Router]) -> None:
         for route_handler in route_handlers:
-            if not any(existing is route_handler for existing in app_config.route_handlers):
+            prepared = self._prepared_route_entries.get(id(route_handler))
+            if not any(
+                existing is route_handler or (prepared is not None and existing is prepared)
+                for existing in app_config.route_handlers
+            ):
                 app_config.route_handlers.append(route_handler)
 
     @staticmethod
