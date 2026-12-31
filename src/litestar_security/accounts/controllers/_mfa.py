@@ -288,7 +288,9 @@ _MFA_BAD_REQUEST_RESPONSES = {
 
 _MFA_CONFLICT_RESPONSES = {
     **_MFA_BAD_REQUEST_RESPONSES,
-    HTTP_409_CONFLICT: ResponseSpec(OperationMessage, description="The change would remove the final login method."),
+    HTTP_409_CONFLICT: ResponseSpec(
+        OperationMessage, description="The change would remove the final login method.", generate_examples=False
+    ),
 }
 
 

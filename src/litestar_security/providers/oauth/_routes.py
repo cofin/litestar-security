@@ -2091,7 +2091,9 @@ class _OAuthQueryCallbackController(Controller):
         responses={
             **_OAUTH_PUBLIC_RESPONSES,
             HTTP_303_SEE_OTHER: ResponseSpec(
-                data_container=None, description="A redirect to the transaction's return destination."
+                data_container=None,
+                description="A redirect to the transaction's return destination.",
+                generate_examples=False,
             ),
         },
         auth=public(),
@@ -2139,7 +2141,9 @@ class _OAuthFormPostCallbackController(Controller):
         responses={
             **_OAUTH_PUBLIC_RESPONSES,
             HTTP_303_SEE_OTHER: ResponseSpec(
-                data_container=None, description="A redirect to the transaction's return destination."
+                data_container=None,
+                description="A redirect to the transaction's return destination.",
+                generate_examples=False,
             ),
         },
         auth=public(),

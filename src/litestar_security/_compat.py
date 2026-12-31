@@ -10,16 +10,18 @@ from copy import copy
 from dataclasses import replace
 from importlib import import_module
 from inspect import getmro
+from types import MemberDescriptorType
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar import di as litestar_di
 from litestar.controller import Controller
+from litestar.enums import ScopeType
 from litestar.exceptions import HTTPException
 from litestar.handlers.base import BaseRouteHandler
 from litestar.openapi.plugins import OpenAPIRenderPlugin
 from litestar.params import BodyKwarg
 from litestar.router import Router
-from litestar.routes import HTTPRoute
+from litestar.routes import BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.status_codes import HTTP_500_INTERNAL_SERVER_ERROR
 
 if TYPE_CHECKING:
@@ -53,6 +55,7 @@ __all__ = (
     "iter_http_handlers",
     "iter_router_entries",
     "join_paths",
+    "layer_attr",
     "make_provider",
     "openapi_handler_modules",
     "options_handler_creator",
@@ -65,6 +68,7 @@ __all__ = (
     "resolve_response_class",
     "resolve_security",
     "resolve_signature_namespace",
+    "route_scope_type",
     "transform_router_handlers",
     "unwrap_guard_callable",
     "wrap_csrf_middleware",
@@ -223,18 +227,36 @@ def resolve_exception_handlers(handler: BaseRouteHandler) -> Mapping[Any, Any]:
     return cast("Mapping[Any, Any]", getattr(handler, "exception_handlers", None) or {})
 
 
+def layer_attr(layer: object, name: str, default: Any = None) -> Any:  # noqa: ANN401 - arbitrary layer metadata attribute
+    """Read one layer attribute, treating slotted ``Controller`` class descriptors as absent."""
+    value = getattr(layer, name, default)
+    return default if isinstance(value, MemberDescriptorType) else value
+
+
+def route_scope_type(route: BaseRoute) -> str:
+    """Return ``'http'``, ``'websocket'``, or ``'asgi'`` for ``route`` across Litestar 2 and 3."""
+    scope_type = layer_attr(route, "scope_type")
+    if scope_type is not None:
+        return str(getattr(scope_type, "value", scope_type))
+    if isinstance(route, HTTPRoute):
+        return ScopeType.HTTP.value
+    if isinstance(route, WebSocketRoute):
+        return ScopeType.WEBSOCKET.value
+    return ScopeType.ASGI.value
+
+
 def resolve_signature_namespace(handler: BaseRouteHandler) -> dict[str, Any]:
     """Return the handler's signature namespace without v3 deprecation warnings."""
     if HAS_OWNERSHIP_LAYERS:
         return cast("dict[str, Any]", _v2_module().resolve_signature_namespace(handler))
-    return dict(cast("Mapping[str, Any]", getattr(handler, "signature_namespace", None) or {}))
+    return dict(cast("Mapping[str, Any]", layer_attr(handler, "signature_namespace") or {}))
 
 
 def resolve_security(handler: "HTTPRouteHandler") -> Sequence[Any]:
     """Return the handler's OpenAPI security requirements without v3 deprecation warnings."""
     if HAS_OWNERSHIP_LAYERS:
         return cast("Sequence[Any]", _v2_module().resolve_security(handler))
-    return tuple(cast("Sequence[Any]", getattr(handler, "security", None) or ()))
+    return tuple(cast("Sequence[Any]", layer_attr(handler, "security") or ()))
 
 
 def unwrap_guard_callable(guard: object) -> object:
@@ -473,7 +495,7 @@ def apply_router_docs(
             result = cloned
         elif isinstance(entry, type) and issubclass(entry, Controller):
             updated_attrs: dict[str, Any] = {"__module__": entry.__module__}
-            controller_tags = cast("Sequence[str] | None", getattr(entry, "tags", None))
+            controller_tags = cast("Sequence[str] | None", layer_attr(entry, "tags"))
             if controller_tags is not None:
                 updated_attrs["tags"] = rename_tags(controller_tags, renames)
             for attr_name, handler in _iter_controller_handler_items(entry):
@@ -500,7 +522,7 @@ def apply_router_docs(
 
 def _merge_namespace(base_ns: Mapping[str, Any], layer: object) -> dict[str, Any]:
     merged = dict(base_ns)
-    layer_ns = getattr(layer, "signature_namespace", None)
+    layer_ns = layer_attr(layer, "signature_namespace")
     if isinstance(layer_ns, Mapping):
         merged.update(cast("Mapping[str, Any]", layer_ns))
     return merged
@@ -599,7 +621,7 @@ def _prepare_controller(
     ancestor_layers: tuple[object, ...],
     prepare_handler: Callable[[BaseRouteHandler, str, str, tuple[object, ...]], Mapping[str, Any]],
 ) -> type[Controller]:
-    next_prefix = join_paths(prefix, cast("str", getattr(controller_cls, "path", "")))
+    next_prefix = join_paths(prefix, cast("str", layer_attr(controller_cls, "path", "")))
     next_layers = (*ancestor_layers, controller_cls)
     updated_attrs: dict[str, Any] = {}
     for attr_name, handler in _iter_controller_handler_items(controller_cls):

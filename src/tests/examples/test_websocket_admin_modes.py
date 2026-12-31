@@ -9,6 +9,7 @@ from litestar.exceptions import WebSocketDisconnect
 from litestar.testing import TestClient
 
 from litestar_security import SecurityPlugin
+from tests.fixtures.auth_stubs import unwrap_exception
 
 
 def test_websocket_mode_accepts_exact_origin_session_and_rejects_url_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -42,11 +43,11 @@ def test_websocket_mode_accepts_exact_origin_session_and_rejects_url_bearer(monk
     anonymous_app = create_app()
     with (
         TestClient(anonymous_app) as client,
-        pytest.raises(WebSocketDisconnect) as exc,
+        pytest.RaisesGroup(WebSocketDisconnect, flatten_subgroups=True, allow_unwrapped=True) as exc,
         client.websocket_connect("/ws?token=forbidden", headers={"Origin": "http://testserver.local"}),
     ):
         pass
-    assert exc.value.code == 4401
+    assert cast("WebSocketDisconnect", unwrap_exception(exc.value)).code == 4401
 
 
 def test_custom_admin_controller_is_application_owned_and_guarded(monkeypatch: pytest.MonkeyPatch) -> None:

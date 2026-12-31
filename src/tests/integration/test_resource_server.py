@@ -17,7 +17,13 @@ from litestar_security.context import Principal
 from litestar_security.providers.api_key import APIKeyClaims, APIKeyConfig
 from litestar_security.providers.jwt import CompositeBearerConfig, OpaqueTokenClaims, OpaqueTokenSlot
 from litestar_security.providers.oauth import ProtectedResourceConfig, build_protected_resource_handler
-from tests.fixtures.auth_stubs import HeaderAuthenticator, HeaderResolver, HeaderSlot
+from tests.fixtures.auth_stubs import (
+    HeaderAuthenticator,
+    HeaderResolver,
+    HeaderSlot,
+    resolved_data_dto,
+    resolved_return_dto,
+)
 from tests.fixtures.collaborators import build_api_key_store
 
 METADATA_PATH = "/.well-known/oauth-protected-resource"
@@ -92,8 +98,8 @@ def test_rfc9728_member_names_are_specification_defined_and_must_not_be_renamed(
         "resource_documentation",
         "scopes_supported",
     ]
-    assert handler.resolve_data_dto() is None
-    assert handler.resolve_return_dto() is None
+    assert resolved_data_dto(handler) is None
+    assert resolved_return_dto(handler) is None
 
 
 def test_absent_optional_members_are_omitted() -> None:

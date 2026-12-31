@@ -22,7 +22,9 @@ Two things the stock DTO layer does not do, and this module supplies:
   backend per struct arm and composes them.
 """
 
+import inspect
 from dataclasses import replace
+from types import MethodType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, TypeVar, Union, cast, get_args
 from weakref import WeakValueDictionary
 
@@ -471,13 +473,24 @@ def _annotated(
     ]
 
 
+def _parse_handler_signature(fn: Any, signature_namespace: "Mapping[str, Any]") -> ParsedSignature:  # noqa: ANN401 - arbitrary handler callable
+    raw_signature = inspect.signature(fn)
+    params = tuple(raw_signature.parameters.values())
+    target = (
+        MethodType(fn, object())
+        if params and params[0].name in {"self", "cls"} and params[0].annotation is inspect.Parameter.empty
+        else fn
+    )
+    return ParsedSignature.from_fn(target, dict(signature_namespace))
+
+
 def _wire_dto_changes(
     handler: Any,  # noqa: ANN401 - one of several Litestar handler types
     signature_namespace: "Mapping[str, Any]",
     policy: WirePolicy,
 ) -> dict[str, Any]:
     """Compute request, response, and error-response wire DTO updates for one route handler."""
-    signature = ParsedSignature.from_fn(handler.fn, dict(signature_namespace))
+    signature = _parse_handler_signature(handler.fn, signature_namespace)
     changes: dict[str, Any] = {}
     attached = False
     data_field = next((param for param in signature.parameters.values() if is_body_field(param)), None)

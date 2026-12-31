@@ -1,14 +1,17 @@
 """Shared authentication test stubs and Litestar 2/3 test helpers."""
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
 from litestar import Controller, Router
 from litestar.handlers import BaseRouteHandler, HTTPRouteHandler
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
+from litestar.middleware.session.base import BaseSessionBackend, SessionMiddleware
 from litestar.routes import HTTPRoute
 
-from litestar_security._compat import iter_http_handlers, make_provider
+from litestar_security._compat import HAS_OWNERSHIP_LAYERS, iter_http_handlers, layer_attr, make_provider
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationEvidence,
@@ -26,6 +29,12 @@ __all__ = (
     "generate_csrf_token",
     "http_handler",
     "iter_router_handlers",
+    "receive_ws_json",
+    "resolved_data_dto",
+    "resolved_return_dto",
+    "session_middleware",
+    "unwrap_exception",
+    "websocket_session",
 )
 
 _DEFAULT_AUTH_TIME = datetime(2026, 8, 4, tzinfo=timezone.utc)
@@ -110,6 +119,54 @@ def http_handler(route: HTTPRoute, method: str) -> HTTPRouteHandler:
     raise KeyError(msg)
 
 
+def session_middleware(backend: BaseSessionBackend[Any]) -> ASGIMiddleware | DefineMiddleware:
+    """Wrap ``backend`` in ``SessionMiddleware`` on both Litestar 2 and 3."""
+    if issubclass(SessionMiddleware, ASGIMiddleware):
+        return cast("Any", SessionMiddleware)(backend=backend)
+    return DefineMiddleware(SessionMiddleware, backend=backend)
+
+
+def resolved_data_dto(handler: Any) -> Any:
+    """Return a mounted handler's resolved data DTO without deprecation warnings."""
+    if HAS_OWNERSHIP_LAYERS:
+        return handler.resolve_data_dto()
+    return handler.data_dto
+
+
+def resolved_return_dto(handler: Any) -> Any:
+    """Return a mounted handler's resolved return DTO without deprecation warnings."""
+    if HAS_OWNERSHIP_LAYERS:
+        return handler.resolve_return_dto()
+    return handler.return_dto
+
+
+def unwrap_exception(exc: BaseException) -> BaseException:
+    """Unwrap nested single-item exception groups down to the leaf exception."""
+    leaf = exc
+    while hasattr(leaf, "exceptions"):
+        leaf = cast("Any", leaf).exceptions[0]
+    return leaf
+
+
+@asynccontextmanager
+async def websocket_session(client: Any, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+    """Open an ``AsyncTestClient`` websocket session across Litestar 2 and 3."""
+    session = await client.websocket_connect(*args, **kwargs)
+    if hasattr(session, "__aenter__"):
+        async with session as socket:
+            yield socket
+    else:
+        with session as socket:
+            yield socket
+
+
+async def receive_ws_json(socket: Any) -> Any:
+    """Receive one JSON payload from a sync or async websocket test session."""
+    if hasattr(socket, "__aenter__"):
+        return await socket.receive_json()
+    return socket.receive_json()
+
+
 def iter_router_handlers(router: Router) -> list[tuple[str, BaseRouteHandler]]:
     """Collect ``(full_path, handler)`` pairs from an unmounted ``Router`` on Litestar 2 and 3."""
     routes = getattr(router, "routes", None)
@@ -148,7 +205,7 @@ def _collect_handlers(node: object, prefix: str, results: list[tuple[str, BaseRo
         for child in cast("tuple[object, ...]", getattr(node, "route_handlers", ())):
             _collect_handlers(child, nested_prefix, results)
     elif isinstance(node, type) and issubclass(node, Controller):
-        controller_prefix = _join_path(prefix, node.path)
+        controller_prefix = _join_path(prefix, cast("str", layer_attr(node, "path", "")))
         for handler in _controller_handlers(node):
             _collect_handlers(handler, controller_prefix, results)
     elif isinstance(node, BaseRouteHandler):

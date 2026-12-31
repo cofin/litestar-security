@@ -1,5 +1,6 @@
 """Integration tests for plugin ownership, session wiring, and CLI behavior."""
 
+import logging
 import sys
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -56,7 +57,7 @@ from litestar.plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_400_BAD_REQUEST
 from litestar.testing import AsyncTestClient, TestClient
-from litestar.types import ASGIApp, Empty, Receive, Scope, Send
+from litestar.types import ASGIApp, Receive, Scope, Send
 
 import litestar_security.accounts as accounts_module
 from litestar_security import (
@@ -70,7 +71,13 @@ from litestar_security import (
     csp_nonce,
 )
 from litestar_security._cli import register, security_group
-from litestar_security._compat import HAS_OWNERSHIP_LAYERS, iter_http_handlers, resolve_security
+from litestar_security._compat import (
+    HAS_OWNERSHIP_LAYERS,
+    HAS_PROVIDER,
+    HAS_TYPE_DEPENDENCY,
+    iter_http_handlers,
+    resolve_security,
+)
 from litestar_security._docs import RouteDocs
 from litestar_security._dto import wire_struct
 from litestar_security.accounts import (
@@ -152,7 +159,14 @@ from litestar_security.websocket import (
     WebSocketSecurityConfig,
 )
 from tests.fixtures.accounts import PasswordLogin as AccountPasswordLogin
-from tests.fixtures.auth_stubs import build_provider, generate_csrf_token, http_handler, iter_router_handlers
+from tests.fixtures.auth_stubs import (
+    build_provider,
+    generate_csrf_token,
+    http_handler,
+    resolved_data_dto,
+    resolved_return_dto,
+    unwrap_exception,
+)
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier, DenyingRateLimitGuard
 
 
@@ -233,7 +247,9 @@ def test_security_headers_reject_application_ownership_collisions() -> None:
     )
     with pytest.raises(ImproperlyConfiguredException, match=r"already owns.*csp_nonce"):
         nonce_plugin.on_app_init(
-            AppConfig(dependencies={"csp_nonce": build_provider(lambda: "application", sync_to_thread=False)})
+            AppConfig(
+                dependencies={"csp_nonce": build_provider(lambda: "application", key="csp_nonce", sync_to_thread=False)}
+            )
         )
 
 
@@ -1986,7 +2002,7 @@ def _local_session_accounts() -> Any:
     return SimpleNamespace(**{name: lambda *_args, **_kwargs: None for name in capability_names})
 
 
-class _BareSessionMiddleware(ASGIMiddleware, SessionMiddleware[Any]):
+class _BareSessionMiddleware(SessionMiddleware[Any], ASGIMiddleware):
     """Bare ``ASGIMiddleware``-style session middleware matching Litestar 3's contract."""
 
     def __init__(self, *, backend: BaseSessionBackend[Any]) -> None:
@@ -2617,7 +2633,10 @@ async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presen
             if method in h.http_methods
         )
         assert "exclude_from_csrf" not in handler.opt
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with (
+        app.lifespan(),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
         assert (await client.get("/hybrid", headers={"x-auth-a": "valid"})).status_code == 200
         assert "csrftoken" in client.cookies
         client.cookies.clear()
@@ -4210,7 +4229,10 @@ def test_plugin_traverses_constructed_controller_ownership_without_collisions() 
 
     app_config = SecurityPlugin().on_app_init(AppConfig(route_handlers=[router]))
 
-    assert set(app_config.dependencies) == {"current_user", "principal", "security_context", "websocket_connect_tokens"}
+    expected_deps: set[object] = {"current_user", "principal", "security_context", "websocket_connect_tokens"}
+    if HAS_TYPE_DEPENDENCY:
+        expected_deps |= {Principal, SecurityContext, WebSocketConnectTokenIssuer}
+    assert set(app_config.dependencies) == expected_deps
 
 
 def test_plugin_traverses_direct_controller_and_leaves_unknown_handlers_to_litestar() -> None:
@@ -4223,7 +4245,10 @@ def test_plugin_traverses_direct_controller_and_leaves_unknown_handlers_to_lites
 
     app_config = SecurityPlugin().on_app_init(AppConfig(route_handlers=[TestController, cast("Any", object())]))
 
-    assert set(app_config.dependencies) == {"current_user", "principal", "security_context", "websocket_connect_tokens"}
+    expected_deps: set[object] = {"current_user", "principal", "security_context", "websocket_connect_tokens"}
+    if HAS_TYPE_DEPENDENCY:
+        expected_deps |= {Principal, SecurityContext, WebSocketConnectTokenIssuer}
+    assert set(app_config.dependencies) == expected_deps
 
 
 def test_plugin_registers_runtime_contract_idempotently() -> None:
@@ -4307,13 +4332,13 @@ def test_plugin_defers_missing_websocket_connect_token_store_until_dependency_in
     dependency = getattr(provider, "dependency", None) or getattr(provider, "fn", None)
     assert callable(dependency)
     with pytest.raises(ImproperlyConfiguredException, match="connect_token_store"):
-        dependency({"litestar_app": app})
+        dependency(SimpleNamespace(app=app) if HAS_PROVIDER else {"litestar_app": app})
 
 
 @pytest.mark.parametrize("reserved_name", ["principal", "security_context", "current_user", "websocket_connect_tokens"])
 @pytest.mark.parametrize("owner", ["application", "router", "controller", "handler"])
 def test_plugin_rejects_reserved_dependency_collisions(reserved_name: str, owner: str) -> None:
-    provider = build_provider(object, sync_to_thread=False, use_cache=False)
+    provider = build_provider(object, key=reserved_name, sync_to_thread=False, use_cache=False)
 
     @get("/")
     async def handler() -> None:
@@ -4370,7 +4395,7 @@ def test_exact_plugin_owned_provider_is_accepted_at_lower_layer() -> None:
 
 
 def test_controller_handler_collision_is_reported_as_handler_owned() -> None:
-    provider = build_provider(object, sync_to_thread=False, use_cache=False)
+    provider = build_provider(object, key="principal", sync_to_thread=False, use_cache=False)
 
     class TestController(Controller):
         path = "/"
@@ -4838,7 +4863,10 @@ async def test_header_csrf_exemption_detects_bare_asgi_session_middleware_cookie
         plugins=[SecurityPlugin(config)],
     )
 
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with (
+        app.lifespan(),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
         if cookie is not None:
             client.cookies.set(cookie, "present")
         response = await client.post("/hybrid", headers={"x-auth-a": "valid"})
@@ -4897,7 +4925,7 @@ def test_reserved_dependency_validation_handles_provider_sequences_and_lower_lay
         )
     )
 
-    @get("/csp", dependencies={"csp_nonce": build_provider(lambda: "override", sync_to_thread=False)})
+    @get("/csp", dependencies={"csp_nonce": build_provider(lambda: "override", key="csp_nonce", sync_to_thread=False)})
     async def csp_handler() -> None:
         return None
 
@@ -4946,7 +4974,10 @@ def test_plugin_owns_jwks_warmup_and_shutdown_lifespan(
     )
 
     if raises:
-        with pytest.RaisesGroup(ImproperlyConfiguredException, flatten_subgroups=True), TestClient(app):
+        with (
+            pytest.RaisesGroup(ImproperlyConfiguredException, flatten_subgroups=True, allow_unwrapped=True),
+            TestClient(app),
+        ):
             pass
     else:
         with TestClient(app):
@@ -5013,7 +5044,6 @@ def test_plugin_awaits_all_jwks_closes_and_preserves_primary_failure(
 
     app = Litestar(
         [],
-        logging_config=None,
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
@@ -5023,14 +5053,21 @@ def test_plugin_awaits_all_jwks_closes_and_preserves_primary_failure(
         ],
     )
 
-    with (
-        caplog.at_level("WARNING", logger="litestar_security.plugin"),
-        pytest.RaisesGroup(
-            ImproperlyConfiguredException, flatten_subgroups=True, check=lambda error: expected_error in repr(error)
-        ) as exc_info,
-        TestClient(app),
-    ):
-        pass
+    plugin_logger = logging.getLogger("litestar_security.plugin")
+    plugin_logger.addHandler(caplog.handler)
+    try:
+        with (
+            caplog.at_level("WARNING", logger="litestar_security.plugin"),
+            pytest.RaisesGroup(
+                pytest.RaisesExc(ImproperlyConfiguredException, match=expected_error),
+                flatten_subgroups=True,
+                allow_unwrapped=True,
+            ) as exc_info,
+            TestClient(app),
+        ):
+            pass
+    finally:
+        plugin_logger.removeHandler(caplog.handler)
 
     assert events == ["close-first", "close-second"]
     if warmup_fails:
@@ -5039,9 +5076,7 @@ def test_plugin_awaits_all_jwks_closes_and_preserves_primary_failure(
             for record in caplog.records
         )
     else:
-        leaf: BaseException = exc_info.value.exceptions[0]
-        while hasattr(leaf, "exceptions"):
-            leaf = cast("Any", leaf).exceptions[0]
+        leaf = unwrap_exception(exc_info.value)
         assert isinstance(leaf.__cause__, OSError)
 
 
@@ -5099,32 +5134,28 @@ def test_cli_registration_is_idempotent() -> None:
     assert list(cli.commands) == ["security"]
 
 
-def _generated_handlers(router: Any) -> dict[str, Any]:
-    return {
-        f"{handler.handler_name}{min(handler.paths)}": handler
-        for _, handler in iter_router_handlers(router)
-        if handler.handler_name != "options_handler"
-    }
-
-
 def test_generated_handlers_carry_the_wire_dto_and_document_what_they_send() -> None:
     """Verify generated handlers pin JSON media type, wire DTO responses, and native RouteError."""
     local_auth = _routed_local_session_auth()
 
     (router,) = local_auth.build_route_handlers(wire=WirePolicy())
-    handlers = _generated_handlers(router)
+    app = Litestar(
+        route_handlers=[router],
+        dependencies={"principal": build_provider(lambda: Principal(id="anon"), key="principal", sync_to_thread=False)},
+        openapi_config=None,
+    )
 
-    login = handlers["login/login"]
-    assert login.dto is not Empty
-    assert login.return_dto is not Empty
+    login = app.route_handler_method_map["/auth/login"]["POST"]
+    assert resolved_data_dto(login) is not None
+    assert resolved_return_dto(login) is not None
     assert login.media_type is MediaType.JSON
     assert login.responses[200].data_container is wire_struct(LocalAccount, WirePolicy())
     assert login.responses[403].data_container is wire_struct(LocalMFAChallenge, WirePolicy())
     assert login.responses[400].data_container is RouteError
 
-    sessions = handlers["list_sessions/sessions"]
-    assert sessions.return_dto is not Empty
-    assert sessions.dto is Empty
+    sessions = app.route_handler_method_map["/auth/sessions"]["GET"]
+    assert resolved_return_dto(sessions) is not None
+    assert resolved_data_dto(sessions) is None
 
 
 def test_plugin_bearer_lifespan_closes_opaque_verifier_and_wraps_shutdown_errors() -> None:
@@ -5175,9 +5206,9 @@ def test_plugin_bearer_lifespan_closes_opaque_verifier_and_wraps_shutdown_errors
     )
     with (
         pytest.RaisesGroup(
-            ImproperlyConfiguredException,
+            pytest.RaisesExc(ImproperlyConfiguredException, match="Bearer verifier shutdown failed"),
             flatten_subgroups=True,
-            check=lambda error: "Bearer verifier shutdown failed" in repr(error),
+            allow_unwrapped=True,
         ),
         TestClient(failing_app),
     ):

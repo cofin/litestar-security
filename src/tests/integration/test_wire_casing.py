@@ -45,6 +45,7 @@ from litestar_security.authentication import public
 from litestar_security.providers import LocalKeyRing, SigningKey
 from litestar_security.providers.oauth import OAuthOperationSummary, ProtectedResourceConfig
 from litestar_security.schema import WirePolicy, WireStruct
+from tests.fixtures.auth_stubs import resolved_return_dto
 from tests.fixtures.collaborators import NotifyingLocalAccountStore, build_token_pair
 from tests.integration.test_openapi_document import build_documented_app
 
@@ -392,7 +393,7 @@ def test_the_protected_resource_metadata_is_unaffected_by_the_casing_policy() ->
         "resource",
         "scopes_supported",
     ]
-    assert handler.resolve_return_dto() is None
+    assert resolved_return_dto(handler) is None
 
 
 def test_component_keys_name_the_model_including_the_nested_one() -> None:

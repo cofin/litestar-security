@@ -24,11 +24,13 @@ from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 
 from litestar_security._compat import (
     handler_ownership_layers,
+    layer_attr,
     openapi_handler_modules,
     prepare_route_entry,
     replace_openapi_config,
     resolve_response_class,
     resolve_security,
+    route_scope_type,
 )
 from litestar_security._docs import converted_denial, describes_raised_denial, restated_denial
 from litestar_security._internal import (
@@ -399,7 +401,7 @@ class RouteCompiler(Generic[UserT]):
         openapi_config = app_config.openapi_config
         openapi_router = getattr(openapi_config, "openapi_router", None) if openapi_config is not None else None
         if openapi_router is not None:
-            router_opt = getattr(openapi_router, "opt", None)
+            router_opt = layer_attr(openapi_router, "opt")
             self._openapi_router_opt = (
                 dict(cast("Mapping[str, object]", router_opt)) if isinstance(router_opt, Mapping) else None
             )
@@ -516,19 +518,18 @@ class RouteCompiler(Generic[UserT]):
         self._report_customized_response_class(route, route_handler)
         if self._record_prepared_plan(route, route_handler):
             return
+        scope_type = route_scope_type(route)
         layers = self._runtime_layers(route_handler)
-        policy = self._resolve_route_policy(route.path, route.scope_type.value, route_handler, layers)
+        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers)
         csrf_override = (
             False
             if not isinstance(policy, ExcludePolicy) and is_generated_options_handler(route_handler.fn)
-            else self._http_csrf_override(route.path, route.scope_type.value, route_handler, layers)
+            else self._http_csrf_override(route.path, scope_type, route_handler, layers)
         )
-        plan = self._compile_http_policy(
-            route.path, route.scope_type.value, route_handler, policy, csrf_override=csrf_override
-        )
-        plan, _ = self._compute_csrf_enforcement(route.path, route.scope_type.value, route_handler, policy, plan)
+        plan = self._compile_http_policy(route.path, scope_type, route_handler, policy, csrf_override=csrf_override)
+        plan, _ = self._compute_csrf_enforcement(route.path, scope_type, route_handler, policy, plan)
         if self.schemes is not None:
-            self._compute_openapi_security(route.path, route.scope_type.value, route_handler, layers, plan)
+            self._compute_openapi_security(route.path, scope_type, route_handler, layers, plan)
         self._record_plan(route, route_handler, plan)
 
     def _receive_non_http_handler(
@@ -536,38 +537,37 @@ class RouteCompiler(Generic[UserT]):
     ) -> None:
         if self._record_prepared_plan(route, route_handler):
             return
+        scope_type = route_scope_type(route)
         layers = self._runtime_layers(route_handler)
-        self._reject_csrf_metadata(route.path, route.scope_type.value, route_handler, layers)
-        policy = self._resolve_route_policy(route.path, route.scope_type.value, route_handler, layers)
+        self._reject_csrf_metadata(route.path, scope_type, route_handler, layers)
+        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers)
         if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
             self._raise_handler_error(
                 route.path,
-                route.scope_type.value,
+                scope_type,
                 route_handler,
                 "Public CSRF cookie issuance is supported only on safe HTTP routes",
             )
-        plan = self._compile_policy(route.path, route.scope_type.value, route_handler, policy)
+        plan = self._compile_policy(route.path, scope_type, route_handler, policy)
         if (
             is_websocket
             and not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins)
             and any(self.registry.get_mechanism(name).session_capable for name in plan.participant_names or ())
         ):
             self._raise_handler_error(
-                route.path,
-                route.scope_type.value,
-                route_handler,
-                "Session-capable security requires a trusted WebSocket Origin",
+                route.path, scope_type, route_handler, "Session-capable security requires a trusted WebSocket Origin"
             )
         self._record_plan(route, route_handler, plan)
 
     def _record_prepared_plan(self, route: BaseRoute, route_handler: BaseRouteHandler) -> bool:
         if route_handler.opt.get(_PREPARED_OPT_KEY) is not True:
             return False
+        scope_type = route_scope_type(route)
         self._is_excluded(route.path)
         prepared = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
         if not isinstance(prepared, SecurityRuntimePlan):
             self._raise_handler_error(
-                route.path, route.scope_type.value, route_handler, "Conflicting compiled security runtime plan"
+                route.path, scope_type, route_handler, "Conflicting compiled security runtime plan"
             )
         if isinstance(route_handler, HTTPRouteHandler) and not (
             prepared.bypass_authentication and prepared.csrf_required is not True
@@ -576,7 +576,7 @@ class RouteCompiler(Generic[UserT]):
             native_exclusion = desired_exclusion or prepared.csrf_header_exemption
             self._validate_csrf_metadata(
                 route.path,
-                route.scope_type.value,
+                scope_type,
                 route_handler,
                 desired_exclusion=desired_exclusion,
                 native_exclusion=native_exclusion,
@@ -585,15 +585,16 @@ class RouteCompiler(Generic[UserT]):
         return True
 
     def _record_plan(self, route: BaseRoute, route_handler: BaseRouteHandler, plan: SecurityRuntimePlan) -> None:
+        scope_type = route_scope_type(route)
         existing_in_map = self._plans.get(route_handler)
         if existing_in_map is not None and existing_in_map != plan:
             self._raise_handler_error(
-                route.path, route.scope_type.value, route_handler, "Conflicting compiled security runtime plan"
+                route.path, scope_type, route_handler, "Conflicting compiled security runtime plan"
             )
         existing_in_opt = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
         if existing_in_opt is not None and existing_in_opt != plan:
             self._raise_handler_error(
-                route.path, route.scope_type.value, route_handler, "Conflicting compiled security runtime plan"
+                route.path, scope_type, route_handler, "Conflicting compiled security runtime plan"
             )
         self._plans[route_handler] = existing_in_map if existing_in_map is not None else plan
 
@@ -620,7 +621,7 @@ class RouteCompiler(Generic[UserT]):
     ) -> dict[int, Any] | None:
         """Build restated error responses for generated routes when problem details or custom schema applies."""
         is_generated = any(
-            isinstance(layer_opt := getattr(layer, "opt", None), Mapping)
+            isinstance(layer_opt := layer_attr(layer, "opt"), Mapping)
             and cast("Mapping[str, object]", layer_opt).get(GENERATED_ROUTE_OPT_KEY)
             for layer in layers
         )
@@ -843,7 +844,7 @@ class RouteCompiler(Generic[UserT]):
         merged_opt: dict[str, object] = {}
         owners: list[tuple[AuthenticationPolicy | None, bool]] = []
         for layer in layers[:-1]:
-            layer_opt = getattr(layer, "opt", None)
+            layer_opt = layer_attr(layer, "opt")
             if not isinstance(layer_opt, Mapping):
                 continue
             opt_map = cast("Mapping[str, object]", layer_opt)
@@ -891,7 +892,7 @@ class RouteCompiler(Generic[UserT]):
         """Resolve the policy an owning layer declares for a Litestar OpenAPI handler."""
         if layers is not None:
             for layer in reversed(layers[1:-1]):
-                layer_opt = getattr(layer, "opt", None)
+                layer_opt = layer_attr(layer, "opt")
                 if not isinstance(layer_opt, Mapping):
                     continue  # pragma: no cover - Litestar ownership layers expose opt as mappings
                 opt_map = cast("Mapping[str, object]", layer_opt)
@@ -924,7 +925,7 @@ class RouteCompiler(Generic[UserT]):
     ) -> bool | None:
         if layers is not None:
             for layer in layers[:-1]:
-                layer_opt = getattr(layer, "opt", None)
+                layer_opt = layer_attr(layer, "opt")
                 if isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt:
                     self._raise_handler_error(
                         path,
@@ -945,7 +946,7 @@ class RouteCompiler(Generic[UserT]):
     ) -> None:
         check_layers = layers if layers is not None else (route_handler,)
         for layer in check_layers:
-            layer_opt = getattr(layer, "opt", None)
+            layer_opt = layer_attr(layer, "opt")
             if isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt:
                 self._raise_handler_error(
                     path, scope_type, route_handler, "csrf_required is supported only on HTTP routes"
@@ -975,7 +976,7 @@ class RouteCompiler(Generic[UserT]):
         existing_canonical = route_handler.opt.get(OPENAPI_SECURITY_OPT_KEY)
         if layers is not None:
             for layer in layers:
-                native_security = getattr(layer, "security", None)
+                native_security = layer_attr(layer, "security")
                 if not isinstance(native_security, Sequence) or isinstance(native_security, str) or not native_security:
                     continue
                 if (

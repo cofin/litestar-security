@@ -6,6 +6,7 @@ from secrets import token_hex
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx2
 import pytest
 from litestar import Litestar, Request, post
 from litestar.config.csrf import CSRFConfig
@@ -361,19 +362,24 @@ async def test_step_up_grant_survives_cookie_backend_reencryption_for_native_ses
     )
     credentials = {"identifier": "alice@example.com", "password": "correct-horse-battery-staple"}
 
-    with (
-        TestClient(app, base_url="https://testserver.local") as first_client,
-        TestClient(app, base_url="https://testserver.local") as second_client,
+    async with (
+        app.lifespan(),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="https://testserver.local"
+        ) as first_client,
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="https://testserver.local"
+        ) as second_client,
     ):
         first_csrf = _seed_csrf(first_client, csrf_key)
         second_csrf = _seed_csrf(second_client, csrf_key)
-        assert first_client.post("/auth/login", headers=first_csrf, json=credentials).status_code == 200
-        assert second_client.post("/auth/login", headers=second_csrf, json=credentials).status_code == 200
+        assert (await first_client.post("/auth/login", headers=first_csrf, json=credentials)).status_code == 200
+        assert (await second_client.post("/auth/login", headers=second_csrf, json=credentials)).status_code == 200
 
         cookie_before = first_client.cookies.get("session")
         assert cookie_before is not None
 
-        issued = first_client.post(
+        issued = await first_client.post(
             "/auth/step-up/totp-enroll",
             headers=first_csrf,
             json={"method": "password", "credential": "correct-horse-battery-staple"},
@@ -383,21 +389,21 @@ async def test_step_up_grant_survives_cookie_backend_reencryption_for_native_ses
         assert cookie_after is not None
         assert cookie_after != cookie_before
 
-        enrolled = first_client.post(
+        enrolled = await first_client.post(
             "/auth/mfa/totp/enroll",
             headers=first_csrf,
             json={"label": "alice@example.com", "step_up_grant": issued.json()["grant"]},
         )
         assert enrolled.status_code == 201
 
-        second_grant = first_client.post(
+        second_grant = await first_client.post(
             "/auth/step-up/totp-enroll",
             headers=first_csrf,
             json={"method": "password", "credential": "correct-horse-battery-staple"},
         )
         assert second_grant.status_code == 200
 
-        stolen = second_client.post(
+        stolen = await second_client.post(
             "/auth/mfa/totp/enroll",
             headers=second_csrf,
             json={"label": "other-session", "step_up_grant": second_grant.json()["grant"]},
@@ -406,7 +412,7 @@ async def test_step_up_grant_survives_cookie_backend_reencryption_for_native_ses
 
 
 @pytest.mark.parametrize("backend_kind", ["cookie", "server_side"])
-def test_step_up_grant_survives_custom_litestar_sessions(backend_kind: str) -> None:
+async def test_step_up_grant_survives_custom_litestar_sessions(backend_kind: str) -> None:
     """Verify non-NativeSessionAuth Litestar sessions bind to stable decrypted state or server session IDs."""
     step_up_service = accounts.StepUpService(InMemoryStepUpStore(), clock=lambda: _ISSUED_AT)
     epochs = SimpleNamespace(current_epoch=AsyncOutcome(1, 1, 1, 1, 1, 1))
@@ -455,39 +461,50 @@ def test_step_up_grant_survives_custom_litestar_sessions(backend_kind: str) -> N
     )
     auth_headers = {"x-auth": "valid"}
 
-    with TestClient(app) as first_client, TestClient(app) as second_client, TestClient(app) as empty_client:
-        assert first_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-1"}).status_code == 201
-        assert second_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-2"}).status_code == 201
+    async with (
+        app.lifespan(),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver.local") as first_client,
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://testserver.local"
+        ) as second_client,
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver.local") as empty_client,
+    ):
+        assert (
+            await first_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-1"})
+        ).status_code == 201
+        assert (
+            await second_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-2"})
+        ).status_code == 201
 
         cookie_before = first_client.cookies.get("session")
-        issued = first_client.post(
+        issued = await first_client.post(
             "/auth/step-up/totp-enroll", headers=auth_headers, json={"method": "password", "credential": "pw"}
         )
         assert issued.status_code == 200
         if backend_kind == "cookie":
             assert first_client.cookies.get("session") != cookie_before
         else:
-            assert first_client.post("/mutate-session").status_code == 201
+            assert (await first_client.post("/mutate-session")).status_code == 201
 
-        enrolled = first_client.post(
+        enrolled = await first_client.post(
             "/auth/mfa/totp/enroll",
             headers=auth_headers,
             json={"label": "User", "step_up_grant": issued.json()["grant"]},
         )
         assert enrolled.status_code == 201
 
-        other_grant = first_client.post(
+        other_grant = await first_client.post(
             "/auth/step-up/totp-enroll", headers=auth_headers, json={"method": "password", "credential": "pw"}
         )
         assert other_grant.status_code == 200
-        rejected_other = second_client.post(
+        rejected_other = await second_client.post(
             "/auth/mfa/totp/enroll",
             headers=auth_headers,
             json={"label": "User", "step_up_grant": other_grant.json()["grant"]},
         )
         assert rejected_other.status_code == 401
 
-        rejected_empty = empty_client.post(
+        rejected_empty = await empty_client.post(
             "/auth/step-up/totp-enroll", headers=auth_headers, json={"method": "password", "credential": "pw"}
         )
         assert rejected_empty.status_code == 401
@@ -1143,7 +1160,7 @@ def _router_paths(router: Any) -> set[str]:
     return {path for path, _ in iter_router_handlers(router)}
 
 
-def _seed_csrf(client: TestClient[Litestar], csrf_key: str) -> dict[str, str]:
+def _seed_csrf(client: Any, csrf_key: str) -> dict[str, str]:
     value = generate_csrf_token(csrf_key)
     client.cookies.set("csrftoken", value)
     return {"x-csrftoken": value}

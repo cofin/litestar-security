@@ -102,20 +102,24 @@ _LOCAL_AUTH_REQUIRED_RESPONSES = {
 _LOCAL_MFA_LOGIN_RESPONSES = {
     **_LOCAL_BAD_REQUEST_RESPONSES,
     HTTP_403_FORBIDDEN: ResponseSpec(
-        LocalMFAChallenge, description="The password was verified and the returned challenge requires a second factor."
+        LocalMFAChallenge,
+        description="The password was verified and the returned challenge requires a second factor.",
+        generate_examples=False,
     ),
 }
 
 
 _LOCAL_SESSION_MFA_LOGIN_RESPONSES = {
-    HTTP_200_OK: ResponseSpec(LocalAccount, description="The signed-in account projection."),
+    HTTP_200_OK: ResponseSpec(LocalAccount, description="The signed-in account projection.", generate_examples=False),
     **_LOCAL_AUTH_REQUIRED_RESPONSES,
     **_LOCAL_MFA_LOGIN_RESPONSES,
 }
 
 
 _LOCAL_TOKEN_MFA_LOGIN_RESPONSES = {
-    HTTP_200_OK: ResponseSpec(TokenPair, description="A newly issued access and refresh token pair."),
+    HTTP_200_OK: ResponseSpec(
+        TokenPair, description="A newly issued access and refresh token pair.", generate_examples=False
+    ),
     **_LOCAL_AUTH_REQUIRED_RESPONSES,
     **_LOCAL_MFA_LOGIN_RESPONSES,
 }

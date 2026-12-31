@@ -5,14 +5,15 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from secrets import token_urlsafe
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+from litestar.connection import ASGIConnection
 from litestar.datastructures import ResponseHeader
 from litestar.di import NamedDependency
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.types import Message, Scope
 
-from litestar_security._compat import iter_dependency_entries, make_provider
+from litestar_security._compat import HAS_PROVIDER, iter_dependency_entries, make_provider
 from litestar_security._internal import FrozenDict, scope_state
 
 if TYPE_CHECKING:
@@ -241,8 +242,9 @@ def configure_security_headers(
         message = "Application config already owns the reserved 'csp_nonce' dependency"
         raise ImproperlyConfiguredException(detail=message)
     if existing_dependency is None:
+        nonce_provider = _connection_nonce if HAS_PROVIDER else _scope_nonce
         app_config.dependencies["csp_nonce"] = make_provider(
-            _scope_nonce, key="csp_nonce", scope="handler", sync_to_thread=False
+            nonce_provider, key="csp_nonce", scope="handler", sync_to_thread=False
         )
     app_config.signature_namespace.setdefault("csp_nonce", csp_nonce)
     nonce_hook = next((hook for hook in hooks if hook.__name__ == "add_csp_header"), None)
@@ -285,6 +287,10 @@ def _scope_nonce(scope: Scope) -> str:
         nonce = token_urlsafe(16)
         state[_NONCE_SCOPE_KEY] = nonce
     return cast("str", nonce)
+
+
+def _connection_nonce(connection: ASGIConnection[Any, Any, Any, Any]) -> str:
+    return _scope_nonce(connection.scope)
 
 
 def _create_csp_hook(policy: ContentSecurityPolicy) -> CSPHook:

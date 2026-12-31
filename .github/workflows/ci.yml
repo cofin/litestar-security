@@ -109,8 +109,7 @@ jobs:
           import sys
           from pkgutil import walk_packages
 
-          for optional in ("click", "rich", "rich_click", "uvicorn"):
-              assert importlib.util.find_spec(optional) is None, f"Unexpected optional dependency installed: {optional}"
+          assert importlib.util.find_spec("uvicorn") is None, "Unexpected optional dependency installed: uvicorn"
 
           import litestar_security
           from litestar import Litestar, get
@@ -144,15 +143,43 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.13
+      - name: Verify bare import on litestar@main without CLI extras
+        run: |
+          uv build --wheel --out-dir /tmp/litestar-main-bare-dist
+          uv venv --python 3.13 /tmp/litestar-main-bare
+          wheels=(/tmp/litestar-main-bare-dist/*.whl)
+          uv pip install --python /tmp/litestar-main-bare/bin/python --prerelease=if-necessary \
+            "litestar @ git+https://github.com/litestar-org/litestar.git@main" "${wheels[0]}"
+          cd /tmp
+          /tmp/litestar-main-bare/bin/python -I - <<'PY'
+          import importlib.util
+          import sys
+
+          for optional in ("click", "rich", "rich_click", "uvicorn"):
+              assert importlib.util.find_spec(optional) is None, f"Unexpected optional dependency installed: {optional}"
+
+          from litestar import Litestar, get
+          from litestar_security import SecurityConfig, SecurityPlugin, public
+
+          @get("/health", auth=public(), sync_to_thread=False)
+          def health() -> dict[str, str]:
+              return {"status": "ok"}
+
+          app = Litestar(route_handlers=[health], plugins=[SecurityPlugin(SecurityConfig())])
+          assert app.routes
+          assert "litestar_security._v2" not in sys.modules
+          PY
       - name: Install litestar@main and run suite with deprecation warnings as errors
         run: |
           uv venv --python 3.13 /tmp/litestar-main-venv
-          uv pip install --python /tmp/litestar-main-venv/bin/python --prerelease=allow \
+          uv pip install --python /tmp/litestar-main-venv/bin/python --prerelease=if-necessary \
             "litestar[testing,cli] @ git+https://github.com/litestar-org/litestar.git@main" \
+            "httpx<1" \
             ".[argon2,cli,mfa,oauth,passkeys]" \
             "pytest" "pytest-xdist" "pytest-benchmark" "anyio"
           /tmp/litestar-main-venv/bin/python -m pytest -n auto -m "not performance" \
             -W error::litestar.exceptions.LitestarDeprecationWarning
+          /tmp/litestar-main-venv/bin/python tools/check_import_boundaries.py
           /tmp/litestar-main-venv/bin/python -I - <<'PY'
           import sys
 

@@ -562,11 +562,16 @@ def test_plain_controller_auth_attribute_remains_inert() -> None:
 
 def test_provider_package_declares_crypto_dependency_without_duplicates() -> None:
     declared = tuple(requirement.lower().replace(" ", "") for requirement in requires("litestar-security") or ())
+    core = tuple(requirement for requirement in declared if ";" not in requirement)
+    package_names = tuple(
+        requirement.split("[", 1)[0].split(">", 1)[0].split("<", 1)[0].split("=", 1)[0] for requirement in core
+    )
 
-    assert any(requirement.startswith("pyjwt[crypto]") and ">=2.13" in requirement for requirement in declared)
-    httpx_requirements = tuple(requirement for requirement in declared if requirement.startswith("httpx"))
+    assert len(package_names) == len(set(package_names))
+    assert any(requirement.startswith("pyjwt[crypto]") and ">=2.13" in requirement for requirement in core)
+    assert any(requirement.startswith("cryptography") and ">=44" in requirement for requirement in core)
+    httpx_requirements = tuple(requirement for requirement in core if requirement.startswith("httpx"))
     assert httpx_requirements == ("httpx2>=2.14.0",)
-    assert all(not requirement.startswith("cryptography") for requirement in declared)
     assert import_module("cryptography")
     assert import_module("jwt")
 

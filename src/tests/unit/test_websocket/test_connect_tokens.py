@@ -362,12 +362,15 @@ async def test_connect_token_issuer_mints_by_route_name_and_rejects_invalid_targ
         def get_handler_index_by_name(self, name: str) -> object | None:
             return self.handlers.get(name)
 
+    async def _noop() -> None:
+        return None
+
     plan = SecurityRuntimePlan(required=True, participant_names=frozenset({"bearer"}))
-    websocket_handler = WebsocketRouteHandler(name="reports.socket", opt={RUNTIME_PLAN_OPT_KEY: plan})
-    http_handler = HTTPRouteHandler(name="reports.http", http_method=HttpMethod.GET)
-    missing_plan_handler = WebsocketRouteHandler(name="reports.missing-plan")
-    mismatch_handler = WebsocketRouteHandler(name="reports.mismatch", opt={RUNTIME_PLAN_OPT_KEY: object()})
-    wrong_name_handler = WebsocketRouteHandler(name="reports.actual", opt={RUNTIME_PLAN_OPT_KEY: plan})
+    websocket_handler = WebsocketRouteHandler(fn=_noop, name="reports.socket", opt={RUNTIME_PLAN_OPT_KEY: plan})
+    http_handler = HTTPRouteHandler(fn=_noop, name="reports.http", http_method=HttpMethod.GET)
+    missing_plan_handler = WebsocketRouteHandler(fn=_noop, name="reports.missing-plan")
+    mismatch_handler = WebsocketRouteHandler(fn=_noop, name="reports.mismatch", opt={RUNTIME_PLAN_OPT_KEY: object()})
+    wrong_name_handler = WebsocketRouteHandler(fn=_noop, name="reports.actual", opt={RUNTIME_PLAN_OPT_KEY: plan})
     app = App()
     app.handlers = {
         "reports.socket": {"handler": websocket_handler},
@@ -640,8 +643,11 @@ async def test_websocket_connect_token_issuer_validates_native_allowlist_and_ori
         def get_handler_index_by_name(self, name: str) -> object | None:
             return self._handlers.get(name)
 
+    async def _noop() -> None:
+        return None
+
     plan = SecurityRuntimePlan(required=True, participant_names=frozenset({"bearer"}))
-    handler = WebsocketRouteHandler(name="reports.socket", opt={RUNTIME_PLAN_OPT_KEY: plan})
+    handler = WebsocketRouteHandler(fn=_noop, name="reports.socket", opt={RUNTIME_PLAN_OPT_KEY: plan})
     store = InMemoryWebSocketConnectTokenStore()
     app = App(handler)
     with pytest.raises(ImproperlyConfiguredException, match="allowed origins"):

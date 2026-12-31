@@ -12,6 +12,7 @@ from warnings import warn
 from litestar import Litestar
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
+from litestar.connection import ASGIConnection
 from litestar.controller import Controller
 from litestar.di import NamedDependency
 from litestar.enums import ScopeType
@@ -25,10 +26,12 @@ from litestar.routes import BaseRoute
 from litestar.types import Scope
 
 from litestar_security._compat import (
+    HAS_PROVIDER,
     HAS_TYPE_DEPENDENCY,
     app_dependency_scope,
     iter_dependency_entries,
     iter_handler_layers,
+    layer_attr,
     make_provider,
 )
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, merge_route_tags
@@ -105,32 +108,30 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
     def __init__(self, config: SecurityConfig[UserT] | None = None) -> None:
         """Initialize the plugin."""
         self.config = config if config is not None else SecurityConfig[UserT]()
+        principal_fn = self._provide_principal_connection if HAS_PROVIDER else self._provide_principal
+        context_fn = self._provide_security_context_connection if HAS_PROVIDER else self._provide_security_context
+        user_fn = self._provide_current_user_connection if HAS_PROVIDER else self._provide_current_user
+        ws_tokens_fn = (
+            self._provide_websocket_connect_tokens_connection
+            if HAS_PROVIDER
+            else self._provide_websocket_connect_tokens
+        )
         self._providers: dict[str, Any] = {
-            "principal": make_provider(self._provide_principal, key="principal", scope="handler", sync_to_thread=False),
+            "principal": make_provider(principal_fn, key="principal", scope="handler", sync_to_thread=False),
             "security_context": make_provider(
-                self._provide_security_context, key="security_context", scope="handler", sync_to_thread=False
+                context_fn, key="security_context", scope="handler", sync_to_thread=False
             ),
-            "current_user": make_provider(
-                self._provide_current_user, key="current_user", scope="handler", sync_to_thread=False
-            ),
+            "current_user": make_provider(user_fn, key="current_user", scope="handler", sync_to_thread=False),
             "websocket_connect_tokens": make_provider(
-                self._provide_websocket_connect_tokens,
-                key="websocket_connect_tokens",
-                scope="handler",
-                sync_to_thread=False,
+                ws_tokens_fn, key="websocket_connect_tokens", scope="handler", sync_to_thread=False
             ),
         }
         self._type_providers: dict[type[Any], Any] = (
             {
-                Principal: make_provider(self._provide_principal, key=Principal, scope="handler", sync_to_thread=False),
-                SecurityContext: make_provider(
-                    self._provide_security_context, key=SecurityContext, scope="handler", sync_to_thread=False
-                ),
+                Principal: make_provider(principal_fn, key=Principal, scope="handler", sync_to_thread=False),
+                SecurityContext: make_provider(context_fn, key=SecurityContext, scope="handler", sync_to_thread=False),
                 WebSocketConnectTokenIssuer: make_provider(
-                    self._provide_websocket_connect_tokens,
-                    key=WebSocketConnectTokenIssuer,
-                    scope="handler",
-                    sync_to_thread=False,
+                    ws_tokens_fn, key=WebSocketConnectTokenIssuer, scope="handler", sync_to_thread=False
                 ),
             }
             if HAS_TYPE_DEPENDENCY
@@ -418,8 +419,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             mechanisms.append(cast("AuthenticationMechanism[Any, Any, UserT]", service_mechanism))
         return slots, mechanisms
 
-    def _provide_websocket_connect_tokens(self, scope: Scope) -> WebSocketConnectTokenIssuer:
-        """Provide the configured issuer for one-time WebSocket connect tokens."""
+    def _build_websocket_connect_tokens(self, app: Litestar) -> WebSocketConnectTokenIssuer:
         websocket_config = self.config.websocket
         connect_token_store = websocket_config.connect_token_store
         if connect_token_store is None:
@@ -428,12 +428,22 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             )
             raise ImproperlyConfiguredException(detail=message)
         return WebSocketConnectTokenIssuer(
-            app=Litestar.from_scope(scope),
+            app=app,
             store=connect_token_store,
             clock=websocket_config.clock,
             ttl=websocket_config.connect_token_ttl,
             allowed_native_origins=websocket_config.allowed_native_origins,
         )
+
+    def _provide_websocket_connect_tokens(self, scope: Scope) -> WebSocketConnectTokenIssuer:
+        """Provide the configured issuer for one-time WebSocket connect tokens on Litestar 2."""
+        return self._build_websocket_connect_tokens(Litestar.from_scope(scope))
+
+    def _provide_websocket_connect_tokens_connection(
+        self, connection: ASGIConnection[Any, Any, Any, Any]
+    ) -> WebSocketConnectTokenIssuer:
+        """Provide the configured issuer for one-time WebSocket connect tokens on Litestar 3."""
+        return self._build_websocket_connect_tokens(connection.app)
 
     @staticmethod
     def _closing_lifespan(
@@ -567,8 +577,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             raise ImproperlyConfiguredException(detail=message)
         for route_handler in app_config.route_handlers:
             for layer in iter_handler_layers(route_handler):
-                native_security = getattr(layer, "security", None)
-                layer_opt = getattr(layer, "opt", None)
+                native_security = layer_attr(layer, "security")
+                layer_opt = layer_attr(layer, "opt")
                 if (
                     isinstance(native_security, Sequence)
                     and not isinstance(native_security, str)
@@ -934,19 +944,31 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
                 if id(layer) in seen:
                     continue
                 seen.add(id(layer))
-                yield (getattr(layer, "dependencies", None), SecurityPlugin._owner_name(layer))
+                yield (layer_attr(layer, "dependencies"), SecurityPlugin._owner_name(layer))
 
     @staticmethod
     def _provide_principal(scope: Scope) -> Principal[Any]:
         return cast("Principal[Any]", scope["user"])
 
     @staticmethod
+    def _provide_principal_connection(connection: ASGIConnection[Any, Any, Any, Any]) -> Principal[Any]:
+        return cast("Principal[Any]", connection.scope["user"])
+
+    @staticmethod
     def _provide_security_context(scope: Scope) -> SecurityContext:
         return cast("SecurityContext", scope["auth"])
 
     @staticmethod
+    def _provide_security_context_connection(connection: ASGIConnection[Any, Any, Any, Any]) -> SecurityContext:
+        return cast("SecurityContext", connection.scope["auth"])
+
+    @staticmethod
     def _provide_current_user(scope: Scope) -> object:
         return cast("Principal[object]", scope["user"]).require_user()
+
+    @staticmethod
+    def _provide_current_user_connection(connection: ASGIConnection[Any, Any, Any, Any]) -> object:
+        return cast("Principal[object]", connection.scope["user"]).require_user()
 
     @staticmethod
     def _owner_name(layer: object) -> str:

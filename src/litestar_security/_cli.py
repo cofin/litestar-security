@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 from litestar.routes import HTTPRoute
 
 from litestar_security.__metadata__ import __project__, __version__
-from litestar_security._compat import iter_http_handlers, resolve_guards, unwrap_guard_callable
+from litestar_security._compat import iter_http_handlers, resolve_guards, route_scope_type, unwrap_guard_callable
 from litestar_security._internal import SAFE_HTTP_METHODS, resolve_handler_plan
 from litestar_security._typing import MissingDependencyError
 from litestar_security.authentication import is_generated_options_handler
@@ -86,7 +86,7 @@ def _handlers(route: "BaseRoute") -> "list[tuple[str, BaseRouteHandler]]":
             if not is_generated_options_handler(handler.fn)
         ]
     handler = getattr(route, "route_handler", None)
-    return [(route.scope_type.value, cast("BaseRouteHandler", handler))] if handler is not None else []
+    return [(route_scope_type(route), cast("BaseRouteHandler", handler))] if handler is not None else []
 
 
 def _plan_for(app: "Litestar", route_handler: "BaseRouteHandler") -> "SecurityRuntimePlan | None":
