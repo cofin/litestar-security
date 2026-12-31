@@ -1027,11 +1027,13 @@ async def test_argon2_password_hasher_requires_argon2_extra_while_custom_hasher_
     monkeypatch.setitem(sys.modules, "argon2", None)
     monkeypatch.setitem(sys.modules, "argon2.exceptions", None)
 
-    expected = r"litestar-security feature requires the \[argon2\] extra: pip install 'litestar-security\[argon2\]'"
-    with pytest.raises(ImportError, match=expected):
+    expected = r"pip install litestar-security\[argon2\]"
+    with pytest.raises(ImportError, match=expected) as first_error:
         passwords_module.Argon2PasswordHasher()
-    with pytest.raises(ImportError, match=expected):
+    assert type(first_error.value).__name__ == "MissingDependencyError"
+    with pytest.raises(ImportError, match=expected) as second_error:
         await passwords_module.Argon2PasswordHasher.create()
+    assert type(second_error.value).__name__ == "MissingDependencyError"
 
     backend = testing_module.InMemorySecurityBackend()
     config = accounts_module.LocalAuth.session(

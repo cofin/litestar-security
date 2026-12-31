@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from litestar_security._lazy import import_optional_attribute
+from litestar_security._typing import OAUTH_PROVIDER_EXPORTS, import_optional_attribute
 from litestar_security.providers.api_key import (
     APIKeyClaims,
     APIKeyCodec,
@@ -250,46 +250,7 @@ __all__ = (
     "parse_apple_user",
 )
 
-_OAUTH_EXPORTS = frozenset({
-    "GOOGLE_ISSUER",
-    "GOOGLE_TOKENINFO_ENDPOINT",
-    "GOOGLE_USERINFO_ENDPOINT",
-    "AESGCMOAuthTransactionProtector",
-    "AppleClientSecretSigner",
-    "AppleNativeExchange",
-    "AppleNativeExchangeOutcome",
-    "AppleNativeUser",
-    "AppleOAuthProvider",
-    "AppleServerNotification",
-    "AppleServerNotificationEventType",
-    "AppleServerNotificationPayload",
-    "AppleServerNotificationVerifier",
-    "AppleUserName",
-    "AppleUserProfile",
-    "CachedOpaqueTokenVerifier",
-    "GitHubOAuthProvider",
-    "GoogleTokenInfoVerifier",
-    "OAuthAccountService",
-    "OAuthAccountStore",
-    "OAuthCallbackOutcome",
-    "OAuthConfig",
-    "OAuthConfirmation",
-    "OAuthFormPostCallback",
-    "OAuthIntrospectionVerifier",
-    "OAuthLifecycle",
-    "OAuthLoginOutcome",
-    "OAuthProvider",
-    "OAuthReauthenticationOutcome",
-    "OAuthReauthenticationProvider",
-    "OAuthRevalidationOutcome",
-    "OAuthTransactionProtectorKey",
-    "OIDCReauthenticationPolicy",
-    "OpaqueTokenCachePolicy",
-    "ProtectedResourceConfig",
-    "apple_jwks_source",
-    "is_private_relay_email",
-    "parse_apple_user",
-})
+_OAUTH_EXPORTS = OAUTH_PROVIDER_EXPORTS
 _OIDC_EXPORTS = frozenset({
     "DiscoveryPolicy",
     "KeycloakClaims",

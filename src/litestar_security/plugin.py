@@ -5,10 +5,9 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Generic, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar, cast
 from warnings import warn
 
-from click import Group as ClickGroup
 from litestar import Litestar
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
@@ -40,6 +39,9 @@ from litestar_security.config import MFAConfig, PasskeyConfig, SecurityConfig
 from litestar_security.context import Principal, SecurityContext
 from litestar_security.headers import CSPHook, configure_security_headers
 from litestar_security.websocket import WebSocketConnectTokenIssuer
+
+if TYPE_CHECKING:
+    from click import Group as ClickGroup
 
 __all__ = ("CurrentUser", "SecurityPlugin")
 
@@ -216,7 +218,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             raise ImproperlyConfiguredException(detail=message)
         self._route_compiler.receive_route(route)
 
-    def on_cli_init(self, cli: ClickGroup) -> None:
+    def on_cli_init(self, cli: "ClickGroup") -> None:
         """Attach the security command group to the Litestar CLI.
 
         Args:

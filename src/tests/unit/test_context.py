@@ -16,7 +16,6 @@ from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedExce
 from litestar.serialization import encode_json
 
 import litestar_security
-import litestar_security._lazy as lazy_module
 import litestar_security._openapi as openapi_module
 import litestar_security._typing as typing_module
 import litestar_security.authentication as authentication_module
@@ -66,6 +65,7 @@ def test_typing_public_surface_reexports_the_private_implementation() -> None:
     ("package", "install_package", "expected_install_hint"),
     [
         ("argon2", None, "Install it with 'pip install litestar-security[argon2]' or 'pip install argon2-cffi'."),
+        ("click", None, "Install it with 'pip install litestar-security[cli]' or 'pip install click'."),
         ("pyotp", None, "Install it with 'pip install litestar-security[mfa]' or 'pip install PyOTP'."),
         ("webauthn", None, "Install it with 'pip install litestar-security[passkeys]' or 'pip install webauthn'."),
         ("jwt", None, "Install it with 'pip install PyJWT'."),
@@ -674,7 +674,7 @@ def test_lazy_export_packages_reject_unknown_attributes(module_name: str) -> Non
 @pytest.mark.parametrize(
     ("missing_dependency", "dependencies", "expected_exception"),
     [
-        ("optional_dependency", frozenset({"optional_dependency"}), ImportError),
+        ("optional_dependency", frozenset({"optional_dependency"}), typing_module.MissingDependencyError),
         ("unrelated_dependency", frozenset({"optional_dependency"}), ModuleNotFoundError),
     ],
 )
@@ -687,14 +687,15 @@ def test_import_optional_attribute_only_translates_declared_missing_dependencies
     def raise_missing_module(_module_name: str) -> None:
         raise ModuleNotFoundError(name=missing_dependency)
 
-    monkeypatch.setattr(lazy_module, "import_module", raise_missing_module)
+    monkeypatch.setattr(typing_module, "import_module", raise_missing_module)
 
     with pytest.raises(expected_exception) as error:
-        lazy_module.import_optional_attribute("feature.module", "export", extras="feature", dependencies=dependencies)
+        typing_module.import_optional_attribute("feature.module", "export", extras="feature", dependencies=dependencies)
 
-    if expected_exception is ImportError:
+    if expected_exception is typing_module.MissingDependencyError:
         expected_message = (
-            "litestar-security feature requires the [feature] extra: pip install 'litestar-security[feature]'"
+            "Package 'optional_dependency' is not installed but is required for this feature. "
+            "Install it with 'pip install litestar-security[feature]' or 'pip install optional_dependency'."
         )
         assert str(error.value) == expected_message
 
@@ -744,17 +745,15 @@ factories = {{
     ),
     "webauthn": (lambda: accounts.PyWebAuthnVerifier(),),
 }}
-expected = (
-    "litestar-security feature requires the "
-    "[{expected_extra}] extra: pip install 'litestar-security[{expected_extra}]'"
-)
+from litestar_security.typing import MissingDependencyError
+
 for build in factories[{blocked_dependency!r}]:
     try:
         build()
-    except ImportError as error:
-        assert str(error) == expected, str(error)
+    except MissingDependencyError as error:
+        assert "litestar-security[{expected_extra}]" in str(error), str(error)
     else:
-        raise AssertionError("expected an actionable optional-extra ImportError at instantiation")
+        raise AssertionError("expected an actionable optional-extra MissingDependencyError at instantiation")
 """
 
     result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603

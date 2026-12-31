@@ -845,11 +845,13 @@ def test_mfa_and_passkey_feature_configs_reject_invalid_route_controls(config: C
 async def test_mfa_services_require_mfa_extra_when_pyotp_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "pyotp", None)
 
-    expected = r"litestar-security feature requires the \[mfa\] extra: pip install 'litestar-security\[mfa\]'"
-    with pytest.raises(ImportError, match=expected):
+    expected = r"pip install litestar-security\[mfa\]"
+    with pytest.raises(ImportError, match=expected) as first_error:
         mfa_module.MFAService(store=MFAStore(), secret_protector=MFAProtector())
-    with pytest.raises(ImportError, match=expected):
+    assert type(first_error.value).__name__ == "MissingDependencyError"
+    with pytest.raises(ImportError, match=expected) as second_error:
         mfa_login_module.MFALoginService(store=cast("Any", object()), mfa=cast("Any", object()), pepper=b"p" * 32)
+    assert type(second_error.value).__name__ == "MissingDependencyError"
 
     mfa_key = accounts_module.SecretProtectorKey(key_version="v1", key=b"k" * 32)
     protector = accounts_module.AESGCMSecretProtector(active_key=mfa_key)

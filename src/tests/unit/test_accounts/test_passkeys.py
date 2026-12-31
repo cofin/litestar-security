@@ -842,10 +842,11 @@ async def test_pywebauthn_verifier_requires_passkeys_extra_while_custom_verifier
     monkeypatch.setitem(sys.modules, "webauthn.helpers", None)
     monkeypatch.setitem(sys.modules, "webauthn.helpers.structs", None)
 
-    expected = r"litestar-security feature requires the \[passkeys\] extra: pip install 'litestar-security\[passkeys\]'"
-    with pytest.raises(ImportError, match=expected):
+    expected = r"pip install litestar-security\[passkeys\]"
+    with pytest.raises(ImportError, match=expected) as first_error:
         passkeys_module.PyWebAuthnVerifier()
-    with pytest.raises(ImportError, match=expected):
+    assert type(first_error.value).__name__ == "MissingDependencyError"
+    with pytest.raises(ImportError, match=expected) as second_error:
         passkeys_module.PasskeyService(
             store=PasskeyStore(),
             challenge_store=WebAuthnChallengeStore(),
@@ -853,6 +854,7 @@ async def test_pywebauthn_verifier_requires_passkeys_extra_while_custom_verifier
             rp_name="Example",
             origins=("https://example.com",),
         )
+    assert type(second_error.value).__name__ == "MissingDependencyError"
 
     service = build_passkey_service()
     options = await service.begin_registration("account-1", user_name="person@example.com", binding=b"binding")
