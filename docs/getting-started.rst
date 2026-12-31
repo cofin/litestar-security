@@ -1,7 +1,8 @@
 Getting started
 ===============
 
-Install Litestar Security:
+Install Litestar Security (requires Python 3.10 or newer and
+``litestar>=2.25.0``):
 
 .. tab-set::
 
@@ -43,6 +44,10 @@ Install an extra only for the optional capability your application uses:
      - Enables
    * - ``litestar-security[argon2]``
      - Argon2-backed local-password authentication (``Argon2PasswordHasher``).
+   * - ``litestar-security[cli]``
+     - Click dependency for the ``litestar security`` CLI command group. The
+       core package imports and builds an application without ``click`` or
+       ``rich``.
    * - ``litestar-security[mfa]``
      - TOTP, recovery codes, and step-up authentication, including the
        reference ``AESGCMSecretProtector`` implementation.
@@ -116,6 +121,12 @@ With configured authentication mechanisms and no inherited ``auth`` policy,
 routes use implicit ``required()``. Without any mechanisms they are public.
 The route above stays explicit so adding a provider cannot silently change its
 contract.
+
+On Litestar 3, ``SecurityPlugin`` also registers typed providers for
+``Principal``, ``SecurityContext``, and ``WebSocketConnectTokenIssuer``, so
+handlers can inject them with ``TypeDependency[...]`` as well as
+``NamedDependency[...]``. Existing app-level typed providers for those keys
+are preserved.
 
 Choose authentication
 ---------------------

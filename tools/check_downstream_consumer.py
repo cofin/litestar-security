@@ -58,9 +58,10 @@ def main() -> None:
         run("uv", "pip", "install", "--python", str(python), "--no-deps", str(FIXTURE))
         clean_environment = dict(os.environ)
         clean_environment.pop("PYTHONPATH", None)
+        clean_environment["VIRTUAL_ENV"] = str(environment)
         run(str(python), "-m", "pytest", cwd=FIXTURE, env=clean_environment)
         run(str(python), "-m", "mypy", cwd=FIXTURE, env=clean_environment)
-        run(str(python), "-m", "pyright", cwd=FIXTURE, env=clean_environment)
+        run(str(python), "-m", "pyright", "--pythonpath", str(python), cwd=FIXTURE, env=clean_environment)
         metadata_check = (
             "from importlib.metadata import distributions, metadata;"
             "d=[x.metadata['Name'] for x in distributions() "

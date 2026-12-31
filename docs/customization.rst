@@ -139,3 +139,27 @@ revocation services:
 Provider HTTP transports, delivery commands, audit sinks, metrics, rate-limit
 stores, user resolution, role/team/tenant snapshots, and key-management clients
 remain application choices.
+
+Integrating an external DI container
+====================================
+
+Applications that manage services in an external dependency injection container
+can bridge request-scoped security state without coupling Litestar Security to
+a specific container library:
+
+* Read the authenticated principal and security context directly from
+  ``request.user`` (:class:`~litestar_security.Principal`) and
+  ``request.auth`` (:class:`~litestar_security.SecurityContext`), or from
+  ``connection.user`` and ``connection.auth`` on WebSockets.
+* Pass container-managed stores, services, or resolvers into
+  :class:`~litestar_security.SecurityConfig` at startup, or wrap a request-scoped
+  bridge in an :class:`~litestar_security.authentication.IdentityResolver` or
+  :class:`~litestar_security.authentication.AuthorizationResolver` that reads
+  container context from ``connection.scope["state"]``.
+* On Litestar 3, ``SecurityPlugin`` registers default typed providers for
+  :class:`~litestar_security.Principal`,
+  :class:`~litestar_security.SecurityContext`, and
+  :class:`~litestar_security.WebSocketConnectTokenIssuer` without overwriting
+  existing app-level typed providers in ``app_config.dependencies``. If your
+  container registers typed providers for those classes first, your bindings
+  stay in control.

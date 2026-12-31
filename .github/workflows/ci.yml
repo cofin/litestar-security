@@ -86,6 +86,88 @@ jobs:
       shuffle: true
       timeout: 60
 
+  bare_import:
+    name: bare import (no optional extras)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv python install 3.14
+      - name: Build wheel and verify import without optional or CLI extras
+        run: |
+          uv build --wheel --out-dir /tmp/litestar-security-bare-dist
+          uv venv --python 3.14 /tmp/litestar-security-bare
+          uv pip install --python /tmp/litestar-security-bare/bin/python /tmp/litestar-security-bare-dist/*.whl
+          cd /tmp
+          /tmp/litestar-security-bare/bin/python -I - <<'PY'
+          import importlib
+          import importlib.util
+          import sys
+          from pkgutil import walk_packages
+
+          for optional in ("click", "rich", "rich_click", "uvicorn"):
+              assert importlib.util.find_spec(optional) is None, f"Unexpected optional dependency installed: {optional}"
+
+          import litestar_security
+          from litestar import Litestar, get
+          from litestar_security import SecurityConfig, SecurityPlugin, public
+
+          for module in walk_packages(litestar_security.__path__, "litestar_security."):
+              if module.name != "litestar_security.testing" and not any(
+                  part.startswith("_") for part in module.name.split(".")
+              ):
+                  importlib.import_module(module.name)
+
+          @get("/health", auth=public(), sync_to_thread=False)
+          def health() -> dict[str, str]:
+              return {"status": "ok"}
+
+          app = Litestar(route_handlers=[health], plugins=[SecurityPlugin(SecurityConfig())])
+          assert app.routes
+          for optional in ("click", "rich", "rich_click", "uvicorn"):
+              assert optional not in sys.modules
+          PY
+
+  test_litestar_main:
+    name: test (litestar@main, python 3.13)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - name: Install litestar@main and run suite with deprecation warnings as errors
+        run: |
+          uv venv --python 3.13 /tmp/litestar-main-venv
+          uv pip install --python /tmp/litestar-main-venv/bin/python --prerelease=allow \
+            "litestar[testing,cli] @ git+https://github.com/litestar-org/litestar.git@main" \
+            ".[argon2,cli,mfa,oauth,passkeys]" \
+            "pytest" "pytest-xdist" "pytest-benchmark" "anyio"
+          /tmp/litestar-main-venv/bin/python -m pytest -n auto -m "not performance" \
+            -W error::litestar.exceptions.LitestarDeprecationWarning
+          /tmp/litestar-main-venv/bin/python -I - <<'PY'
+          import sys
+
+          from litestar import Litestar, get
+          from litestar_security import SecurityConfig, SecurityPlugin, public
+
+          @get("/health", auth=public(), sync_to_thread=False)
+          def health() -> dict[str, str]:
+              return {"status": "ok"}
+
+          app = Litestar(route_handlers=[health], plugins=[SecurityPlugin(SecurityConfig())])
+          assert app.routes
+          assert "litestar_security._v2" not in sys.modules
+          PY
+
   codecov:
     needs: test_python
     runs-on: ubuntu-latest
@@ -135,14 +217,22 @@ jobs:
           uv pip install --python /tmp/litestar-security-smoke/bin/python dist/*.whl
           /tmp/litestar-security-smoke/bin/python - <<'PY'
           from importlib.resources import files
+          import sys
 
           import litestar_security
+          from litestar import Litestar
           from litestar_security import SecurityConfig, SecurityPlugin
 
           assert litestar_security.__project__ == "litestar-security"
           assert SecurityConfig is not None
           assert SecurityPlugin is not None
           assert files("litestar_security").joinpath("py.typed").is_file()
+          app = Litestar(plugins=[SecurityPlugin(SecurityConfig())])
+          assert app is not None
+          assert "click" not in sys.modules
+          assert "rich" not in sys.modules
           PY
+          wheels=(dist/*.whl)
+          uv pip install --python /tmp/litestar-security-smoke/bin/python "${wheels[0]}[cli]" "litestar[cli]"
           /tmp/litestar-security-smoke/bin/litestar security --help
           /tmp/litestar-security-smoke/bin/litestar security --version

@@ -211,4 +211,33 @@ the plugin's router in one that carries the policy:
 Because the wrapper declares a policy, the wrapped routes must not also match an
 exclusion pattern.
 
+Plugin registration order
+=========================
+
+Litestar executes ``InitPlugin.on_app_init`` hooks in the order plugins appear
+in ``Litestar(plugins=[...])``. There is no plugin priority setting.
+
+Place ``SecurityPlugin`` after ``ProblemDetailsPlugin`` and after plugins that
+append route handlers during ``on_app_init``:
+
+.. code-block:: python
+
+   from litestar import Litestar
+   from litestar.plugins.problem_details import ProblemDetailsPlugin
+
+   from litestar_security import SecurityConfig, SecurityPlugin
+
+   app = Litestar(
+       route_handlers=[api_router],
+       plugins=[
+           ProblemDetailsPlugin(),
+           other_route_plugin,
+           SecurityPlugin(SecurityConfig(...)),
+       ],
+   )
+
+Registering ``SecurityPlugin`` last ensures route compilation inspects every
+application and plugin route before registration and detects problem-details
+response rewriting accurately.
+
 See :doc:`authentication` for the policy helpers themselves.

@@ -2,14 +2,12 @@
 
 import builtins
 import sys
-from pathlib import Path
 from subprocess import run
 from typing import Any
 
 import pytest
 from click.testing import CliRunner
 from litestar import Litestar, Router, get, post, route
-from litestar.cli._utils import LitestarEnv
 from litestar.cli.main import litestar_group
 from litestar.config.csrf import CSRFConfig
 from litestar.openapi.spec import SecurityScheme
@@ -68,10 +66,24 @@ def _app(**kwargs: Any) -> Litestar:
     )
 
 
+_CURRENT_APP: Litestar | None = None
+
+
+def _current_app() -> Litestar:
+    if _CURRENT_APP is None:  # pragma: no cover - test helper invariant
+        msg = "Active CLI test application was not set"
+        raise RuntimeError(msg)
+    return _CURRENT_APP
+
+
 def _run(app: Litestar, *args: str) -> Any:
+    global _CURRENT_APP  # noqa: PLW0603 - bridges Click's --app factory path to the active test app
     runner = CliRunner()
-    env = LitestarEnv(app_path="", app=app, cwd=Path.cwd(), is_app_factory=False)
-    return runner.invoke(litestar_group, ["security", *args], obj=env)
+    _CURRENT_APP = app
+    try:
+        return runner.invoke(litestar_group, ["--app", f"{__name__}:_current_app", "security", *args])
+    finally:
+        _CURRENT_APP = None
 
 
 def test_routes_command_reports_compiled_posture_for_every_route() -> None:

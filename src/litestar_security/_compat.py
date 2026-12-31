@@ -45,7 +45,6 @@ __all__ = (
     "clone_handler",
     "dto_backend_base",
     "dto_backend_cls",
-    "get_cli_console",
     "handler_ownership_layers",
     "init_dto_subclass",
     "is_body_field",
@@ -324,11 +323,6 @@ def replace_openapi_config(config: "OpenAPIConfig", **changes: object) -> "OpenA
     if HAS_OWNERSHIP_LAYERS:
         return cast("OpenAPIConfig", _v2_module().replace_openapi_config(config, **changes))
     return replace(config, **cast("dict[str, Any]", changes))
-
-
-def get_cli_console() -> Any:  # noqa: ANN401 - rich Console when CLI extras are installed
-    """Return Litestar's CLI console, trying the public export before the internal fallback."""
-    return _import_attr(("litestar.cli", "litestar.cli._utils"), "console")
 
 
 def is_body_field(field_definition: "FieldDefinition") -> bool:

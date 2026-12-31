@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 from litestar.routes import HTTPRoute
 
 from litestar_security.__metadata__ import __project__, __version__
-from litestar_security._compat import get_cli_console, iter_http_handlers, resolve_guards, unwrap_guard_callable
+from litestar_security._compat import iter_http_handlers, resolve_guards, unwrap_guard_callable
 from litestar_security._internal import SAFE_HTTP_METHODS, resolve_handler_plan
 from litestar_security._typing import MissingDependencyError
 from litestar_security.authentication import is_generated_options_handler
@@ -109,20 +109,21 @@ def _render_plain(rows: "Sequence[tuple[str, ...]]", summary: str, warning: str 
         click.echo(warning)
 
 
-def _rich_table_cls() -> Any:  # noqa: ANN401 - optional rich.table.Table class
+def _rich_renderer() -> tuple[Any, Any] | None:
     try:
+        from rich import get_console  # noqa: PLC0415 - rich is an optional renderer loaded only when available
         from rich.table import Table  # noqa: PLC0415 - rich is an optional renderer loaded only when available
     except ImportError:
         return None
-    return Table
+    return get_console(), Table
 
 
 def _render_output(rows: "Sequence[tuple[str, ...]]", summary: str, warning: str | None) -> None:
-    console = get_cli_console()
-    table_cls = _rich_table_cls()
-    if console is None or table_cls is None:
+    renderer = _rich_renderer()
+    if renderer is None:
         _render_plain(rows, summary, warning)
         return
+    console, table_cls = renderer
     table = table_cls(title="Litestar Security route posture", header_style="bold")
     for column in _COLUMNS:
         table.add_column(column)

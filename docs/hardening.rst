@@ -3,7 +3,11 @@ Hardening and operations
 
 Browser sessions require native CSRF coverage. Static security headers use
 Litestar's native response-header configuration and are backfilled onto every
-response, including framework error responses. Use
+response through a ``before_send`` hook, including handled framework errors
+such as ``401``, ``403``, ``404``, and ``405``. On Litestar 3, unhandled HTTP
+exceptions propagate directly to the ASGI server without running ``before_send``
+hooks. Applications that want security headers on unhandled ``500`` responses
+should register an application ``Exception`` handler. Use
 ``SecurityHeadersConfig.hardened()`` as the recommended opt-in baseline for
 HSTS, frame, content-type, and referrer protection; a handler that explicitly
 sets a configured header keeps its value. Optional CSP has no guessed

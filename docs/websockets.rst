@@ -7,7 +7,11 @@ as HTTP. Browser cookie authentication additionally requires an exact allowed
 credentials in query strings are prohibited.
 
 Authentication, authorization, and verification availability map to distinct
-close codes. Long-lived sockets may use a bounded detached authorization
+close codes (``4401``, ``4403``, and ``1013`` by default). On Litestar 3,
+unhandled application exceptions raised inside a WebSocket handler propagate
+to the ASGI server instead of closing with code ``4500``, while plugin-owned
+security denials keep their configured close codes. Long-lived sockets may use
+a bounded detached authorization
 snapshot refresher and an application revocation event source. The runtime does
 not retain a request database transaction for the socket lifetime.
 
