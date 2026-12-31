@@ -176,7 +176,7 @@ jobs:
             "litestar[testing,cli] @ git+https://github.com/litestar-org/litestar.git@main" \
             "httpx<1" \
             ".[argon2,cli,mfa,oauth,passkeys]" \
-            "pytest" "pytest-xdist" "pytest-benchmark" "anyio"
+            "pytest" "pytest-xdist" "pytest-benchmark"
           /tmp/litestar-main-venv/bin/python -m pytest -n auto -m "not performance" \
             -W error::litestar.exceptions.LitestarDeprecationWarning
           /tmp/litestar-main-venv/bin/python tools/check_import_boundaries.py
