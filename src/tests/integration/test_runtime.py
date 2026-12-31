@@ -13,7 +13,7 @@ from litestar import Controller, Litestar, Request, Response, Router, WebSocket,
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.enums import ScopeType
 from litestar.exceptions import (
     ImproperlyConfiguredException,
@@ -124,6 +124,7 @@ from litestar_security.websocket import (
     WebSocketSecurityConfig,
     websocket_policy_fingerprint,
 )
+from tests.fixtures.auth_stubs import build_provider
 
 _NOW = datetime(2026, 7, 26, tzinfo=timezone.utc)
 
@@ -1940,7 +1941,7 @@ def test_websocket_authentication_denial_closes_before_accept_handler_and_di(
 
     app = Litestar(
         route_handlers=[handler],
-        dependencies={"resource": Provide(provide_resource)},
+        dependencies={"resource": build_provider(provide_resource)},
         openapi_config=None,
         plugins=[
             SecurityPlugin(
@@ -1980,7 +1981,7 @@ def test_websocket_native_guard_denial_closes_before_handler_and_di() -> None:
 
     app = Litestar(
         route_handlers=[handler],
-        dependencies={"resource": Provide(provide_resource)},
+        dependencies={"resource": build_provider(provide_resource)},
         openapi_config=None,
         plugins=[
             SecurityPlugin(

@@ -4,7 +4,7 @@ A connect token is issued to an already-authenticated caller, bound to one
 route, origin, and policy, and consumed atomically at handshake.
 """
 
-from base64 import urlsafe_b64decode, urlsafe_b64encode
+from base64 import urlsafe_b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -20,7 +20,7 @@ from litestar.app import Litestar
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.handlers import WebsocketRouteHandler
 
-from litestar_security._internal import resolve_handler_plan
+from litestar_security._internal import encode_base64url, exact_bytes, exact_int, exact_str, resolve_handler_plan
 from litestar_security.context import CredentialRestrictions, Principal, SecurityContext
 from litestar_security.websocket._internal import (
     HTTP_ORIGIN_PREFIXES,
@@ -281,7 +281,7 @@ class WebSocketConnectTokenService:
             current_epoch = cast("object", await current_security_epoch(record.subject_id))
         except Exception:  # noqa: BLE001 - application epoch lookup failures are one sanitized transient outage
             raise WebSocketConnectTokenUnavailableError from None
-        if current_epoch.__class__ is not int or cast("int", current_epoch) < 0:  # type: ignore[redundant-cast]
+        if not exact_int(current_epoch) or current_epoch < 0:
             raise WebSocketConnectTokenUnavailableError
         if current_epoch != record.security_epoch:
             return None
@@ -436,16 +436,15 @@ async def issue_websocket_connect_token(  # noqa: PLR0913 - the helper makes eve
 
 
 def _encode_connect_token_segment(value: bytes) -> str:
-    if value.__class__ is not bytes:
+    if not exact_bytes(value):
         message = "WebSocket connect token entropy is unavailable"
         raise ValueError(message)
-    return urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+    return encode_base64url(value)
 
 
 def _decode_connect_token_segment(value: object, *, expected_bytes: int, expected_characters: int) -> bytes | None:
     if (
-        not isinstance(value, str)
-        or value.__class__ is not str
+        not exact_str(value)
         or len(value) != expected_characters
         or any(character not in _BASE64URL_ALPHABET for character in value)
     ):
@@ -463,7 +462,7 @@ def _connect_token_digest(connect_token_id: str, secret: str) -> bytes:
 
 
 def _connect_token_proof(value: object) -> tuple[str, bytes] | None:
-    if not isinstance(value, str) or value.__class__ is not str:
+    if not exact_str(value):
         return None
     parts = value.split(".")
     if len(parts) != _CONNECT_TOKEN_COMPONENTS:

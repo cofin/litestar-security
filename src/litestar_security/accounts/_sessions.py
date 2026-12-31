@@ -21,7 +21,7 @@ from litestar.datastructures import Cookie
 from litestar.enums import ScopeType
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, exact_int
 from litestar_security.accounts._internal import (
     ASCII_CONTROL_LIMIT,
     DIGEST_BYTES,
@@ -1285,7 +1285,7 @@ def _decode_session_authentication(value: object) -> SessionAuthentication | Non
         return None
     payload = cast("Mapping[str, object]", value)
     version = payload.get("version")
-    if not isinstance(version, int) or version.__class__ is not int:
+    if not exact_int(version):
         return None
     expected_keys = _SESSION_PAYLOAD_KEYS.get(version)
     if expected_keys is None or frozenset(payload) != expected_keys:

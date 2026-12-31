@@ -17,7 +17,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, exact_bytes, exact_int, exact_str, exact_type
 from litestar_security.accounts._internal import (
     AES_256_KEY_BYTES,
     DIGEST_BYTES,
@@ -196,22 +196,18 @@ class RefreshReceiptSealer:
             expires_in = payload.get("expires_in")
             if (
                 payload.get("token_type") != "Bearer"
-                or access_token.__class__ is not str
-                or refresh_token.__class__ is not str
-                or expires_in.__class__ is not int
+                or not exact_str(access_token)
+                or not exact_str(refresh_token)
+                or not exact_int(expires_in)
             ):
                 return InvalidCredentials()
-            return TokenPair(
-                access_token=cast("str", access_token),  # type: ignore[redundant-cast]
-                refresh_token=cast("str", refresh_token),  # type: ignore[redundant-cast]
-                expires_in=cast("int", expires_in),  # type: ignore[redundant-cast]
-            )
+            return TokenPair(access_token=access_token, refresh_token=refresh_token, expires_in=expires_in)
         except (InvalidTag, KeyError, TypeError, UnicodeDecodeError, ValueError):
             return InvalidCredentials()
 
     @staticmethod
     def _require_receipt_key(value: object) -> RefreshReceiptKey:
-        if not isinstance(value, RefreshReceiptKey) or value.__class__ is not RefreshReceiptKey:
+        if not exact_type(value, RefreshReceiptKey):
             msg = "Refresh receipt keys must be RefreshReceiptKey values"
             raise ImproperlyConfiguredException(detail=msg)
         return value
@@ -254,13 +250,10 @@ class RefreshReceiptSealer:
 
     @staticmethod
     def _parse_receipt_envelope(value: object) -> tuple[str, int, bytes, bytes] | None:
-        if value.__class__ is not bytes:
-            return None
-        receipt = cast("bytes", value)  # type: ignore[redundant-cast]
-        if not receipt or len(receipt) > MAXIMUM_RECEIPT_BYTES:
+        if not exact_bytes(value) or not value or len(value) > MAXIMUM_RECEIPT_BYTES:
             return None
         try:
-            version, key_id, expiry_text, nonce_text, ciphertext_text = receipt.decode("ascii").split(".")
+            version, key_id, expiry_text, nonce_text, ciphertext_text = value.decode("ascii").split(".")
             if (
                 version != _REFRESH_RECEIPT_VERSION
                 or not strict_context_text(key_id)

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import exact_str
 from litestar_security.accounts._internal import (
     ASCII_CONTROL_LIMIT,
     DIGEST_BYTES,
@@ -291,7 +292,7 @@ class PurposeTokenCodec:
         secret = _DUMMY_TOKEN_SECRET
         token_id = ""
         valid = False
-        if isinstance(token, str) and token.__class__ is str:
+        if exact_str(token):
             expected_prefix = f"{expected_purpose.value}_"
             left, separator, secret_segment = token.partition(".")
             purpose_prefix, purpose_separator, lookup_segment = left.partition("_")

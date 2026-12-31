@@ -14,7 +14,6 @@ from litestar import Litestar, Request, Response, post
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.datastructures import Cookie
-from litestar.di import Provide
 from litestar.enums import RequestEncodingType
 from litestar.exceptions import (
     ImproperlyConfiguredException,
@@ -102,6 +101,7 @@ from litestar_security.providers.oauth import (
     build_oauth_routes,
 )
 from litestar_security.testing import FakeOAuthProvider, InMemoryStepUpStore
+from tests.fixtures.auth_stubs import build_provider
 
 NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
 
@@ -454,7 +454,7 @@ def oauth_app(*, openapi: bool, oauth_service: RouteService | None = None, authe
 
     kwargs = {
         "route_handlers": [build_oauth_routes(config)],
-        "dependencies": {"principal": Provide(provide_principal, sync_to_thread=False)},
+        "dependencies": {"principal": build_provider(provide_principal, sync_to_thread=False)},
     }
     return Litestar(**kwargs) if openapi else Litestar(**kwargs, openapi_config=None)  # type: ignore[arg-type]
 
@@ -747,7 +747,7 @@ async def test_concrete_lifecycle_composes_login_transaction_provider_account_an
     )
     app = Litestar(
         route_handlers=[build_oauth_routes(OAuthConfig(oauth_service=service))],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -1305,7 +1305,7 @@ async def test_oidc_front_and_backchannel_logout_routes_delegate_verified_lifecy
     assert set(router.dependencies) == {"oauth_service", "oauth_callback_redirects", "oidc_service"}
     app = Litestar(
         route_handlers=[router],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -1339,7 +1339,7 @@ async def test_frontchannel_logout_requires_ownership_binding_and_consumes_repla
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     app = Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
     params = {"iss": "https://issuer.example", "sid": "sid-front"}
@@ -1380,7 +1380,7 @@ async def test_frontchannel_logout_consumes_budget_and_rejects_bursts_with_retry
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     app = Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
     params = {"iss": "https://issuer.example", "sid": "sid-front"}
@@ -1412,7 +1412,7 @@ async def test_frontchannel_logout_fails_closed_when_the_limiter_is_unavailable(
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     app = Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -1682,7 +1682,7 @@ async def test_lifecycle_response_names_each_identifier_it_carries() -> None:
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     app = Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -1702,7 +1702,7 @@ async def test_backchannel_logout_form_rejects_unknown_members() -> None:
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     app = Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -1757,7 +1757,7 @@ def raising_oauth_app(
     config = OAuthConfig(oauth_service=RaisingRouteService(exception), failure_redirect=failure_redirect)
     return Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         exception_handlers=dict(exception_handlers or {}),
         openapi_config=None,
         debug=True,
@@ -1880,7 +1880,7 @@ async def test_empty_code_or_state_callback_classifies_as_unauthorized(empty: st
     service = lifecycle_service(provider=provider)
     app = Litestar(
         route_handlers=[build_oauth_routes(OAuthConfig(oauth_service=service))],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
         debug=True,
     )
@@ -1900,7 +1900,7 @@ async def test_empty_cookie_binding_on_login_behaves_as_absent() -> None:
     service = lifecycle_service(provider=provider)
     app = Litestar(
         route_handlers=[build_oauth_routes(OAuthConfig(oauth_service=service))],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
         debug=True,
     )
@@ -1918,7 +1918,7 @@ async def test_replayed_callback_state_classifies_as_unauthorized() -> None:
     service = lifecycle_service(provider=provider)
     app = Litestar(
         route_handlers=[build_oauth_routes(OAuthConfig(oauth_service=service))],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
         debug=True,
     )
@@ -1956,7 +1956,7 @@ def redirecting_callback_app(
     resolved = principal or Principal[object].anonymous()
     return Litestar(
         route_handlers=[build_oauth_routes(OAuthConfig(oauth_service=lifecycle, **config))],
-        dependencies={"principal": Provide(lambda: resolved, sync_to_thread=False)},
+        dependencies={"principal": build_provider(lambda: resolved, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -2169,7 +2169,7 @@ def _step_up_oauth_bridge_app(
     return Litestar(
         route_handlers=[*extra_handlers, mfa_router, oauth_router],
         middleware=list(middleware),
-        dependencies={"principal": Provide(provide_principal, sync_to_thread=False)},
+        dependencies={"principal": build_provider(provide_principal, sync_to_thread=False)},
         openapi_config=None,
     )
 
@@ -2878,7 +2878,7 @@ async def test_custom_oauth_lifecycle_supports_explicit_form_post_mode() -> None
     config = OAuthConfig(oauth_service=RouteService(), response_mode="form_post", callback_redirect=False)
     app = Litestar(
         route_handlers=[build_oauth_routes(config)],
-        dependencies={"principal": Provide(Principal.anonymous, sync_to_thread=False)},
+        dependencies={"principal": build_provider(Principal.anonymous, sync_to_thread=False)},
         openapi_config=None,
     )
 

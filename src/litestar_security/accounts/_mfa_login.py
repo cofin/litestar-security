@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import exact_bytes, exact_type
 from litestar_security.accounts._internal import (
     MINIMUM_PEPPER_BYTES,
     aware_utc_time,
@@ -141,17 +142,13 @@ class MFALoginService:
         if login_methods is not None and not isinstance(login_methods, LoginMethodStore):
             message = "MFA login methods must implement LoginMethodStore"
             raise ImproperlyConfiguredException(detail=message)
-        if not isinstance(pepper, bytes) or pepper.__class__ is not bytes or len(pepper) < MINIMUM_PEPPER_BYTES:
+        if not exact_bytes(pepper) or len(pepper) < MINIMUM_PEPPER_BYTES:
             message = "MFA login challenge pepper must be at least 32 exact bytes"
             raise ImproperlyConfiguredException(detail=message)
         if not self._valid_methods(methods):
             message = "MFA login methods must be a non-empty exact set of supported methods"
             raise ImproperlyConfiguredException(detail=message)
-        if (
-            not isinstance(ttl, timedelta)
-            or ttl.__class__ is not timedelta
-            or not timedelta() < ttl <= _MAXIMUM_MFA_LOGIN_TTL
-        ):
+        if not exact_type(ttl, timedelta) or not timedelta() < ttl <= _MAXIMUM_MFA_LOGIN_TTL:
             message = "MFA login challenge lifetime must be positive and at most ten minutes"
             raise ImproperlyConfiguredException(detail=message)
         if not callable(clock) or not callable(entropy):

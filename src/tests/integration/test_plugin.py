@@ -35,7 +35,7 @@ from litestar import (
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.enums import HttpMethod, ScopeType
 from litestar.exceptions import (
     ClientException,
@@ -46,15 +46,13 @@ from litestar.exceptions import (
     TooManyRequestsException,
 )
 from litestar.middleware import ASGIMiddleware, DefineMiddleware
-from litestar.middleware.csrf import generate_csrf_token
 from litestar.middleware.session.base import BaseSessionBackend, SessionMiddleware
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.openapi import OpenAPIConfig
-from litestar.openapi.controller import OpenAPIController
 from litestar.openapi.plugins import JsonRenderPlugin, SwaggerRenderPlugin
 from litestar.openapi.spec import Components, OpenAPIResponse, SecurityScheme
-from litestar.plugins import CLIPlugin, CLIPluginProtocol, InitPlugin, ReceiveRoutePlugin
+from litestar.plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_400_BAD_REQUEST
 from litestar.testing import AsyncTestClient, TestClient
@@ -72,7 +70,7 @@ from litestar_security import (
     csp_nonce,
 )
 from litestar_security._cli import register, security_group
-from litestar_security._compat import iter_http_handlers
+from litestar_security._compat import HAS_OWNERSHIP_LAYERS, iter_http_handlers, resolve_security
 from litestar_security._docs import RouteDocs
 from litestar_security._dto import wire_struct
 from litestar_security.accounts import (
@@ -154,6 +152,7 @@ from litestar_security.websocket import (
     WebSocketSecurityConfig,
 )
 from tests.fixtures.accounts import PasswordLogin as AccountPasswordLogin
+from tests.fixtures.auth_stubs import build_provider, generate_csrf_token, http_handler, iter_router_handlers
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier, DenyingRateLimitGuard
 
 
@@ -234,7 +233,7 @@ def test_security_headers_reject_application_ownership_collisions() -> None:
     )
     with pytest.raises(ImproperlyConfiguredException, match=r"already owns.*csp_nonce"):
         nonce_plugin.on_app_init(
-            AppConfig(dependencies={"csp_nonce": Provide(lambda: "application", sync_to_thread=False)})
+            AppConfig(dependencies={"csp_nonce": build_provider(lambda: "application", sync_to_thread=False)})
         )
 
 
@@ -1405,7 +1404,7 @@ def test_generated_mfa_login_routes_are_conditional_typed_and_transport_bound() 
     paths = {route_value.path for route_value in app.routes if isinstance(route_value, HTTPRoute)}
     assert {"/identity/login/mfa", "/identity/token/mfa"} <= paths
     route_handlers = {
-        route_value.path: route_value.route_handler_map["POST"][0]
+        route_value.path: http_handler(route_value, "POST")
         for route_value in app.routes
         if isinstance(route_value, HTTPRoute) and route_value.path in {"/identity/login/mfa", "/identity/token/mfa"}
     }
@@ -2260,7 +2259,6 @@ def test_plugin_is_an_init_and_cli_plugin() -> None:
 
     assert isinstance(plugin, InitPlugin)
     assert isinstance(plugin, CLIPlugin)
-    assert isinstance(plugin, CLIPluginProtocol)
     assert any(registered is plugin for registered in app.plugins.cli)
 
 
@@ -2274,7 +2272,7 @@ def test_plugin_receives_routes_and_attaches_public_runtime_plan() -> None:
         route_handlers=[handler], openapi_config=OpenAPIConfig(title="Test", version="1.0"), plugins=[plugin]
     )
     route = next(route for route in app.routes if isinstance(route, HTTPRoute))
-    route_handler = route.route_handler_map["GET"][0]
+    route_handler = http_handler(route, "GET")
 
     assert isinstance(plugin, ReceiveRoutePlugin)
     assert route_handler.opt["litestar_security_plan"] == SecurityRuntimePlan(authenticate=False, csrf_required=False)
@@ -2405,7 +2403,7 @@ def test_route_policy_uses_native_nearest_owner_inheritance(path: str, mechanism
     route_value = next(
         route_value for route_value in app.routes if isinstance(route_value, HTTPRoute) and route_value.path == path
     )
-    route_opt = route_value.route_handler_map["GET"][0].opt
+    route_opt = http_handler(route_value, "GET").opt
 
     assert plan.participant_names == frozenset({mechanism_name})
     assert plan.csrf_required is (mechanism_name == "b")
@@ -2441,7 +2439,7 @@ def test_native_csrf_coverage_marks_public_required_and_public_cookie_routes_dis
         route_value = next(
             route_value for route_value in app.routes if isinstance(route_value, HTTPRoute) and route_value.path == path
         )
-        return cast("bool", route_value.route_handler_map["POST"][0].opt["litestar_security_csrf"])
+        return cast("bool", http_handler(route_value, "POST").opt["litestar_security_csrf"])
 
     assert marker("/public") is True
     assert marker("/required") is False
@@ -3298,12 +3296,12 @@ def test_native_openapi_projection_matches_runtime_policy(
 ) -> None:
     app = _policy_resource_app(policy)
     route_handler = next(
-        route_value.route_handler_map["GET"][0]
+        http_handler(route_value, "GET")
         for route_value in app.routes
         if isinstance(route_value, HTTPRoute) and route_value.path == "/resource"
     )
 
-    assert route_handler.resolve_security() == expected
+    assert list(resolve_security(route_handler)) == expected
     assert _operation_security(app, "/resource") == expected
     assert [
         tuple((requirement.name, requirement.scopes) for requirement in alternative)
@@ -3588,8 +3586,10 @@ def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa
     plugin._configure_local_auth_rate_limits(app_config)  # noqa: SLF001
     plugin._configure_local_auth_rate_limits(app_config)  # noqa: SLF001
     assert len(app_config.lifespan) == 1
-    provider = cast("Provide", local_auth.build_route_handlers()[0].dependencies["local_auth_service"])
-    assert provider.dependency() is local_auth.local_auth_service
+    provider = cast("Any", local_auth.build_route_handlers()[0].dependencies["local_auth_service"])
+    dependency = getattr(provider, "dependency", None) or getattr(provider, "fn", None)
+    assert callable(dependency)
+    assert dependency() is local_auth.local_auth_service
 
 
 def test_custom_local_controllers_keep_services_without_generated_routes(
@@ -3776,7 +3776,7 @@ class _MemoizeSecurity(ReceiveRoutePlugin):
     def receive_route(self, route_value: BaseRoute) -> None:
         if isinstance(route_value, HTTPRoute):
             for route_handler in route_value.route_handlers:
-                route_handler.resolve_security()
+                resolve_security(route_handler)
 
 
 def test_memoized_native_security_is_replaced_and_openapi_disabled_needs_no_scheme() -> None:
@@ -3856,7 +3856,7 @@ def test_session_capable_routes_require_and_derive_declared_csrf_enforcement() -
     assert session_plan.csrf_required is True
     assert session_plan.csrf_enforcement == "native"
     assert session_plan.participant_names == frozenset({"session"})
-    assert csrf_config.exclude_from_csrf_key not in session_route.route_handler_map["POST"][0].opt
+    assert csrf_config.exclude_from_csrf_key not in http_handler(session_route, "POST").opt
     assert _http_plan(app, "/hybrid", "POST").csrf_required is True
     assert _http_plan(app, "/hybrid", "POST").participant_names == frozenset({"session", "bearer"})
     assert _http_plan(app, "/bearer", "POST").csrf_required is False
@@ -3895,7 +3895,7 @@ def test_session_capable_routes_require_and_derive_declared_csrf_enforcement() -
     bearer_post.opt[csrf_config.exclude_from_csrf_key] = False
     with pytest.raises(ImproperlyConfiguredException, match=r"Conflicting compiled native CSRF.*POST /bearer"):
         security_plugin.receive_route(bearer_route)
-    session_route.route_handler_map["POST"][0].opt[csrf_config.exclude_from_csrf_key] = True
+    http_handler(session_route, "POST").opt[csrf_config.exclude_from_csrf_key] = True
     with pytest.raises(ImproperlyConfiguredException, match=r"Conflicting compiled native CSRF.*POST /session"):
         security_plugin.receive_route(session_route)
 
@@ -4051,7 +4051,7 @@ def test_external_csrf_validates_required_routes_and_installs_no_native_middlewa
         for route_value in app.routes
         if isinstance(route_value, HTTPRoute) and route_value.path == "/public"
     )
-    assert "exclude_from_csrf" not in public_route.route_handler_map["POST"][0].opt
+    assert "exclude_from_csrf" not in http_handler(public_route, "POST").opt
     session_route = next(
         route_value
         for route_value in app.routes
@@ -4155,7 +4155,7 @@ def test_route_compiler_rejects_invalid_metadata_and_conflicting_private_plan() 
     plugin = SecurityPlugin(_compiler_config())
     app = Litestar(route_handlers=[conflict_handler], openapi_config=None, plugins=[plugin])
     conflict_route = next(route_value for route_value in app.routes if isinstance(route_value, HTTPRoute))
-    conflict_route.route_handler_map["GET"][0].opt["litestar_security_plan"] = SecurityRuntimePlan(
+    http_handler(conflict_route, "GET").opt["litestar_security_plan"] = SecurityRuntimePlan(
         authenticate=True, required=True
     )
 
@@ -4164,16 +4164,19 @@ def test_route_compiler_rejects_invalid_metadata_and_conflicting_private_plan() 
 
 
 def test_openapi_controller_and_invalid_custom_router_metadata_use_native_ownership() -> None:
-    class TestOpenAPIController(OpenAPIController):
-        path = "/legacy-docs"
+    if HAS_OWNERSHIP_LAYERS:
+        from litestar.openapi.controller import OpenAPIController  # noqa: PLC0415 - Litestar 2 only
 
-    with pytest.warns(DeprecationWarning, match="openapi_controller"):
-        openapi_config = OpenAPIConfig(
-            title="Test", version="1.0", openapi_controller=TestOpenAPIController, render_plugins=[]
-        )
-    app = Litestar(route_handlers=[], openapi_config=openapi_config, plugins=[SecurityPlugin(_compiler_config())])
+        class TestOpenAPIController(OpenAPIController):
+            path = "/legacy-docs"
 
-    assert not _http_plan(app, "/legacy-docs/openapi.json").authenticate
+        with pytest.warns(DeprecationWarning, match="openapi_controller"):
+            openapi_config = OpenAPIConfig(
+                title="Test", version="1.0", openapi_controller=TestOpenAPIController, render_plugins=[]
+            )
+        app = Litestar(route_handlers=[], openapi_config=openapi_config, plugins=[SecurityPlugin(_compiler_config())])
+
+        assert not _http_plan(app, "/legacy-docs/openapi.json").authenticate
 
     invalid_router = Router(path="/reference", route_handlers=[], opt={"auth": object()})
     invalid_config = OpenAPIConfig(
@@ -4300,15 +4303,17 @@ def test_plugin_defers_missing_websocket_connect_token_store_until_dependency_in
 
     assert public_response.status_code == HTTP_200_OK
     assert injection_response.status_code == 500
-    provider = cast("Provide", app.dependencies["websocket_connect_tokens"])
+    provider = cast("Any", app.dependencies["websocket_connect_tokens"])
+    dependency = getattr(provider, "dependency", None) or getattr(provider, "fn", None)
+    assert callable(dependency)
     with pytest.raises(ImproperlyConfiguredException, match="connect_token_store"):
-        provider.dependency({"litestar_app": app})
+        dependency({"litestar_app": app})
 
 
 @pytest.mark.parametrize("reserved_name", ["principal", "security_context", "current_user", "websocket_connect_tokens"])
 @pytest.mark.parametrize("owner", ["application", "router", "controller", "handler"])
 def test_plugin_rejects_reserved_dependency_collisions(reserved_name: str, owner: str) -> None:
-    provider = Provide(object, sync_to_thread=False, use_cache=False)
+    provider = build_provider(object, sync_to_thread=False, use_cache=False)
 
     @get("/")
     async def handler() -> None:
@@ -4365,7 +4370,7 @@ def test_exact_plugin_owned_provider_is_accepted_at_lower_layer() -> None:
 
 
 def test_controller_handler_collision_is_reported_as_handler_owned() -> None:
-    provider = Provide(object, sync_to_thread=False, use_cache=False)
+    provider = build_provider(object, sync_to_thread=False, use_cache=False)
 
     class TestController(Controller):
         path = "/"
@@ -4892,7 +4897,7 @@ def test_reserved_dependency_validation_handles_provider_sequences_and_lower_lay
         )
     )
 
-    @get("/csp", dependencies={"csp_nonce": Provide(lambda: "override", sync_to_thread=False)})
+    @get("/csp", dependencies={"csp_nonce": build_provider(lambda: "override", sync_to_thread=False)})
     async def csp_handler() -> None:
         return None
 
@@ -4980,7 +4985,7 @@ def test_plugin_validates_and_registers_one_jwks_lifespan() -> None:
     [(False, "JWKS provider shutdown failed"), (True, "JWKS warmup failed during application startup")],
 )
 def test_plugin_awaits_all_jwks_closes_and_preserves_primary_failure(
-    *, warmup_fails: bool, expected_error: str
+    caplog: pytest.LogCaptureFixture, *, warmup_fails: bool, expected_error: str
 ) -> None:
     events: list[str] = []
 
@@ -5008,6 +5013,7 @@ def test_plugin_awaits_all_jwks_closes_and_preserves_primary_failure(
 
     app = Litestar(
         [],
+        logging_config=None,
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
@@ -5018,14 +5024,25 @@ def test_plugin_awaits_all_jwks_closes_and_preserves_primary_failure(
     )
 
     with (
+        caplog.at_level("WARNING", logger="litestar_security.plugin"),
         pytest.RaisesGroup(
             ImproperlyConfiguredException, flatten_subgroups=True, check=lambda error: expected_error in repr(error)
-        ),
+        ) as exc_info,
         TestClient(app),
     ):
         pass
 
     assert events == ["close-first", "close-second"]
+    if warmup_fails:
+        assert any(
+            "JWKS provider shutdown failed while handling ImproperlyConfiguredException" in record.getMessage()
+            for record in caplog.records
+        )
+    else:
+        leaf: BaseException = exc_info.value.exceptions[0]
+        while hasattr(leaf, "exceptions"):
+            leaf = cast("Any", leaf).exceptions[0]
+        assert isinstance(leaf.__cause__, OSError)
 
 
 def test_importing_plugin_does_not_import_private_cli() -> None:
@@ -5085,8 +5102,7 @@ def test_cli_registration_is_idempotent() -> None:
 def _generated_handlers(router: Any) -> dict[str, Any]:
     return {
         f"{handler.handler_name}{min(handler.paths)}": handler
-        for route in router.routes
-        for handler in route.route_handlers
+        for _, handler in iter_router_handlers(router)
         if handler.handler_name != "options_handler"
     }
 

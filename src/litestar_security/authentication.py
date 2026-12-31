@@ -34,6 +34,7 @@ from litestar_security._internal import (
     RUNTIME_PLAN_OPT_KEY,
     SAFE_HTTP_METHODS,
     FrozenDict,
+    normalize_name,
     scope_state,
 )
 from litestar_security.context import (
@@ -279,8 +280,8 @@ class MechanismRequirement:
 
     def __post_init__(self) -> None:
         """Normalize and validate the mechanism requirement."""
-        name = _normalize_name(self.name, "Authentication mechanism name")
-        scopes = tuple(_normalize_name(scope, "Authentication scope") for scope in self.scopes)
+        name = normalize_name(self.name, "Authentication mechanism name")
+        scopes = tuple(normalize_name(scope, "Authentication scope") for scope in self.scopes)
         if len(frozenset(scopes)) != len(scopes):
             message = f"Duplicate scope in authentication mechanism {name}"
             raise ImproperlyConfiguredException(detail=message)
@@ -513,10 +514,10 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
             message = "Authentication mechanism OpenAPI scheme name and definition must be configured together"
             raise ImproperlyConfiguredException(detail=message)
         if self.scheme_name is not None:
-            object.__setattr__(self, "scheme_name", _normalize_name(self.scheme_name, "OpenAPI security scheme name"))
+            object.__setattr__(self, "scheme_name", normalize_name(self.scheme_name, "OpenAPI security scheme name"))
         additional: dict[str, SecurityScheme] = {}
         for extra_name, extra_scheme in self.additional_security_schemes.items():
-            normalized_extra = _normalize_name(extra_name, "OpenAPI security scheme name")
+            normalized_extra = normalize_name(extra_name, "OpenAPI security scheme name")
             if normalized_extra == self.scheme_name:
                 message = f"Duplicate OpenAPI security scheme name: {normalized_extra}"
                 raise ImproperlyConfiguredException(detail=message)
@@ -560,7 +561,7 @@ class AuthenticationRegistry(Generic[UserT]):
         slots_by_name: dict[str, CredentialSlot[Any]] = {}
         slot_names: list[str] = []
         for slot in slots:
-            name = _normalize_name(slot.name, "Credential slot name")
+            name = normalize_name(slot.name, "Credential slot name")
             if name in slots_by_name:
                 message = f"Duplicate credential slot: {name}"
                 raise ImproperlyConfiguredException(detail=message)
@@ -574,8 +575,8 @@ class AuthenticationRegistry(Generic[UserT]):
         mechanism_names: list[str] = []
         default_names: list[str] = []
         for mechanism in mechanisms:
-            name = _normalize_name(mechanism.authenticator.name, "Authentication mechanism name")
-            slot_name = _normalize_name(mechanism.authenticator.slot, "Credential slot reference")
+            name = normalize_name(mechanism.authenticator.name, "Authentication mechanism name")
+            slot_name = normalize_name(mechanism.authenticator.slot, "Credential slot reference")
             if name in mechanisms_by_name:
                 message = f"Duplicate authentication mechanism: {name}"
                 raise ImproperlyConfiguredException(detail=message)
@@ -633,7 +634,7 @@ class AuthenticationRegistry(Generic[UserT]):
         Returns:
             The registered slot.
         """
-        return self._slots_by_name[_normalize_name(name, "Credential slot name")]
+        return self._slots_by_name[normalize_name(name, "Credential slot name")]
 
     def get_mechanism(self, name: str) -> AuthenticationMechanism[Any, Any, UserT]:
         """Look up a mechanism by normalized name.
@@ -644,7 +645,7 @@ class AuthenticationRegistry(Generic[UserT]):
         Returns:
             The registered mechanism.
         """
-        return self._mechanisms_by_name[_normalize_name(name, "Authentication mechanism name")]
+        return self._mechanisms_by_name[normalize_name(name, "Authentication mechanism name")]
 
     def get_mechanism_for_slot(self, name: str) -> AuthenticationMechanism[Any, Any, UserT] | None:
         """Look up the sole mechanism owning a normalized slot.
@@ -655,7 +656,7 @@ class AuthenticationRegistry(Generic[UserT]):
         Returns:
             The owning mechanism, or ``None`` when no mechanism claims the slot.
         """
-        return self._mechanisms_by_slot.get(_normalize_name(name, "Credential slot name"))
+        return self._mechanisms_by_slot.get(normalize_name(name, "Credential slot name"))
 
     def evaluator(self) -> "_AuthenticationEvaluator[UserT]":
         """Create a stateless evaluator bound to this compiled registry.
@@ -780,7 +781,7 @@ class SecurityRuntimePlan:
             object.__setattr__(
                 self,
                 "participant_names",
-                frozenset(_normalize_name(name, "Authentication participant") for name in self.participant_names),
+                frozenset(normalize_name(name, "Authentication participant") for name in self.participant_names),
             )
 
 
@@ -1213,14 +1214,6 @@ async def _resolve_principal_authorization(
     return resolution
 
 
-def _normalize_name(value: str, label: str) -> str:
-    normalized = value.strip()
-    if not normalized:
-        message = f"{label} must not be blank"
-        raise ImproperlyConfiguredException(detail=message)
-    return normalized
-
-
 def _validate_policy(policy: object) -> None:
     if not isinstance(policy, (PublicPolicy, ExcludePolicy, MechanismPolicy, OptionalPolicy)):
         message = "Authentication policy must be created by a Litestar Security policy helper"
@@ -1335,7 +1328,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
     def _participant_names(self, participant_names: AbstractSet[str] | None) -> frozenset[str]:
         if participant_names is None:
             return frozenset(self.registry.default_mechanism_names)
-        return frozenset(_normalize_name(name, "Authentication participant") for name in participant_names)
+        return frozenset(normalize_name(name, "Authentication participant") for name in participant_names)
 
     async def _authenticate(
         self, extracted: Sequence[tuple[str, CredentialExtraction[Any]]], connection: ASGIConnection[Any, Any, Any, Any]
@@ -1353,7 +1346,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
                 outcome = await mechanism.authenticator.authenticate(extraction.value, connection)
             except Exception:  # noqa: BLE001 - a raising authenticator fails closed as one 503
                 raise ServiceUnavailableException(detail=_AUTHENTICATION_UNAVAILABLE) from None
-            name = _normalize_name(mechanism.authenticator.name, "Authentication mechanism name")
+            name = normalize_name(mechanism.authenticator.name, "Authentication mechanism name")
             if isinstance(outcome, NoCredentials):
                 invalid = True
             else:

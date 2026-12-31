@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security._docs import RouteDocs
+from litestar_security._internal import exact_str
 from litestar_security.authentication import (
     AuthenticationMechanism,
     AuthenticationPolicy,
@@ -76,10 +77,10 @@ class RaisedErrorSchema:
             message = "Raised-error schema must be a type"
             raise ImproperlyConfiguredException(detail=message)
         media_type = cast("object", self.media_type)
-        if media_type.__class__ is not str or not cast("str", media_type).strip():  # type: ignore[redundant-cast]  # mypy narrows this; pyright does not
+        if not exact_str(media_type) or not media_type.strip():
             message = "Raised-error media type must be a non-blank string"
             raise ImproperlyConfiguredException(detail=message)
-        object.__setattr__(self, "media_type", cast("str", media_type).strip())  # type: ignore[redundant-cast]  # mypy narrows this; pyright does not
+        object.__setattr__(self, "media_type", media_type.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,10 +93,10 @@ class ExternalCSRF:
     def __post_init__(self) -> None:
         """Normalize the integration name."""
         name_value = cast("object", self.name)
-        if name_value.__class__ is not str:
+        if not exact_str(name_value):
             message = "External CSRF integration name must be text"
             raise ImproperlyConfiguredException(detail=message)
-        name = cast("str", name_value).strip()  # type: ignore[redundant-cast]  # mypy narrows this; pyright does not
+        name = name_value.strip()
         if not name:
             message = "External CSRF integration name must not be blank"
             raise ImproperlyConfiguredException(detail=message)

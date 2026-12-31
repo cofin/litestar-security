@@ -108,12 +108,15 @@ def make_provider(
     *,
     key: Any = None,  # noqa: ANN401 - dependency name or type key
     scope: str = "handler",
-    sync_to_thread: bool = False,
+    sync_to_thread: bool | None = None,
 ) -> Any:  # noqa: ANN401 - returns Provider on v3 or Provide on v2
     """Create a Litestar 3 ``Provider`` or Litestar 2 ``Provide`` wrapper."""
     if HAS_PROVIDER:
         provider_cls = cast("Any", litestar_di).Provider
-        return provider_cls(fn, key=key, scope=scope, sync_to_thread=sync_to_thread)
+        kwargs: dict[str, Any] = {"key": key, "scope": scope}
+        if sync_to_thread is not None:
+            kwargs["sync_to_thread"] = sync_to_thread
+        return provider_cls(fn, **kwargs)
     return _v2_module().make_provider(fn, scope=scope, sync_to_thread=sync_to_thread)
 
 

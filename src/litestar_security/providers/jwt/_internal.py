@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import NoReturn, cast
 
 from litestar_security._internal import FrozenDict
+from litestar_security._internal import aware_utc as _aware_utc
 from litestar_security.providers._internal import (
     JSONValue,
     raise_config,
@@ -29,6 +30,8 @@ __all__ = (
     "freeze_json",
     "is_scope_token",
     "is_strict_identifier",
+    "numeric_date",
+    "optional_identifier",
     "raise_value",
     "strict_identifier",
     "strict_identifier_value",
@@ -101,14 +104,22 @@ def decode_json_segment(segment: str, *, maximum_json_depth: int) -> dict[str, J
 
 
 def aware_utc(value: datetime) -> datetime:
-    timestamp_value: object = value
-    if (
-        not isinstance(timestamp_value, datetime)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or timestamp_value.tzinfo is None
-        or timestamp_value.utcoffset() is None
-    ):
-        raise_value("Access-token timestamps must be timezone-aware")
-    return timestamp_value.astimezone(timezone.utc)
+    return _aware_utc(value, message="Access-token timestamps must be timezone-aware")
+
+
+def numeric_date(value: JSONValue | None, *, allow_float: bool = False) -> datetime | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float) if allow_float else int):
+        return None
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def optional_identifier(value: JSONValue | None) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) and is_strict_identifier(value) else None
 
 
 def strict_identifier_value(value: str) -> str:

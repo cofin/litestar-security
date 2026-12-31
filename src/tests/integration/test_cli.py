@@ -2,10 +2,9 @@
 
 import builtins
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import run
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -16,52 +15,18 @@ from litestar.config.csrf import CSRFConfig
 from litestar.openapi.spec import SecurityScheme
 
 from litestar_security import SecurityConfig, SecurityPlugin, any_of
-from litestar_security.authentication import (
-    Authenticated,
-    AuthenticationEvidence,
-    AuthenticationMechanism,
-    NoCredentials,
-    PresentedCredential,
-    public,
-)
-from litestar_security.context import Principal
+from litestar_security.authentication import AuthenticationMechanism, NoCredentials, public
 from litestar_security.guards import requires_role
-
-
-class _Slot:
-    name = "slot-api-key"
-
-    def extract(self, connection: Any) -> object:
-        value = cast("str | None", connection.headers.get("x-api-key"))
-        return PresentedCredential("user") if value else NoCredentials()
-
-
-class _Authenticator:
-    participates_by_default = True
-    name = "api-key"
-    slot = "slot-api-key"
-
-    async def authenticate(self, credential: object, _connection: object) -> Authenticated[str]:
-        return Authenticated(
-            claims=cast("str", credential),
-            evidence=AuthenticationEvidence(
-                mechanism=self.name, slot=self.slot, authenticated_at=datetime(2026, 8, 4, tzinfo=timezone.utc)
-            ),
-        )
-
-
-class _Resolver:
-    async def resolve(self, claims: str) -> Principal[object]:
-        return Principal(id=claims)
+from tests.fixtures.auth_stubs import HeaderAuthenticator, HeaderResolver, HeaderSlot
 
 
 def _config(**kwargs: Any) -> SecurityConfig[object]:
     return SecurityConfig(
-        slots=(_Slot(),),  # type: ignore[arg-type]
+        slots=(HeaderSlot(header="x-api-key", require_non_empty=True),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
-                authenticator=_Authenticator(),  # type: ignore[arg-type]
-                resolver=_Resolver(),
+                authenticator=HeaderAuthenticator(),  # type: ignore[arg-type]
+                resolver=HeaderResolver(),
                 scheme_name="api-key",
                 security_scheme=SecurityScheme(type="http", scheme="bearer"),
             ),
@@ -163,9 +128,9 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
             del connection
             return NoCredentials()
 
-    class _SessionAuth(_Authenticator):
-        name = "session"
-        slot = "slot-session"
+    class _SessionAuth(HeaderAuthenticator):
+        def __init__(self) -> None:
+            super().__init__(name="session", slot="slot-session")
 
     @post("/hybrid", auth=any_of("api-key", "session"))
     async def hybrid() -> None:
@@ -182,16 +147,16 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
-                    slots=(_Slot(), _SessionSlot()),  # type: ignore[arg-type]
+                    slots=(HeaderSlot(header="x-api-key", require_non_empty=True), _SessionSlot()),  # type: ignore[arg-type]
                     mechanisms=(
                         AuthenticationMechanism(
-                            authenticator=_Authenticator(),  # type: ignore[arg-type]
-                            resolver=_Resolver(),
+                            authenticator=HeaderAuthenticator(),  # type: ignore[arg-type]
+                            resolver=HeaderResolver(),
                             header_credential=True,
                         ),
                         AuthenticationMechanism(
                             authenticator=_SessionAuth(),  # type: ignore[arg-type]
-                            resolver=_Resolver(),
+                            resolver=HeaderResolver(),
                             session_capable=True,
                         ),
                     ),

@@ -1,6 +1,6 @@
 """Opaque API-key value objects, codec, and application-owned store ports."""
 
-from base64 import urlsafe_b64decode, urlsafe_b64encode
+from base64 import urlsafe_b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, cast, runtime_checkable
 
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import aware_utc as _aware_utc
+from litestar_security._internal import encode_base64url, exact_str, strict_trimmed_text
 from litestar_security.context import CredentialRestrictions
 
 if TYPE_CHECKING:
@@ -46,7 +48,6 @@ _MINIMUM_PEPPER_BYTES = 32
 _MAXIMUM_PREFIX_CHARACTERS = 32
 _MAXIMUM_USAGE_BUFFER_CAPACITY = 1_000_000
 _API_KEY_STORE_METHODS = ("get", "create", "rotate", "revoke")
-_ASCII_CONTROL_LIMIT = 32
 _DOMAIN = b"litestar-security:api-key:v1\x00"
 _BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 _PREFIX_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
@@ -85,7 +86,7 @@ class APIKeyState:
         )
         if (
             _decode_segment(self.key_id, expected_bytes=_KEY_ID_BYTES, expected_characters=_KEY_ID_CHARACTERS) is None
-            or not self._strict_text(self.subject_id)
+            or not strict_trimmed_text(self.subject_id)
             or self.digest.__class__ is not bytes
             or len(self.digest) != _DIGEST_BYTES
             or not isinstance(restrictions, CredentialRestrictions)
@@ -131,16 +132,6 @@ class APIKeyState:
             "revoked_at": self.revoked_at,
             "overlap_until": self.overlap_until,
         }
-
-    @staticmethod
-    def _strict_text(value: object) -> bool:
-        return (
-            isinstance(value, str)
-            and value.__class__ is str
-            and value == value.strip()
-            and bool(value)
-            and all(ord(character) >= _ASCII_CONTROL_LIMIT for character in value)
-        )
 
     @staticmethod
     def _optional_utc(value: datetime | None) -> datetime | None:
@@ -515,8 +506,8 @@ class APIKeyCodec:
                 invalid value.
             ValueError: If record metadata is invalid.
         """
-        key_id = _encode_segment(self._entropy(_KEY_ID_BYTES))
-        secret = _encode_segment(self._entropy(_SECRET_BYTES))
+        key_id = encode_base64url(self._entropy(_KEY_ID_BYTES))
+        secret = encode_base64url(self._entropy(_SECRET_BYTES))
         value = f"{self.prefix}_{key_id}_{secret}"
         issued = IssuedAPIKey(key_id=key_id, value=value)
         record = APIKeyState(
@@ -537,7 +528,7 @@ class APIKeyCodec:
         Returns:
             A digest-only proof, or ``None`` when parsing fails.
         """
-        if not isinstance(value, str) or value.__class__ is not str:
+        if not exact_str(value):
             return None
         parts = _parse_key_value(value)
         if parts is None:
@@ -583,14 +574,11 @@ class APIKeyCodec:
 
 def aware_utc(value: datetime) -> datetime:
     """Normalize a timezone-aware API-key timestamp to UTC."""
-    if value.tzinfo is None or value.utcoffset() is None:
-        message = "API-key timestamp must be timezone-aware"
-        raise ValueError(message)
-    return value.astimezone(timezone.utc)
+    return _aware_utc(value, message="API-key timestamp must be timezone-aware")
 
 
 def _parse_key_value(value: object) -> tuple[str, str, str] | None:
-    if not isinstance(value, str) or value.__class__ is not str:
+    if not exact_str(value):
         return None
     prefix, separator, encoded = value.partition("_")
     if (
@@ -604,21 +592,15 @@ def _parse_key_value(value: object) -> tuple[str, str, str] | None:
 
 def _valid_prefix(value: object) -> bool:
     return (
-        isinstance(value, str)
-        and value.__class__ is str
+        exact_str(value)
         and 1 <= len(value) <= _MAXIMUM_PREFIX_CHARACTERS
         and all(character in _PREFIX_ALPHABET for character in value)
     )
 
 
-def _encode_segment(value: bytes) -> str:
-    return urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
 def _decode_segment(value: object, *, expected_bytes: int, expected_characters: int) -> bytes | None:
     if (
-        not isinstance(value, str)
-        or value.__class__ is not str
+        not exact_str(value)
         or len(value) != expected_characters
         or any(character not in _BASE64URL_ALPHABET for character in value)
     ):
@@ -628,4 +610,4 @@ def _decode_segment(value: object, *, expected_bytes: int, expected_characters: 
         decoded = urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
     except (BinasciiError, UnicodeError, ValueError):  # pragma: no cover - strict alphabet guards decoding
         return None
-    return decoded if len(decoded) == expected_bytes and _encode_segment(decoded) == value else None
+    return decoded if len(decoded) == expected_bytes and encode_base64url(decoded) == value else None

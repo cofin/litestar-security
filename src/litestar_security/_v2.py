@@ -62,7 +62,7 @@ def make_provider(
     fn: Any,  # noqa: ANN401 - arbitrary dependency factory callable
     *,
     scope: str = "handler",
-    sync_to_thread: bool = False,
+    sync_to_thread: bool | None = None,
 ) -> Provide:
     """Create a Litestar 2 ``Provide`` wrapper matching v3 scope semantics."""
     return Provide(fn, use_cache=(scope != "handler"), sync_to_thread=sync_to_thread)

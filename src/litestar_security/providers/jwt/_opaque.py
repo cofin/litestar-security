@@ -15,14 +15,15 @@ from typing import Protocol, cast, runtime_checkable
 
 from anyio import fail_after, to_thread
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, exact_bool
 from litestar_security.authentication import AuthenticationOutcome, InvalidCredentials, VerificationUnavailable
 from litestar_security.providers._internal import JSONValue, raise_config
 from litestar_security.providers.jwt._claims import normalize_audiences
 from litestar_security.providers.jwt._internal import (
     freeze_json,
     is_scope_token,
-    is_strict_identifier,
+    numeric_date,
+    optional_identifier,
     strict_identifier,
 )
 from litestar_security.providers.jwt._workers import metric_sink, run_worker
@@ -221,7 +222,7 @@ def normalize_opaque_claims(  # noqa: C901, PLR0911, PLR0912 - explicit fail-clo
         return _INVALID
 
     subject_raw = payload.get("sub")
-    subject = _optional_identifier(subject_raw)
+    subject = optional_identifier(subject_raw)
     if subject_raw is not None and subject is None:
         return _INVALID
 
@@ -239,8 +240,8 @@ def normalize_opaque_claims(  # noqa: C901, PLR0911, PLR0912 - explicit fail-clo
 
     client_id_raw = payload.get("client_id")
     azp_raw = payload.get("azp")
-    parsed_client_id = _optional_identifier(client_id_raw)
-    parsed_azp = _optional_identifier(azp_raw)
+    parsed_client_id = optional_identifier(client_id_raw)
+    parsed_azp = optional_identifier(azp_raw)
     if (
         (client_id_raw is not None and parsed_client_id is None)
         or (azp_raw is not None and parsed_azp is None)
@@ -257,7 +258,7 @@ def normalize_opaque_claims(  # noqa: C901, PLR0911, PLR0912 - explicit fail-clo
     expires_at, issued_at, not_before = timestamps
 
     jti_raw = payload.get("jti")
-    token_id = _optional_identifier(jti_raw)
+    token_id = optional_identifier(jti_raw)
     if jti_raw is not None and token_id is None:
         return _INVALID
 
@@ -335,9 +336,9 @@ def _validate_timestamps(
     exp_raw = payload.get("exp")
     iat_raw = payload.get("iat")
     nbf_raw = payload.get("nbf")
-    expires_at = None if exp_raw is None else _numeric_date(exp_raw)
-    issued_at = None if iat_raw is None else _numeric_date(iat_raw)
-    not_before = None if nbf_raw is None else _numeric_date(nbf_raw)
+    expires_at = None if exp_raw is None else numeric_date(exp_raw)
+    issued_at = None if iat_raw is None else numeric_date(iat_raw)
+    not_before = None if nbf_raw is None else numeric_date(nbf_raw)
     if (
         (exp_raw is not None and expires_at is None)
         or (iat_raw is not None and issued_at is None)
@@ -377,13 +378,13 @@ def _normalize_opaque_scopes(payload: Mapping[str, JSONValue]) -> frozenset[str]
 
 def _extract_email_state(payload: Mapping[str, JSONValue]) -> tuple[str | None, bool, bool] | None:
     email_raw = payload.get("email")
-    email = _optional_identifier(email_raw)
+    email = optional_identifier(email_raw)
     if email_raw is not None and (email is None or any(character.isspace() for character in email)):
         return None
     verified_raw = payload.get("email_verified")
     if verified_raw is None:
         return email, False, False
-    if not isinstance(verified_raw, bool) or verified_raw.__class__ is not bool:
+    if not exact_bool(verified_raw):
         return None
     if verified_raw and email is None:
         return None
@@ -398,7 +399,7 @@ def _merge_userinfo(
     email_verified: bool,
     email_verified_explicit: bool,
 ) -> tuple[str, str | None, bool] | None:
-    userinfo_subject = _optional_identifier(userinfo.get("sub"))
+    userinfo_subject = optional_identifier(userinfo.get("sub"))
     if userinfo_subject is None or (subject is not None and userinfo_subject != subject):
         return None
     userinfo_email_state = _extract_email_state(userinfo)
@@ -412,18 +413,3 @@ def _merge_userinfo(
         return None
     merged_verified = userinfo_verified if userinfo_verified_explicit else email_verified
     return userinfo_subject, merged_email, merged_verified
-
-
-def _numeric_date(value: JSONValue) -> datetime | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    try:
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
-def _optional_identifier(value: JSONValue | None) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) and is_strict_identifier(value) else None

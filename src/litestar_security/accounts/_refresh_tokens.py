@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import exact_str
 from litestar_security.accounts._internal import (
     DIGEST_BYTES,
     LOOKUP_BYTES,
@@ -286,7 +287,7 @@ class RefreshFamilyContext:
 
 
 def _parse_refresh_token(value: object) -> tuple[str, bytes] | None:
-    if not isinstance(value, str) or value.__class__ is not str:
+    if not exact_str(value):
         return None
     token_id, separator, encoded_secret = value.partition(".")
     if (

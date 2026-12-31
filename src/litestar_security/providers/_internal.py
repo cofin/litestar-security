@@ -15,19 +15,19 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from math import isfinite
 from time import perf_counter
-from typing import Any, Generic, Literal, NoReturn, TypeAlias, TypeVar, cast
+from typing import Any, Generic, Literal, TypeAlias, TypeVar, cast
 from urllib.parse import quote_plus, urlsplit
 
 import httpx2
 from anyio import CapacityLimiter, fail_after, getaddrinfo, to_thread
 from litestar import Request, Response
 from litestar.enums import MediaType
-from litestar.exceptions import ImproperlyConfiguredException
 from litestar.status_codes import HTTP_200_OK, HTTP_304_NOT_MODIFIED
 
+from litestar_security._internal import exact_str, raise_config
 from litestar_security.workers import NoOpSecurityMetrics, SecurityMetrics
 
-__all__ = ("AddressResolver", "JSONValue", "public_address", "resolve_addresses")
+__all__ = ("AddressResolver", "JSONValue", "public_address", "raise_config", "resolve_addresses")
 
 JSONValue: TypeAlias = bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"] | None
 AddressResolver: TypeAlias = Callable[[str, int], Awaitable[Sequence[str]]]
@@ -180,7 +180,7 @@ def validate_https_endpoint(
     value: object, *, allow_loopback_http: bool = False, message: str = "Endpoint must be an exact HTTPS URL"
 ) -> str:
     """Validate an operator-configured HTTPS endpoint with optional loopback HTTP."""
-    if not isinstance(value, str) or value.__class__ is not str:
+    if not exact_str(value):
         raise_config(message)
     if not value or value != value.strip() or "*" in value or "\\" in value:
         raise_config(message)
@@ -361,10 +361,6 @@ def conditional_etag_response(
     if if_none_match(request.headers.get("if-none-match"), etag):
         return Response(b"", headers=headers, status_code=HTTP_304_NOT_MODIFIED)
     return Response(canonical_bytes, headers=headers, media_type=media_type, status_code=HTTP_200_OK)
-
-
-def raise_config(message: str) -> NoReturn:
-    raise ImproperlyConfiguredException(detail=message)
 
 
 def unique_object(pairs: list[tuple[str, JSONValue]]) -> dict[str, JSONValue]:

@@ -10,12 +10,10 @@ import pytest
 from litestar import Litestar, Request, post
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
-from litestar.middleware.csrf import generate_csrf_token
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.openapi.spec import SecurityScheme
 from litestar.params import JSONBody
-from litestar.routes import HTTPRoute
 from litestar.stores.memory import MemoryStore
 from litestar.testing import TestClient
 
@@ -33,6 +31,7 @@ from litestar_security.authentication import (
 from litestar_security.context import AuthenticationEvidence, Principal
 from litestar_security.testing import InMemoryLocalAccountStore, InMemoryMFAStore, InMemoryStepUpStore
 from tests.fixtures.accounts import AsyncOutcome
+from tests.fixtures.auth_stubs import generate_csrf_token, iter_router_handlers
 
 _ISSUED_AT = datetime(2026, 7, 27, tzinfo=timezone.utc)
 _EXPIRES_AT = datetime(2026, 7, 27, 0, 5, tzinfo=timezone.utc)
@@ -67,7 +66,11 @@ def test_route_builder_requires_and_selects_enabled_features() -> None:
     assert mfa_router.cache_control is not None
     assert mfa_router.cache_control.no_store is True
     assert {(header.name, header.value) for header in mfa_router.response_headers} == {("Pragma", "no-cache")}
-    assert len(hybrid_router.routes) > len(passkey_token_router.routes) > len(mfa_router.routes)
+    assert (
+        len(iter_router_handlers(hybrid_router))
+        > len(iter_router_handlers(passkey_token_router))
+        > len(iter_router_handlers(mfa_router))
+    )
     assert "/auth/passkeys/authentication/verify" in _router_paths(passkey_session_router)
     assert {
         "/auth/passkeys/authentication/session/verify",
@@ -1137,7 +1140,7 @@ def _client_key_callback(mode: str) -> Callable[[ASGIConnection[Any, Any, Any, A
 
 
 def _router_paths(router: Any) -> set[str]:
-    return {route.path for route in router.routes if isinstance(route, HTTPRoute)}
+    return {path for path, _ in iter_router_handlers(router)}
 
 
 def _seed_csrf(client: TestClient[Litestar], csrf_key: str) -> dict[str, str]:

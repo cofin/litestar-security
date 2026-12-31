@@ -8,7 +8,7 @@ already-verified claim set is well formed.
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from secrets import token_urlsafe
 from typing import Literal, TypeAlias, cast
 
@@ -20,6 +20,8 @@ from litestar_security.providers.jwt._internal import (
     freeze_json,
     is_scope_token,
     is_strict_identifier,
+    numeric_date,
+    optional_identifier,
     raise_value,
     strict_identifier,
     strict_identifier_value,
@@ -201,10 +203,10 @@ def normalize_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at
     presented_audiences = normalize_audiences(payload.get("aud"))
     if presented_audiences is None or not presented_audiences.intersection(accepted_audiences):
         return _INVALID
-    issued_at = _numeric_date(payload.get("iat"))
-    expires_at = _numeric_date(payload.get("exp"))
+    issued_at = numeric_date(payload.get("iat"))
+    expires_at = numeric_date(payload.get("exp"))
     not_before_value = payload.get("nbf")
-    not_before = None if not_before_value is None else _numeric_date(not_before_value)
+    not_before = None if not_before_value is None else numeric_date(not_before_value)
     if issued_at is None or expires_at is None or (not_before_value is not None and not_before is None):
         return _INVALID
     skew = config.clock_skew
@@ -217,8 +219,8 @@ def normalize_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at
         or (config.maximum_lifetime is not None and lifetime > config.maximum_lifetime)
     ):
         return _INVALID
-    token_id = _optional_identifier(payload.get("jti"))
-    client_id = _optional_identifier(payload.get("client_id"))
+    token_id = optional_identifier(payload.get("jti"))
+    client_id = optional_identifier(payload.get("client_id"))
     if (
         ("jti" in payload and token_id is None)
         or ("client_id" in payload and client_id is None)
@@ -434,18 +436,3 @@ def _normalize_scopes(payload: Mapping[str, JSONValue]) -> frozenset[str] | None
         scp_values = cast("Sequence[str]", scp)
         return frozenset(scp_values) if len(scp_values) == len(frozenset(scp_values)) else None
     return None
-
-
-def _numeric_date(value: JSONValue | None) -> datetime | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    try:
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
-def _optional_identifier(value: JSONValue | None) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) and is_strict_identifier(value) else None

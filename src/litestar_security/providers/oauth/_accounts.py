@@ -11,7 +11,7 @@ from typing import Protocol, cast, runtime_checkable
 from anyio import Lock
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, is_aware_datetime, strict_text
 from litestar_security.providers._internal import reject_non_finite, unique_object, validate_depth
 from litestar_security.providers.oauth._provider import (
     InvalidProviderGrantError,
@@ -65,11 +65,11 @@ class LinkedProviderAccount:
         """Require stable identifiers, a validated grant, and aware time."""
         if (
             any(
-                not _strict_text(value)
+                not strict_text(value)
                 for value in (self.provider_account_id, self.account_id, self.provider, self.issuer, self.subject)
             )
             or self.grant.__class__ is not ProviderGrant
-            or not _aware(self.linked_at)
+            or not is_aware_datetime(self.linked_at)
         ):
             message = "Linked provider account is invalid"
             raise ValueError(message)
@@ -119,11 +119,11 @@ class ProviderTokenReference:
     def __post_init__(self) -> None:
         """Require a positive version and immutable expiry metadata."""
         if (
-            not _strict_text(self.provider_account_id)
+            not strict_text(self.provider_account_id)
             or self.version.__class__ is not int
             or self.version < 1
             or self.scopes.__class__ is not frozenset
-            or (self.expires_at is not None and not _aware(self.expires_at))
+            or (self.expires_at is not None and not is_aware_datetime(self.expires_at))
         ):
             message = "Provider token reference is invalid"
             raise ValueError(message)
@@ -287,7 +287,7 @@ class MemoryOAuthAccountStore:
             protector: Optional encryption port enabling retained tokens.
         """
         counts = dict(login_method_counts or {})
-        if any(not _strict_text(key) or value.__class__ is not int or value < 0 for key, value in counts.items()):
+        if any(not strict_text(key) or value.__class__ is not int or value < 0 for key, value in counts.items()):
             raise ImproperlyConfiguredException(detail="OAuth login method counts are invalid")
         self._method_counts = counts
         self._identity_index: dict[tuple[str, str, str], str] = {}
@@ -328,7 +328,7 @@ class MemoryOAuthAccountStore:
             OAuthAccountError: If the identity is unknown and provisioning is disabled.
         """
         key = self._identity_key(identity)
-        if grant.__class__ is not ProviderGrant or not _aware(now):
+        if grant.__class__ is not ProviderGrant or not is_aware_datetime(now):
             raise OAuthAccountError
         async with self._lock:
             provider_account_id = self._identity_index.get(key)
@@ -406,7 +406,7 @@ class MemoryOAuthAccountStore:
 
     async def resolve_provider_account(self, account_id: str, provider: str) -> LinkedProviderAccount | None:
         """Resolve one exact account-owned provider link."""
-        if not _strict_text(account_id) or not _strict_text(provider):
+        if not strict_text(account_id) or not strict_text(provider):
             raise OAuthAccountError
         async with self._lock:
             matches = [
@@ -429,7 +429,7 @@ class MemoryOAuthAccountStore:
         now: datetime,
     ) -> LinkedProviderAccount:
         """Commit an exact identity and its token policy under one aggregate lock."""
-        if not _strict_text(account_id) or not _aware(now):
+        if not strict_text(account_id) or not is_aware_datetime(now):
             raise OAuthAccountError
         key = self._identity_key(identity)
         async with self._lock:
@@ -491,7 +491,7 @@ class MemoryOAuthAccountStore:
         self, account_id: str, provider: str, provider_account_id: str, *, require_remaining: bool, now: datetime
     ) -> UnlinkOutcome:
         """Remove one owned link and all retained credentials under the aggregate lock."""
-        if not _strict_text(account_id) or not _strict_text(provider_account_id) or not _aware(now):
+        if not strict_text(account_id) or not strict_text(provider_account_id) or not is_aware_datetime(now):
             raise OAuthAccountError
         async with self._lock:
             linked = self._links.get(provider_account_id)
@@ -545,8 +545,8 @@ class _MemoryTokenVault:
         """
         protector_value = cast("object", protector)
         if (
-            not _strict_text(provider)
-            or not _strict_text(client_id)
+            not strict_text(provider)
+            or not strict_text(client_id)
             or not isinstance(protector_value, OAuthTransactionProtector)
         ):
             raise ImproperlyConfiguredException(detail="OAuth token vault configuration is invalid")
@@ -568,7 +568,7 @@ class _MemoryTokenVault:
 
     async def get_for_refresh(self, provider_account_id: str, *, now: datetime) -> StoredProviderTokens | None:
         """Decrypt current tokens for the refresh service only."""
-        if not _strict_text(provider_account_id) or not _aware(now):
+        if not strict_text(provider_account_id) or not is_aware_datetime(now):
             raise OAuthAccountError
         async with self._lock:
             record = self._records.get(provider_account_id)
@@ -601,7 +601,7 @@ class _MemoryTokenVault:
 
     async def delete(self, provider_account_id: str) -> None:
         """Delete retained credentials idempotently."""
-        if not _strict_text(provider_account_id):
+        if not strict_text(provider_account_id):
             raise OAuthAccountError
         async with self._lock:
             self._records.pop(provider_account_id, None)
@@ -624,7 +624,11 @@ class _MemoryTokenVault:
 
     @staticmethod
     def _validate_vault_input(provider_account_id: str, tokens: ProviderTokenSet, now: datetime) -> None:
-        if not _strict_text(provider_account_id) or tokens.__class__ is not ProviderTokenSet or not _aware(now):
+        if (
+            not strict_text(provider_account_id)
+            or tokens.__class__ is not ProviderTokenSet
+            or not is_aware_datetime(now)
+        ):
             raise OAuthAccountError
 
 
@@ -679,7 +683,7 @@ class _MemoryOAuthRevocationRetryStore:
             OAuthAccountError: If encryption cannot preserve retry material.
         """
         provider_account_id = failure.provider_account_id
-        if not _strict_text(provider_account_id) or tokens.__class__ is not ProviderTokenSet:
+        if not strict_text(provider_account_id) or tokens.__class__ is not ProviderTokenSet:
             raise OAuthAccountError
         key_version = self._protector.active_key_version
         try:
@@ -915,7 +919,7 @@ def decode_provider_tokens(payload: bytes) -> ProviderTokenSet:
         expires_at = values["expires_at"]
         if (
             not isinstance(scopes, list)
-            or any(not _strict_text(scope) for scope in cast("list[object]", scopes))
+            or any(not strict_text(scope) for scope in cast("list[object]", scopes))
             or (expires_at is not None and not isinstance(expires_at, str))
         ):
             raise TypeError  # noqa: TRY301 - every malformed shape collapses to one ValueError below
@@ -932,11 +936,3 @@ def decode_provider_tokens(payload: bytes) -> ProviderTokenSet:
     except (KeyError, RecursionError, TypeError, ValueError) as exc:
         message = "Provider token payload is invalid"
         raise ValueError(message) from exc
-
-
-def _strict_text(value: object) -> bool:
-    return isinstance(value, str) and value.__class__ is str and bool(value.strip())
-
-
-def _aware(value: datetime) -> bool:
-    return value.tzinfo is not None and value.utcoffset() is not None

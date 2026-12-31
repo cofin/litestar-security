@@ -1,6 +1,7 @@
 """Litestar Security plugin integration."""
 
 import asyncio
+import logging
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -31,7 +32,7 @@ from litestar_security._compat import (
     make_provider,
 )
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, merge_route_tags
-from litestar_security._internal import SAFE_HTTP_METHODS
+from litestar_security._internal import SAFE_HTTP_METHODS, exact_int, strict_text
 from litestar_security._openapi import (
     OPENAPI_SECURITY_OPT_KEY,
     OpenAPISchemeSet,
@@ -65,6 +66,7 @@ UserT = TypeVar("UserT")
 CurrentUser: TypeAlias = NamedDependency[UserT]
 
 
+_LOGGER = logging.getLogger(__name__)
 _REQUIRED_CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -433,20 +435,44 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             allowed_native_origins=websocket_config.allowed_native_origins,
         )
 
+    @staticmethod
+    def _closing_lifespan(
+        closers: Sequence[Callable[[], Awaitable[None]]],
+        *,
+        error_message: str | None = None,
+        on_enter: Callable[[], Awaitable[None]] | None = None,
+    ) -> Callable[[Litestar], AbstractAsyncContextManager[None]]:
+        @asynccontextmanager
+        async def lifespan(_app: Litestar) -> AsyncGenerator[None, None]:
+            try:
+                if on_enter is not None:
+                    await on_enter()
+                yield
+            finally:
+                primary_error = sys.exc_info()[1]
+                results = await asyncio.gather(*(close() for close in closers), return_exceptions=True)
+                failures = [result for result in results if isinstance(result, BaseException)]
+                if failures:
+                    if primary_error is not None:
+                        _LOGGER.warning(
+                            "%s while handling %s",
+                            error_message or "Security resource shutdown failed",
+                            type(primary_error).__name__,
+                            exc_info=(type(failures[0]), failures[0], failures[0].__traceback__),
+                        )
+                    elif error_message is not None:
+                        raise ImproperlyConfiguredException(detail=error_message) from failures[0]
+                    else:
+                        raise failures[0]
+
+        return lifespan
+
     def _configure_api_key_lifespan(self, app_config: AppConfig) -> None:
         api_key_service = self._api_key_service
         if api_key_service is None:
             return
         if self._api_key_lifespan is None:
-
-            @asynccontextmanager
-            async def api_key_lifespan(_app: Litestar) -> AsyncGenerator[None, None]:
-                try:
-                    yield
-                finally:
-                    await cast("Any", api_key_service).close()
-
-            self._api_key_lifespan = api_key_lifespan
+            self._api_key_lifespan = self._closing_lifespan((cast("Any", api_key_service).close,))
         self._append_lifespan(app_config, self._api_key_lifespan)
 
     def _configure_bearer_lifespan(self, app_config: AppConfig, registry: AuthenticationRegistry[UserT]) -> None:
@@ -454,22 +480,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if bearer_mechanism is None or not getattr(bearer_mechanism.authenticator, "has_closable_verifiers", False):
             return
         if self._bearer_lifespan is None:
-            authenticator = bearer_mechanism.authenticator
-
-            @asynccontextmanager
-            async def bearer_lifespan(_app: Litestar) -> AsyncGenerator[None, None]:
-                try:
-                    yield
-                finally:
-                    primary_error = sys.exc_info()[1]
-                    try:
-                        await cast("Any", authenticator).aclose()
-                    except BaseException as exc:
-                        if primary_error is None:
-                            message = "Bearer verifier shutdown failed"
-                            raise ImproperlyConfiguredException(detail=message) from exc
-
-            self._bearer_lifespan = bearer_lifespan
+            self._bearer_lifespan = self._closing_lifespan(
+                (cast("Any", bearer_mechanism.authenticator).aclose,), error_message="Bearer verifier shutdown failed"
+            )
         self._append_lifespan(app_config, self._bearer_lifespan)
 
     @staticmethod
@@ -616,7 +629,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
         if not _REQUIRED_CSRF_SAFE_METHODS.issubset(safe_methods):
             message = "Native CSRF safe methods must include GET, HEAD, and OPTIONS"
             raise ImproperlyConfiguredException(detail=message)
-        if config.exclude_from_csrf_key.__class__ is not str or not config.exclude_from_csrf_key.strip():
+        if not strict_text(config.exclude_from_csrf_key):
             message = "Native CSRF route exclusion opt key must be non-empty text"
             raise ImproperlyConfiguredException(detail=message)
 
@@ -789,19 +802,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             return
         closer = cast("Callable[[], Awaitable[None]]", close)
         if self._oauth_lifespan is None:
-
-            @asynccontextmanager
-            async def oauth_lifespan(_app: Litestar) -> AsyncGenerator[None, None]:
-                try:
-                    yield
-                finally:
-                    primary_error = sys.exc_info()[1]
-                    result = await asyncio.gather(closer(), return_exceptions=True)
-                    if primary_error is None and isinstance(result[0], BaseException):
-                        message = "OAuth provider shutdown failed"
-                        raise ImproperlyConfiguredException(detail=message)
-
-            self._oauth_lifespan = oauth_lifespan
+            self._oauth_lifespan = self._closing_lifespan((closer,), error_message="OAuth provider shutdown failed")
         self._append_lifespan(app_config, self._oauth_lifespan)
 
     def _validate_local_session_backend(
@@ -830,9 +831,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             message = "Native session, CSRF, and binding cookie names must be distinct"
             raise ImproperlyConfiguredException(detail=message)
         backend_max_age = getattr(backend_config, "max_age", None)
-        if backend_max_age.__class__ is not int or binding.max_age > cast(  # type: ignore[redundant-cast]  # mypy narrows this; pyright does not
-            "int", backend_max_age
-        ):
+        if not exact_int(backend_max_age) or binding.max_age > backend_max_age:
             message = "Session binding lifetime cannot exceed the native session lifetime"
             raise ImproperlyConfiguredException(detail=message)
         native_secure = getattr(backend_config, "secure", None)
@@ -878,25 +877,18 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin, Generic[UserT]):
             providers = tuple(self.config.jwks_providers)
             failure_mode = self.config.jwks_warmup_failure
 
-            @asynccontextmanager
-            async def jwks_lifespan(_app: Litestar) -> AsyncGenerator[None, None]:
-                try:
-                    for provider in providers:
-                        outcome = await provider.warmup(now=datetime.now(timezone.utc))
-                        if isinstance(outcome, VerificationUnavailable) and failure_mode == "fail_startup":
-                            message = "JWKS warmup failed during application startup"
-                            raise ImproperlyConfiguredException(detail=message)
-                    yield
-                finally:
-                    primary_error = sys.exc_info()[1]
-                    close_results = await asyncio.gather(
-                        *(provider.aclose() for provider in providers), return_exceptions=True
-                    )
-                    if primary_error is None and any(isinstance(result, BaseException) for result in close_results):
-                        message = "JWKS provider shutdown failed"
+            async def warmup() -> None:
+                for provider in providers:
+                    outcome = await provider.warmup(now=datetime.now(timezone.utc))
+                    if isinstance(outcome, VerificationUnavailable) and failure_mode == "fail_startup":
+                        message = "JWKS warmup failed during application startup"
                         raise ImproperlyConfiguredException(detail=message)
 
-            self._jwks_lifespan = jwks_lifespan
+            self._jwks_lifespan = self._closing_lifespan(
+                tuple(provider.aclose for provider in providers),
+                error_message="JWKS provider shutdown failed",
+                on_enter=warmup,
+            )
         self._append_lifespan(app_config, self._jwks_lifespan)
 
     @staticmethod
