@@ -11,7 +11,6 @@ import pytest
 from litestar.connection import ASGIConnection
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.types import Empty
-from litestar.utils.scope.state import ScopeState
 
 import litestar_security.accounts as accounts_module
 import litestar_security.accounts._sessions as sessions_module
@@ -331,7 +330,8 @@ def test_native_session_extraction_is_strict_and_cleans_only_presented_invalid_h
     outcome = auth.extract(connection)
 
     assert isinstance(outcome, outcome_type)
-    assert ("_litestar_security_response_headers" in connection.scope) is cleared
+    assert ("_litestar_security_response_headers" in connection.scope.get("state", {})) is cleared
+    assert "_litestar_security_response_headers" not in connection.scope
     if cleared:
         assert "_litestar_security" not in session_value
 
@@ -360,7 +360,7 @@ async def test_native_session_transient_verification_failures_preserve_retryable
 
     assert isinstance(outcome, VerificationUnavailable)
     assert "_litestar_security" in session
-    assert "_litestar_security_response_headers" not in connection.scope
+    assert "_litestar_security_response_headers" not in connection.scope.get("state", {})
 
 
 @pytest.mark.parametrize(
@@ -584,7 +584,7 @@ async def test_native_session_lists_safe_summaries_and_websocket_lifecycle_is_re
     assert isinstance(await auth.logout(websocket), VerificationUnavailable)
     assert isinstance(await auth.revoke_session(websocket, "account-1", current.session_id), VerificationUnavailable)
     assert websocket_session == session
-    assert "_litestar_security_response_headers" not in websocket.scope
+    assert "_litestar_security_response_headers" not in websocket.scope.get("state", {})
 
     invalid_websocket_session = _copy_native_session(session)
     invalid_websocket = _native_session_connection(
@@ -594,7 +594,7 @@ async def test_native_session_lists_safe_summaries_and_websocket_lifecycle_is_re
     )
     assert isinstance(auth.extract(invalid_websocket), InvalidCredentials)
     assert invalid_websocket_session == session
-    assert "_litestar_security_response_headers" not in invalid_websocket.scope
+    assert "_litestar_security_response_headers" not in invalid_websocket.scope.get("state", {})
 
 
 @pytest.mark.parametrize(
@@ -707,7 +707,7 @@ async def test_native_session_establishment_fails_closed_without_revealing_a_coo
 
     assert isinstance(outcome, VerificationUnavailable)
     assert session == {"anonymous": "value"}
-    assert "_litestar_security_response_headers" not in connection.scope
+    assert "_litestar_security_response_headers" not in connection.scope.get("state", {})
 
 
 @pytest.mark.parametrize("mutation", ["separator", "binding", "secret", "version", "boolean_version", "timestamp"])
@@ -1018,10 +1018,14 @@ def _transport_connection(
     }
     if include_session:
         scope["session"] = session
-    connection = ASGIConnection[Any, Any, Any, Any](cast("Any", scope))
     if session_id is not None:
-        ScopeState.from_scope(connection.scope).session_id = session_id
-    return connection
+
+        class _SessionIdConnection(ASGIConnection[Any, Any, Any, Any]):
+            def get_session_id(self) -> str | None:
+                return session_id
+
+        return _SessionIdConnection(cast("Any", scope))
+    return ASGIConnection[Any, Any, Any, Any](cast("Any", scope))
 
 
 def _cyclic_session_payload() -> dict[str, object]:

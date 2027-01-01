@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from hmac import compare_digest
-from typing import NoReturn, cast
+from typing import cast
 
+from litestar_security._internal import exact_bool, strict_trimmed_text
 from litestar_security.authentication import Authenticated
 from litestar_security.config import WorkerLimits
 from litestar_security.providers._internal import raise_config
@@ -17,13 +18,13 @@ from litestar_security.providers.oauth import (
     OAuthEndpointConfig,
     OAuthHTTPPolicy,
     OAuthProviderClient,
-    OAuthProviderError,
     OAuthTransaction,
     OAuthTransactionStart,
     ProviderIdentity,
     ProviderTokenSet,
     SecretStr,
 )
+from litestar_security.providers.oauth._provider import raise_provider
 from litestar_security.providers.oidc._discovery import OIDCDiscoveryClient, OIDCMetadata
 
 __all__ = (
@@ -117,7 +118,7 @@ class OIDCProvider:
             OAuthProviderError: If the age is invalid or provider state is inconsistent.
         """
         if max_age.__class__ is not int or not 0 <= max_age <= _MAXIMUM_REAUTHENTICATION_AGE:
-            self._raise_provider()
+            raise_provider()
         return f"{self.oauth.build_authorization_url(start)}&max_age={max_age}"
 
     async def exchange_code(
@@ -159,11 +160,11 @@ class OIDCProvider:
             or transaction.expected_issuer != self.issuer
             or transaction.nonce is None
         ):
-            self._raise_provider()
+            raise_provider()
         verification_time = self._verification_time(now)
         outcome = await self.verifier.verify(tokens.id_token.get_secret_value(), now=verification_time)
         if not isinstance(outcome, Authenticated):
-            self._raise_provider()
+            raise_provider()
         claims = outcome.claims
         raw = cast("Mapping[str, object]", claims.raw)
         if (
@@ -171,7 +172,7 @@ class OIDCProvider:
             or claims.subject is None
             or self.oauth.config.client_id not in claims.audiences
         ):
-            self._raise_provider()
+            raise_provider()
         self._validate_authorized_party(
             raw.get("azp"), audiences=claims.audiences, client_id=self.oauth.config.client_id
         )
@@ -182,7 +183,7 @@ class OIDCProvider:
         email = self._optional_text(raw.get("email"))
         email_verified = self._boolean(raw.get("email_verified", False))
         if email_verified and email is None:
-            self._raise_provider()
+            raise_provider()
         acr = self._optional_text(raw.get("acr"))
         amr = self._authentication_methods(raw.get("amr"))
         authenticated_at = self._authentication_time(raw.get("auth_time"))
@@ -230,16 +231,16 @@ class OIDCProvider:
     @staticmethod
     def _validate_authorized_party(value: object, *, audiences: frozenset[str], client_id: str) -> None:
         if (len(audiences) > 1 and value != client_id) or (value is not None and value != client_id):
-            OIDCProvider._raise_provider()
+            raise_provider()
 
     @staticmethod
     def _validate_nonce(value: object, expected: SecretStr) -> None:
-        if not _strict_text(value):
-            OIDCProvider._raise_provider()
-        actual_digest = sha256(cast("str", value).encode()).digest()
+        if not strict_trimmed_text(value, reject_controls=False):
+            raise_provider()
+        actual_digest = sha256(value.encode()).digest()
         expected_digest = sha256(expected.get_secret_value().encode()).digest()
         if not compare_digest(actual_digest, expected_digest):
-            OIDCProvider._raise_provider()
+            raise_provider()
 
     @staticmethod
     def _authentication_methods(value: object) -> tuple[str, ...]:
@@ -248,10 +249,10 @@ class OIDCProvider:
         methods = cast("list[object] | tuple[object, ...]", value)
         if (
             not isinstance(value, (list, tuple))
-            or any(not _strict_text(method) for method in methods)
+            or any(not strict_trimmed_text(method, reject_controls=False) for method in methods)
             or len(methods) != len(set(cast("list[str] | tuple[str, ...]", methods)))
         ):
-            OIDCProvider._raise_provider()
+            raise_provider()
         return tuple(cast("list[str] | tuple[str, ...]", methods))
 
     @staticmethod
@@ -259,39 +260,35 @@ class OIDCProvider:
         if value is None:
             return None
         if not isinstance(value, int) or isinstance(value, bool):
-            OIDCProvider._raise_provider()
+            raise_provider()
         timestamp = value
         if not 0 <= timestamp <= _MAXIMUM_TIMESTAMP:
-            OIDCProvider._raise_provider()
+            raise_provider()
         try:
             return datetime.fromtimestamp(timestamp, timezone.utc)
         except (OverflowError, OSError, ValueError):
-            OIDCProvider._raise_provider()
+            raise_provider()
 
     @staticmethod
     def _boolean(value: object) -> bool:
-        if not isinstance(value, bool) or value.__class__ is not bool:
-            OIDCProvider._raise_provider()
+        if not exact_bool(value):
+            raise_provider()
         return value
 
     @staticmethod
     def _optional_text(value: object) -> str | None:
         if value is None:
             return None
-        if not _strict_text(value):
-            OIDCProvider._raise_provider()
-        return cast("str", value)
+        if not strict_trimmed_text(value, reject_controls=False):
+            raise_provider()
+        return value
 
     @staticmethod
     def _verification_time(value: datetime | None) -> datetime:
         now = value or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None:
-            OIDCProvider._raise_provider()
+            raise_provider()
         return now.astimezone(timezone.utc)
-
-    @staticmethod
-    def _raise_provider() -> NoReturn:
-        raise OAuthProviderError
 
 
 async def discover_oidc_provider(  # noqa: PLR0913 - discovery trust inputs remain explicit
@@ -522,9 +519,9 @@ def keycloak_oidc_provider(  # noqa: PLR0913 - constructor keeps realm trust and
         ImproperlyConfiguredException: If the realm issuer is not exact or verifier inputs conflict.
     """
     if (
-        not _strict_text(base_url)
+        not strict_trimmed_text(base_url, reject_controls=False)
         or base_url.endswith("/")
-        or not _strict_text(realm)
+        or not strict_trimmed_text(realm, reject_controls=False)
         or "/" in realm
         or metadata.issuer != f"{base_url}/realms/{realm}"
     ):
@@ -599,7 +596,3 @@ async def _discover_verifier(
     metadata = await discovery.discover(issuer)
     verifier = _build_oidc_jwks_verifier(metadata=metadata, client_id=client_id, jwks=jwks, worker_limits=worker_limits)
     return metadata, verifier
-
-
-def _strict_text(value: object) -> bool:
-    return isinstance(value, str) and value.__class__ is str and bool(value.strip()) and value == value.strip()

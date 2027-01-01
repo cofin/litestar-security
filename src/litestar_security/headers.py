@@ -7,12 +7,14 @@ from enum import Enum
 from secrets import token_urlsafe
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+from litestar.connection import ASGIConnection
 from litestar.datastructures import ResponseHeader
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.types import Message, Scope
 
-from litestar_security._internal import FrozenDict
+from litestar_security._compat import HAS_PROVIDER, iter_dependency_entries, make_provider
+from litestar_security._internal import FrozenDict, scope_state
 
 if TYPE_CHECKING:
     from litestar.config.app import AppConfig
@@ -225,25 +227,29 @@ def configure_security_headers(
     if csp is not None and not csp.nonce_directives:
         static[csp.header_name] = csp.serialize()
     _merge_native_headers(app_config, static)
-    managed_hooks = hooks
+    managed: list[CSPHook] = []
     if static:
         static_hook = next((hook for hook in hooks if hook.__name__ == "add_static_headers"), None)
-        managed_hooks = (
-            *managed_hooks,
-            static_hook if static_hook is not None else _create_static_headers_hook(static),
-        )
+        managed.append(static_hook if static_hook is not None else _create_static_headers_hook(static))
     if csp is None or not csp.nonce_directives:
+        managed_hooks = tuple(managed)
         _append_managed_hooks(app_config, managed_hooks)
         return managed_hooks
-    existing_dependency = app_config.dependencies.get("csp_nonce")
+    existing_dependency = next(
+        (provider for key, provider in iter_dependency_entries(app_config.dependencies) if key == "csp_nonce"), None
+    )
     if existing_dependency is not None and not hooks:
         message = "Application config already owns the reserved 'csp_nonce' dependency"
         raise ImproperlyConfiguredException(detail=message)
     if existing_dependency is None:
-        app_config.dependencies["csp_nonce"] = Provide(_scope_nonce, sync_to_thread=False, use_cache=False)
+        nonce_provider = _connection_nonce if HAS_PROVIDER else _scope_nonce
+        app_config.dependencies["csp_nonce"] = make_provider(
+            nonce_provider, key="csp_nonce", scope="handler", sync_to_thread=False
+        )
     app_config.signature_namespace.setdefault("csp_nonce", csp_nonce)
     nonce_hook = next((hook for hook in hooks if hook.__name__ == "add_csp_header"), None)
-    managed_hooks = (*managed_hooks, nonce_hook if nonce_hook is not None else _create_csp_hook(csp))
+    managed.append(nonce_hook if nonce_hook is not None else _create_csp_hook(csp))
+    managed_hooks = tuple(managed)
     _append_managed_hooks(app_config, managed_hooks)
     return managed_hooks
 
@@ -265,22 +271,26 @@ def _create_static_headers_hook(static: Mapping[str, str]) -> CSPHook:
         del scope
         if message["type"] != "http.response.start":
             return
-        headers = cast("list[tuple[bytes, bytes]]", message.setdefault("headers", []))
-        present = {name.lower() for name, _ in headers}
-        for lower, name, value in encoded:
-            if lower not in present:
-                headers.append((name, value))
+        existing = cast("Sequence[tuple[bytes, bytes]]", message.get("headers", ()))
+        present = {name.lower() for name, _ in existing}
+        additions = [(name, value) for lower, name, value in encoded if lower not in present]
+        if additions:
+            message["headers"] = [*existing, *additions]
 
     return add_static_headers
 
 
 def _scope_nonce(scope: Scope) -> str:
-    state = cast("dict[str, Any]", scope)
+    state = scope_state(scope)
     nonce = state.get(_NONCE_SCOPE_KEY)
     if nonce is None:
         nonce = token_urlsafe(16)
         state[_NONCE_SCOPE_KEY] = nonce
     return cast("str", nonce)
+
+
+def _connection_nonce(connection: ASGIConnection[Any, Any, Any, Any]) -> str:
+    return _scope_nonce(connection.scope)
 
 
 def _create_csp_hook(policy: ContentSecurityPolicy) -> CSPHook:
@@ -289,14 +299,19 @@ def _create_csp_hook(policy: ContentSecurityPolicy) -> CSPHook:
             return
         value = policy.serialize(nonce=_scope_nonce(scope)).encode("latin-1")
         expected_name = policy.header_name.lower().encode("ascii")
-        headers = cast("list[tuple[bytes, bytes]]", message.setdefault("headers", []))
-        matches = [index for index, (name, _) in enumerate(headers) if name.lower() == expected_name]
-        if matches:
-            headers[matches[0]] = (expected_name, value)
-            for index in reversed(matches[1:]):
-                headers.pop(index)
-            return
-        headers.append((expected_name, value))
+        existing = cast("Sequence[tuple[bytes, bytes]]", message.get("headers", ()))
+        updated: list[tuple[bytes, bytes]] = []
+        replaced = False
+        for name, header_value in existing:
+            if name.lower() == expected_name:
+                if not replaced:
+                    updated.append((expected_name, value))
+                    replaced = True
+            else:
+                updated.append((name, header_value))
+        if not replaced:
+            updated.append((expected_name, value))
+        message["headers"] = updated
 
     return add_csp_header
 

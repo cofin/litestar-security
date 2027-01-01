@@ -1,8 +1,8 @@
 """Integration contracts for the published RFC 9728 metadata document."""
 
 import json
-from datetime import datetime, timezone
-from typing import Any, cast
+from datetime import datetime
+from typing import Any
 
 import pytest
 from litestar import Litestar, get
@@ -12,49 +12,29 @@ from litestar.status_codes import HTTP_200_OK, HTTP_304_NOT_MODIFIED, HTTP_401_U
 from litestar.testing import create_test_client
 
 from litestar_security import SecurityConfig, SecurityPlugin
-from litestar_security.authentication import (
-    Authenticated,
-    AuthenticationEvidence,
-    AuthenticationMechanism,
-    NoCredentials,
-    PresentedCredential,
-)
+from litestar_security.authentication import AuthenticationMechanism, NoCredentials
 from litestar_security.context import Principal
 from litestar_security.providers.api_key import APIKeyClaims, APIKeyConfig
 from litestar_security.providers.jwt import CompositeBearerConfig, OpaqueTokenClaims, OpaqueTokenSlot
 from litestar_security.providers.oauth import ProtectedResourceConfig, build_protected_resource_handler
+from tests.fixtures.auth_stubs import (
+    HeaderAuthenticator,
+    HeaderResolver,
+    HeaderSlot,
+    resolved_data_dto,
+    resolved_return_dto,
+)
 from tests.fixtures.collaborators import build_api_key_store
 
 METADATA_PATH = "/.well-known/oauth-protected-resource"
 
 
-class _HeaderSlot:
-    name = "slot-api-key"
-
-    def extract(self, connection: Any) -> object:
-        value = cast("str | None", connection.headers.get("x-api-key"))
-        if value is None:
-            return NoCredentials()
-        return PresentedCredential("user")
+def _header_slot() -> HeaderSlot:
+    return HeaderSlot(header="x-api-key")
 
 
-class _HeaderAuthenticator:
-    participates_by_default = True
-    name = "api-key"
-    slot = "slot-api-key"
-
-    async def authenticate(self, credential: object, _connection: object) -> Authenticated[str]:
-        return Authenticated(
-            claims=cast("str", credential),
-            evidence=AuthenticationEvidence(
-                mechanism=self.name, slot=self.slot, authenticated_at=datetime(2026, 8, 4, tzinfo=timezone.utc)
-            ),
-        )
-
-
-class _HeaderResolver:
-    async def resolve(self, claims: str) -> Principal[object]:
-        return Principal(id=claims)
+_HeaderAuthenticator = HeaderAuthenticator
+_HeaderResolver = HeaderResolver
 
 
 class _APIKeyResolver:
@@ -118,8 +98,8 @@ def test_rfc9728_member_names_are_specification_defined_and_must_not_be_renamed(
         "resource_documentation",
         "scopes_supported",
     ]
-    assert handler.resolve_data_dto() is None
-    assert handler.resolve_return_dto() is None
+    assert resolved_data_dto(handler) is None
+    assert resolved_return_dto(handler) is None
 
 
 def test_absent_optional_members_are_omitted() -> None:
@@ -171,7 +151,7 @@ def test_document_is_public_even_when_the_application_requires_authentication() 
         return "private"
 
     config = SecurityConfig[object](
-        slots=(_HeaderSlot(),),  # type: ignore[arg-type]
+        slots=(_header_slot(),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
                 authenticator=_HeaderAuthenticator(),  # type: ignore[arg-type]
@@ -200,7 +180,7 @@ def test_bearer_challenge_uses_the_canonical_prefixed_resource_metadata_url() ->
         return "private"
 
     config = SecurityConfig[object](
-        slots=(_HeaderSlot(),),  # type: ignore[arg-type]
+        slots=(_header_slot(),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
                 authenticator=_HeaderAuthenticator(),  # type: ignore[arg-type]
@@ -227,7 +207,7 @@ def test_bearer_challenge_advertisement_can_be_disabled_without_hiding_metadata(
         return "private"
 
     config = SecurityConfig[object](
-        slots=(_HeaderSlot(),),  # type: ignore[arg-type]
+        slots=(_header_slot(),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
                 authenticator=_HeaderAuthenticator(),  # type: ignore[arg-type]
@@ -256,7 +236,7 @@ def test_resource_metadata_is_not_advertised_for_non_bearer_mechanisms() -> None
         return "private"
 
     config = SecurityConfig[object](
-        slots=(_HeaderSlot(),),  # type: ignore[arg-type]
+        slots=(_header_slot(),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
                 authenticator=_HeaderAuthenticator(),  # type: ignore[arg-type]
@@ -360,7 +340,7 @@ def test_suppressed_registration_still_advertises_the_metadata_url() -> None:
         return "private"
 
     config = SecurityConfig(
-        slots=(_HeaderSlot(),),  # type: ignore[arg-type]
+        slots=(_header_slot(),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
                 authenticator=_HeaderAuthenticator(),  # type: ignore[arg-type]

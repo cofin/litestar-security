@@ -84,7 +84,6 @@ MUTABLE_SERVICES: frozenset[str] = frozenset({
 })
 
 PRIVATE_RUNTIME_NAMES: tuple[str, ...] = (
-    "OwnedSessionBackend",
     "SecurityMiddleware",
     "SecurityMiddlewareWrapper",
     "SecurityRuntimeConfig",

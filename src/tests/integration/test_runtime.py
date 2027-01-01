@@ -13,7 +13,7 @@ from litestar import Controller, Litestar, Request, Response, Router, WebSocket,
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.enums import ScopeType
 from litestar.exceptions import (
     ImproperlyConfiguredException,
@@ -23,17 +23,17 @@ from litestar.exceptions import (
     WebSocketDisconnect,
 )
 from litestar.middleware import ASGIMiddleware, DefineMiddleware
-from litestar.middleware.session.base import BaseSessionBackend, SessionMiddleware
+from litestar.middleware.session.base import BaseSessionBackend
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.params import FromPath
-from litestar.routes import HTTPRoute
 from litestar.status_codes import HTTP_401_UNAUTHORIZED, HTTP_503_SERVICE_UNAVAILABLE
 from litestar.stores.memory import MemoryStore
 from litestar.testing import AsyncTestClient, TestClient
 from litestar.types import ASGIApp, Message, Receive, Scope, Send
 
 from litestar_security import MFAConfig, SecurityConfig, SecurityPlugin, authentication
+from litestar_security._compat import HAS_OWNERSHIP_LAYERS, HAS_TYPE_DEPENDENCY, options_handler_creator
 from litestar_security.accounts import (
     CreateRefreshFamilyCommand,
     CreateSessionCommand,
@@ -81,7 +81,6 @@ from litestar_security.authentication import (
     AuthenticationRegistry,
     InvalidCredentials,
     NoCredentials,
-    OwnedSessionBackend,
     PresentedCredential,
     SecurityMiddleware,
     SecurityMiddlewareWrapper,
@@ -124,6 +123,13 @@ from litestar_security.websocket import (
     WebSocketConnectTokenService,
     WebSocketSecurityConfig,
     websocket_policy_fingerprint,
+)
+from tests.fixtures.auth_stubs import (
+    build_provider,
+    receive_ws_json,
+    session_middleware,
+    unwrap_exception,
+    websocket_session,
 )
 
 _NOW = datetime(2026, 7, 26, tzinfo=timezone.utc)
@@ -195,6 +201,7 @@ class _UnavailableJWTVerifier:
 class _SessionConfig:
     exclude: str | list[str] | None = None
     exclude_opt_key: str = "skip_session"
+    exclude_path_pattern: Any = None
     scopes: set[ScopeType] = field(default_factory=lambda: {ScopeType.HTTP, ScopeType.WEBSOCKET})
 
 
@@ -220,17 +227,10 @@ def _runtime(
     *,
     extraction: object | None = None,
     mutate_session: bool = False,
-    owned_session_backend: OwnedSessionBackend | None = None,
     plan_lookup: Callable[[Scope], SecurityRuntimePlan] | None = None,
 ) -> tuple[SecurityRuntimeConfig[object], _Slot | None, _Authenticator | None]:
     if outcome is None:
-        return (
-            SecurityRuntimeConfig(
-                registry=AuthenticationRegistry(), owned_session_backend=owned_session_backend, plan_lookup=plan_lookup
-            ),
-            None,
-            None,
-        )
+        return (SecurityRuntimeConfig(registry=AuthenticationRegistry(), plan_lookup=plan_lookup), None, None)
     slot = _Slot(extraction if extraction is not None else PresentedCredential("token"))
     authenticator = _Authenticator(outcome, mutate_session=mutate_session)
     registry = AuthenticationRegistry(
@@ -242,11 +242,7 @@ def _runtime(
             )
         ],
     )
-    return (
-        SecurityRuntimeConfig(registry=registry, owned_session_backend=owned_session_backend, plan_lookup=plan_lookup),
-        slot,
-        authenticator,
-    )
+    return (SecurityRuntimeConfig(registry=registry, plan_lookup=plan_lookup), slot, authenticator)
 
 
 def _scope(scope_type: str = "http", *, method: str = "GET", route_handler: object | None = None) -> Scope:
@@ -294,6 +290,10 @@ class _WebSocketRouteHandler(_RouteHandler):
     guards_present: bool = False
     authorization_error: Exception | None = None
     authorization_calls: int = 0
+
+    @property
+    def guards(self) -> tuple[object, ...]:
+        return self.resolve_guards()
 
     def resolve_guards(self) -> tuple[object, ...]:
         return (object(),) if self.guards_present else ()
@@ -365,8 +365,10 @@ async def test_generated_options_initializes_scope_without_extracting() -> None:
     def options_handler() -> None:
         return None
 
-    options_handler.__module__ = HTTPRoute.create_options_handler.__module__
-    options_handler.__qualname__ = f"{HTTPRoute.create_options_handler.__qualname__}.<locals>.options_handler"
+    creator = options_handler_creator()
+    assert creator is not None
+    options_handler.__module__ = creator.__module__
+    options_handler.__qualname__ = f"{getattr(creator, '__qualname__', '')}.<locals>.options_handler"
     route_handler = _RouteHandler(fn=options_handler)
 
     async def app(scope: Scope, _receive: Receive, _send: Send) -> None:
@@ -435,7 +437,7 @@ async def test_native_exception_dispatch_and_hooks_observe_anonymous_scope(
 
     app = Litestar(
         route_handlers=[handler],
-        middleware=[DefineMiddleware(SecurityMiddlewareWrapper, config=config)],
+        middleware=[SecurityMiddlewareWrapper(config=config)],
         after_exception=[after_exception],
         exception_handlers={NotAuthorizedException: exception_handler, ServiceUnavailableException: exception_handler},
     )
@@ -468,20 +470,16 @@ class _BareRuntimeSessionMiddleware(ASGIMiddleware):
 
 
 @pytest.mark.parametrize("middleware_kind", ["define", "asgi"])
-async def test_owned_native_session_loads_before_security_and_persists_through_401(
+async def test_native_session_loads_before_security_and_persists_through_401(
     middleware_kind: Literal["define", "asgi"],
 ) -> None:
     backend = _MemorySessionBackend()
-    session_middleware: DefineMiddleware | ASGIMiddleware = (
-        DefineMiddleware(SessionMiddleware, backend=backend)
-        if middleware_kind == "define"
-        else _BareRuntimeSessionMiddleware(backend=backend)
+    configured_session: DefineMiddleware | ASGIMiddleware = (
+        session_middleware(backend) if middleware_kind == "define" else _BareRuntimeSessionMiddleware(backend=backend)
     )
-    owned_session = OwnedSessionBackend(middleware=session_middleware, backend=backend)
     config, _, _ = _runtime(
         InvalidCredentials(),
         mutate_session=True,
-        owned_session_backend=owned_session,
         plan_lookup=lambda scope: (
             SecurityRuntimePlan(authenticate=False)
             if scope["path"] == "/session"
@@ -499,7 +497,7 @@ async def test_owned_native_session_loads_before_security_and_persists_through_4
 
     app = Litestar(
         route_handlers=[protected, session_value],
-        middleware=[DefineMiddleware(SecurityMiddlewareWrapper, config=config)],
+        middleware=[configured_session, SecurityMiddlewareWrapper(config=config)],
     )
 
     async with AsyncTestClient(app=app) as client:
@@ -510,39 +508,19 @@ async def test_owned_native_session_loads_before_security_and_persists_through_4
     assert persisted.json() == {"failure_seen": True}
 
 
-@pytest.mark.parametrize("middleware_kind", ["define", "asgi"])
-async def test_wrapper_runtime_order_and_native_boundary(
-    monkeypatch: pytest.MonkeyPatch, middleware_kind: Literal["define", "asgi"]
-) -> None:
+async def test_wrapper_runtime_order_and_native_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
     builds = 0
 
-    class _ExceptionProbe:
-        def __init__(self, app: ASGIApp, debug: object) -> None:
-            nonlocal builds
-            del debug
-            builds += 1
-            self.app = app
+    def _wrap_exception_probe(app: ASGIApp) -> ASGIApp:
+        nonlocal builds
+        builds += 1
 
-        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def boundary(scope: Scope, receive: Receive, send: Send) -> None:
             events.append("inner_exception_boundary")
-            await self.app(scope, receive, send)
+            await app(scope, receive, send)
 
-    class _SessionProbe:
-        def __init__(self, app: ASGIApp, backend: object) -> None:
-            del backend
-            self.app = app
-
-        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            events.append("session")
-            scope["session"] = {}
-            await self.app(scope, receive, send)
-
-    class _BareSessionProbe(ASGIMiddleware):
-        async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
-            events.append("session")
-            scope["session"] = {}
-            await next_app(scope, receive, send)
+        return boundary
 
     async def route(_scope: Scope, _receive: Receive, _send: Send) -> None:
         events.append("route")
@@ -551,27 +529,20 @@ async def test_wrapper_runtime_order_and_native_boundary(
         events.append("csrf")
         await route(scope, receive, send)
 
-    monkeypatch.setattr(authentication, "ExceptionHandlerMiddleware", _ExceptionProbe)
-    backend = object()
-    session_middleware: DefineMiddleware | ASGIMiddleware = (
-        DefineMiddleware(_SessionProbe, backend=backend) if middleware_kind == "define" else _BareSessionProbe()
-    )
+    monkeypatch.setattr(authentication, "wrap_exception_handler", _wrap_exception_probe)
     config, _, _ = _runtime(
-        owned_session_backend=OwnedSessionBackend(middleware=session_middleware, backend=backend),
-        plan_lookup=lambda _scope: events.append("security") or SecurityRuntimePlan(authenticate=False),
+        plan_lookup=lambda _scope: events.append("security") or SecurityRuntimePlan(authenticate=False)
     )
-    wrapper = SecurityMiddlewareWrapper(app=csrf, config=config)
+    wrapper = SecurityMiddlewareWrapper(config=config)(csrf)
 
     await wrapper(_scope(), _receive, _send)
     await wrapper(_scope(), _receive, _send)
 
     assert events == [
-        "session",
         "inner_exception_boundary",
         "security",
         "csrf",
         "route",
-        "session",
         "inner_exception_boundary",
         "security",
         "csrf",
@@ -632,10 +603,16 @@ def _identity_plugin(principal: Principal[_DependencyUser]) -> SecurityPlugin[_D
 )
 def test_dependency_providers_are_non_threaded_and_request_local(dependency_name: str) -> None:
     app_config = SecurityPlugin(SecurityConfig()).on_app_init(AppConfig())
-    assert set(app_config.dependencies) == {"principal", "security_context", "current_user", "websocket_connect_tokens"}
+    expected_keys: set[object] = {"principal", "security_context", "current_user", "websocket_connect_tokens"}
+    if HAS_TYPE_DEPENDENCY:
+        expected_keys |= {Principal, SecurityContext, WebSocketConnectTokenIssuer}
+    assert set(app_config.dependencies) == expected_keys
     provider = app_config.dependencies[dependency_name]
     assert provider.sync_to_thread is False
-    assert provider.use_cache is False
+    if HAS_OWNERSHIP_LAYERS:
+        assert provider.use_cache is False
+    else:
+        assert cast("Any", provider).scope == "handler"
 
 
 def test_anonymous_dependency_injection_is_typed() -> None:
@@ -1981,7 +1958,7 @@ def test_websocket_authentication_denial_closes_before_accept_handler_and_di(
 
     app = Litestar(
         route_handlers=[handler],
-        dependencies={"resource": Provide(provide_resource)},
+        dependencies={"resource": build_provider(provide_resource, key="resource")},
         openapi_config=None,
         plugins=[
             SecurityPlugin(
@@ -1999,11 +1976,16 @@ def test_websocket_authentication_denial_closes_before_accept_handler_and_di(
         ],
     )
 
-    with TestClient(app) as client, pytest.raises(WebSocketDisconnect) as captured, client.websocket_connect("/ws"):
+    with (
+        TestClient(app) as client,
+        pytest.RaisesGroup(WebSocketDisconnect, flatten_subgroups=True, allow_unwrapped=True) as captured,
+        client.websocket_connect("/ws"),
+    ):
         pass
 
-    assert captured.value.code == expected_code
-    assert captured.value.detail == expected_reason
+    disconnect = cast("WebSocketDisconnect", unwrap_exception(captured.value))
+    assert disconnect.code == expected_code
+    assert disconnect.detail == expected_reason
     assert events == []
 
 
@@ -2021,7 +2003,7 @@ def test_websocket_native_guard_denial_closes_before_handler_and_di() -> None:
 
     app = Litestar(
         route_handlers=[handler],
-        dependencies={"resource": Provide(provide_resource)},
+        dependencies={"resource": build_provider(provide_resource, key="resource")},
         openapi_config=None,
         plugins=[
             SecurityPlugin(
@@ -2039,11 +2021,16 @@ def test_websocket_native_guard_denial_closes_before_handler_and_di() -> None:
         ],
     )
 
-    with TestClient(app) as client, pytest.raises(WebSocketDisconnect) as captured, client.websocket_connect("/ws"):
+    with (
+        TestClient(app) as client,
+        pytest.RaisesGroup(WebSocketDisconnect, flatten_subgroups=True, allow_unwrapped=True) as captured,
+        client.websocket_connect("/ws"),
+    ):
         pass
 
-    assert captured.value.code == 4403
-    assert captured.value.detail == "authorization_denied"
+    disconnect = cast("WebSocketDisconnect", unwrap_exception(captured.value))
+    assert disconnect.code == 4403
+    assert disconnect.detail == "authorization_denied"
     assert events == []
 
 
@@ -2529,9 +2516,8 @@ async def test_public_websocket_and_http_install_the_same_anonymous_context_with
     )
     async with AsyncTestClient(app=app) as client:
         assert (await client.get("/http")).json() == {"anonymous": True}
-        session = await client.websocket_connect("/ws")
-        with session as socket:
-            assert socket.receive_json() == {"anonymous": True}
+        async with websocket_session(client, "/ws") as socket:
+            assert await receive_ws_json(socket) == {"anonymous": True}
 
     assert len(observed) == 2
     assert all(
@@ -2616,7 +2602,7 @@ def test_websocket_native_session_is_read_only_and_never_persisted(mutation: Cal
 
     app = Litestar(
         route_handlers=[websocket_handler],
-        middleware=[DefineMiddleware(SessionMiddleware, backend=backend)],
+        middleware=[session_middleware(backend)],
         openapi_config=None,
         plugins=[
             SecurityPlugin(
@@ -2742,19 +2728,18 @@ async def test_matching_one_time_connect_token_authenticates_cross_origin_websoc
         security_epoch=7,
     )
     async with AsyncTestClient(app=app) as client:
-        session = await client.websocket_connect(
-            f"/ws?connect_token={issued.value}", headers={"Origin": "https://browser.example"}
-        )
-        with session as socket:
-            message = socket.receive_json()
-        replay_session = await client.websocket_connect(
-            f"/ws?connect_token={issued.value}", headers={"Origin": "https://browser.example"}
-        )
-        with pytest.raises(WebSocketDisconnect) as replay, replay_session:
-            pass
+        async with websocket_session(
+            client, f"/ws?connect_token={issued.value}", headers={"Origin": "https://browser.example"}
+        ) as socket:
+            message = await receive_ws_json(socket)
+        with pytest.RaisesGroup(WebSocketDisconnect, flatten_subgroups=True, allow_unwrapped=True) as replay:
+            async with websocket_session(
+                client, f"/ws?connect_token={issued.value}", headers={"Origin": "https://browser.example"}
+            ):
+                pass
 
     assert message == {"subject": "subject-1", "mechanisms": ["websocket-connect-token"]}
-    assert replay.value.code == 4401
+    assert cast("WebSocketDisconnect", unwrap_exception(replay.value)).code == 4401
 
 
 @pytest.mark.parametrize("origin", ["https://browser.example", "tauri://localhost", "capacitor://localhost"])
@@ -2838,17 +2823,16 @@ async def test_websocket_connect_tokens_dependency_mints_by_route_name_end_to_en
         response = await client.post("/tickets")
         assert response.status_code == 201
         connect_token = response.json()["connect_token"]
-        session = await client.websocket_connect(f"/ws?connect_token={connect_token}", headers={"Origin": origin})
-        with session as socket:
-            message = socket.receive_json()
-        replay_session = await client.websocket_connect(
-            f"/ws?connect_token={connect_token}", headers={"Origin": origin}
-        )
-        with pytest.raises(WebSocketDisconnect) as replay, replay_session:
-            pass
+        async with websocket_session(
+            client, f"/ws?connect_token={connect_token}", headers={"Origin": origin}
+        ) as socket:
+            message = await receive_ws_json(socket)
+        with pytest.RaisesGroup(WebSocketDisconnect, flatten_subgroups=True, allow_unwrapped=True) as replay:
+            async with websocket_session(client, f"/ws?connect_token={connect_token}", headers={"Origin": origin}):
+                pass
 
     assert message == {"subject": "subject-1"}
-    assert replay.value.code == 4401
+    assert cast("WebSocketDisconnect", unwrap_exception(replay.value)).code == 4401
 
 
 @pytest.mark.parametrize(

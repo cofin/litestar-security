@@ -12,7 +12,6 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from litestar import Litestar
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
-from litestar.middleware.csrf import generate_csrf_token
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.openapi.spec import SecurityScheme
 from litestar.testing import TestClient
@@ -38,6 +37,7 @@ from litestar_security.testing import (
     InMemoryStepUpStore,
 )
 from tests.fixtures.accounts import AsyncOutcome
+from tests.fixtures.auth_stubs import generate_csrf_token, iter_router_handlers
 
 _ISSUED_AT = datetime(2026, 7, 26, tzinfo=timezone.utc)
 _EXPIRES_AT = datetime(2026, 7, 27, tzinfo=timezone.utc)
@@ -98,7 +98,7 @@ def test_route_graph_follows_transport_and_registration_policy(
     )
 
     router = accounts.build_local_auth_routes(cast("Any", config))
-    names = {handler.name for route in router.routes for handler in route.route_handlers if handler.name is not None}
+    names = {handler.name for _, handler in iter_router_handlers(router) if handler.name is not None}
 
     assert expected_names <= names
     assert router.path == "/auth"

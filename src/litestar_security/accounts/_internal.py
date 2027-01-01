@@ -9,11 +9,12 @@ and refresh credentials. Issuing and verifying code lives in separate modules,
 so the widths are defined once here to keep the two sides from drifting apart.
 """
 
-from base64 import urlsafe_b64decode, urlsafe_b64encode
+from base64 import urlsafe_b64decode
 from binascii import Error as BinasciiError
 from datetime import datetime, timezone
-from typing import cast
 from uuid import uuid4
+
+from litestar_security._internal import aware_utc, encode_base64url, exact_str, strict_text, strict_trimmed_text
 
 __all__ = (
     "DIGEST_BYTES",
@@ -50,17 +51,8 @@ _MAXIMUM_ACCESS_TOKEN_BYTES = 16_384
 _COMPACT_JWT_SEGMENTS = 3
 
 
-def strict_text(value: object) -> bool:
-    return isinstance(value, str) and value.__class__ is str and bool(value.strip())
-
-
 def strict_context_text(value: object) -> bool:
-    return (
-        strict_text(value)
-        and cast("str", value) == cast("str", value).strip()
-        and len(cast("str", value).encode("utf-8")) <= _MAXIMUM_CONTEXT_TEXT_BYTES
-        and all(ord(character) >= ASCII_CONTROL_LIMIT for character in cast("str", value))
-    )
+    return strict_trimmed_text(value) and len(value.encode("utf-8")) <= _MAXIMUM_CONTEXT_TEXT_BYTES
 
 
 def valid_security_epoch(value: object) -> bool:
@@ -76,13 +68,11 @@ def new_event_id() -> str:
 
 
 def aware_utc_time(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError
-    return value.astimezone(timezone.utc)
+    return aware_utc(value)
 
 
 def encode_random(value: bytes) -> str:
-    return urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+    return encode_base64url(value)
 
 
 def decode_random(value: str, expected_bytes: int) -> bytes | None:
@@ -105,16 +95,15 @@ def decode_random_unbounded(value: str) -> bytes:
 def valid_identifier(value: object, *, prefix: str | None = None) -> bool:
     if not strict_text(value):
         return False
-    text = cast("str", value)
-    if prefix is not None and not text.startswith(prefix):
+    if prefix is not None and not value.startswith(prefix):
         return False
-    encoded = text[len(prefix) :] if prefix is not None else text
+    encoded = value[len(prefix) :] if prefix is not None else value
     expected_bytes = LOOKUP_BYTES if prefix is not None else SESSION_ID_BYTES
     return decode_random(encoded, expected_bytes) is not None
 
 
 def valid_compact_jwt(value: object) -> bool:
-    if not isinstance(value, str) or value.__class__ is not str or len(value) > _MAXIMUM_ACCESS_TOKEN_BYTES:
+    if not exact_str(value) or len(value) > _MAXIMUM_ACCESS_TOKEN_BYTES:
         return False
     segments = value.split(".")
     if len(segments) != _COMPACT_JWT_SEGMENTS or any(not segment for segment in segments):

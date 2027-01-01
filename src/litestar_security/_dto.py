@@ -20,35 +20,40 @@ Two things the stock DTO layer does not do, and this module supplies:
 * **Unions.** Four generated handlers return one of two bodies, and a DTO
   cannot narrow to a union. :class:`WireUnionBackend` holds one ordinary
   backend per struct arm and composes them.
-
-Reaching into ``litestar.dto._backend`` and ``litestar.dto._codegen_backend``
-is confined to this module. Both hold classes that are documented extension
-points in every respect except their module name, and keeping the imports in
-one file is what makes them one deletion when they are exported.
 """
 
+import inspect
 from dataclasses import replace
+from types import MethodType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, TypeVar, Union, cast, get_args
+from weakref import WeakValueDictionary
 
 from litestar import MediaType, Response
 from litestar.dto import DTOConfig, MsgspecDTO
-from litestar.dto._backend import DTOBackend, build_annotation_for_backend
-from litestar.dto._codegen_backend import DTOCodegenBackend
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.typing import FieldDefinition
 from litestar.utils.signature import ParsedSignature
 
+from litestar_security._compat import (
+    HAS_DTO_CODEGEN_BACKEND,
+    DTOBackendBase,
+    WireBackendBase,
+    build_annotation_for_backend,
+    init_dto_subclass,
+    is_body_field,
+    register_union_backend,
+    transform_router_handlers,
+)
 from litestar_security.schema import WirePolicy, WireStruct
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Mapping
     from collections.abc import Set as AbstractSet
 
     import msgspec
     from litestar import Router
     from litestar.connection import ASGIConnection
     from litestar.dto import AbstractDTO
-    from litestar.dto._types import TransferDTOFieldDefinition
 
 __all__ = (
     "MAX_NESTED_DEPTH",
@@ -79,28 +84,14 @@ achieve by lowering it is losing data.
 def apply_wire_dtos(router: "Router", policy: WirePolicy) -> "Router":
     """Spell every body one freshly built generated router sends or accepts alike.
 
-    Handler decorators are module-level literals shared by every application in
-    the process, so the policy is applied here instead: every layer of a freshly
-    built router is private to the configuration that built it, and Litestar
-    copies the router again when an application registers it. Handlers mounted
-    across multiple paths are deduplicated by identity so each handler is
-    visited once.
-
     Args:
         router: The router the feature just built.
         policy: How its bodies are spelled on the wire.
 
     Returns:
-        The same router.
+        The router with wire DTOs attached to its handlers.
     """
-    handlers: dict[int, Any] = {
-        id(handler): handler
-        for route in router.routes
-        for handler in cast("tuple[Any, ...]", getattr(route, "route_handlers", ()))
-    }
-    for handler in handlers.values():
-        _apply_wire_dto(handler, policy)
-    return router
+    return transform_router_handlers(router, lambda handler, namespace: _wire_dto_changes(handler, namespace, policy))
 
 
 def wire_dto(schema: "type[WireStruct]", policy: WirePolicy) -> "type[WireDTO[Any]]":
@@ -111,14 +102,15 @@ def wire_dto(schema: "type[WireStruct]", policy: WirePolicy) -> "type[WireDTO[An
         policy: How that schema is spelled on the wire.
 
     Returns:
-        One DTO class per schema and policy. The same class is returned for
-        every later call, because a handler references a schema several times
-        and each subscription would otherwise define a new class.
+        One DTO class per schema and policy.
     """
     key = (schema, policy)
     cached = _DTO_TYPES.get(key)
     if cached is None:
-        cached = _DTO_TYPES[key] = cast("type[WireDTO[Any]]", cast("Any", WireDTO)[_annotated(schema, policy)])
+        cached = cast("type[WireDTO[Any]]", cast("Any", WireDTO)[_annotated(schema, policy)])
+        if not HAS_DTO_CODEGEN_BACKEND:
+            cast("Any", cached).__schema_name__ = schema.__name__
+        _DTO_TYPES[key] = cached
     return cached
 
 
@@ -138,21 +130,13 @@ def union_wire_dto(
     key = (union, policy)
     cached = _UNION_DTO_TYPES.get(key)
     if cached is None:
-        cached = _UNION_DTO_TYPES[key] = cast(
-            "type[WireUnionDTO[Any]]", cast("Any", WireUnionDTO)[_annotated(union, policy)]
-        )
+        cached = cast("type[WireUnionDTO[Any]]", cast("Any", WireUnionDTO)[_annotated(union, policy)])
+        _UNION_DTO_TYPES[key] = cached
     return cached
 
 
 def wire_struct(schema: "type[WireStruct]", policy: WirePolicy) -> "type[msgspec.Struct]":
     """Return the renamed struct one schema reaches the wire as.
-
-    A response specification names its schema directly, and a specification
-    describing the un-renamed schema while the handler emits the renamed one is
-    the drift this module exists to prevent. Naming this struct instead makes
-    the documented body and the emitted body one component. Response
-    specifications are constructed before handlers register, so building
-    :class:`WireBackend` eagerly populates the cache each handler later hits.
 
     Args:
         schema: The generated-route schema the specification documents.
@@ -175,23 +159,12 @@ def wire_struct(schema: "type[WireStruct]", policy: WirePolicy) -> "type[msgspec
     ).transfer_model_type
 
 
-class WireBackend(DTOCodegenBackend):
-    """A DTO backend that names transfer structs after the models they mirror.
-
-    Litestar builds ``{handler}{Model}{RequestBody|ResponseBody}`` and mangles
-    nested names further, which renames every published component key even when
-    no rename strategy is configured. Two overrides fix that: the name a
-    transfer struct is created with, and a cache that makes one model yield one
-    struct across every handler that names it.
-
-    The cache lives for the life of the process, like the DTO classes
-    themselves. Sharing it across applications is deliberate: it is what makes
-    two applications with the same policy publish the same component keys.
-    """
+class WireBackend(WireBackendBase):
+    """A DTO backend that names transfer structs after the models they mirror."""
 
     __slots__ = ("_models",)
 
-    _transfer_models: ClassVar[dict[tuple[Any, ...], "type[msgspec.Struct]"]] = {}
+    _transfer_models: ClassVar[WeakValueDictionary[tuple[Any, ...], "type[msgspec.Struct]"]] = WeakValueDictionary()
     _transfer_shapes: ClassVar[dict[tuple[Any, ...], tuple[Any, ...]]] = {}
 
     @classmethod
@@ -214,44 +187,40 @@ class WireBackend(DTOCodegenBackend):
         if shape is None:
             return None
         cache_key = (*name_key, shape)
-        return cls._transfer_models[cache_key]
+        return cls._transfer_models.get(cache_key)
 
-    def parse_model(
+    def parse_model(  # noqa: PLR0913, PLR0917 - matches Litestar 2 and 3 DTOBackend.parse_model signature
         self,
         model_type: Any,  # noqa: ANN401 - the signature Litestar reduces a model with
         exclude: "AbstractSet[str]",
         include: "AbstractSet[str]",
         rename_fields: dict[str, str],
         nested_depth: int = 0,
-    ) -> "tuple[TransferDTOFieldDefinition, ...]":
-        """Reduce one model to its transfer fields, remembering which model they came from.
-
-        Litestar hands the returned tuple straight to
-        :meth:`create_transfer_model_type` without the model beside it, so its
-        identity is how a nested struct recovers the model it mirrors.
-
-        Args:
-            model_type: The model being reduced.
-            exclude: Field names to leave out.
-            include: Field names to restrict to.
-            rename_fields: Per-field serialization names.
-            nested_depth: How deep this model sits below the root.
-
-        Returns:
-            The transfer field definitions for the model.
-        """
-        field_definitions = super().parse_model(
-            model_type=model_type,
-            exclude=exclude,
-            include=include,
-            rename_fields=rename_fields,
-            nested_depth=nested_depth,
-        )
+        name: str | None = None,
+    ) -> "tuple[Any, ...]":
+        """Reduce one model to its transfer fields, remembering which model they came from."""
+        if HAS_DTO_CODEGEN_BACKEND:
+            field_definitions = super().parse_model(
+                model_type=model_type,
+                exclude=exclude,
+                include=include,
+                rename_fields=rename_fields,
+                nested_depth=nested_depth,
+            )
+        else:
+            field_definitions = cast("Any", super()).parse_model(
+                model_type=model_type,
+                exclude=exclude,
+                include=include,
+                rename_fields=rename_fields,
+                nested_depth=nested_depth,
+                name=name,
+            )
         self._model_of_fields[id(field_definitions)] = (field_definitions, model_type)
         return field_definitions
 
     def create_transfer_model_type(
-        self, model_name: str, field_definitions: "tuple[TransferDTOFieldDefinition, ...]"
+        self, model_name: str, field_definitions: "tuple[Any, ...]"
     ) -> "type[msgspec.Struct]":
         """Return one struct per model and policy, named after the model.
 
@@ -292,26 +261,11 @@ class WireBackend(DTOCodegenBackend):
             super().create_transfer_model_type(model_name=model_type.__name__, field_definitions=field_definitions),
             model_type,
         )
+        if not HAS_DTO_CODEGEN_BACKEND:
+            cast("Any", struct).__schema_component_key__ = model_type.__name__
         self._transfer_shapes[name_key] = shape
         self._transfer_models[cache_key] = struct
         return struct
-
-    def _create_transfer_model_name(self, model_name: str) -> str:
-        """Return the name unchanged.
-
-        :meth:`create_transfer_model_type` has already decided it, and Litestar's
-        own answer would prefix the handler and suffix the direction. Bypassing
-        it also bypasses the process-global set of seen names it maintains,
-        which makes component keys depend on how many applications the process
-        built before this one.
-
-        Args:
-            model_name: The name already decided.
-
-        Returns:
-            The same name.
-        """
-        return model_name
 
     @property
     def _model_of_fields(self) -> "dict[int, tuple[Any, Any]]":
@@ -327,43 +281,23 @@ class WireBackend(DTOCodegenBackend):
         struct: "type[msgspec.Struct]",
         model_type: Any,  # noqa: ANN401 - the model a transfer struct mirrors
     ) -> "type[msgspec.Struct]":
-        """Carry the model's ``omit_defaults`` onto the struct that replaces it on the wire.
-
-        Litestar builds every transfer struct with the same fixed configuration, so a
-        schema promising that a response carries only the members its operation
-        resolved would start sending explicit nulls for the rest. That promise is
-        part of the body, not of the schema, so nothing in the document would show
-        it had been broken.
-
-        Args:
-            struct: The transfer struct just built.
-            model_type: The schema it mirrors.
-
-        Returns:
-            The struct, or a restatement of it that omits defaults the way the model
-            does.
-        """
+        """Carry the model's ``omit_defaults`` onto the struct that replaces it on the wire."""
         config = getattr(model_type, "__struct_config__", None)
         if config is None or config.omit_defaults == struct.__struct_config__.omit_defaults:
             return struct
-        return cast("type[msgspec.Struct]", type(struct.__name__, (struct,), {}, omit_defaults=config.omit_defaults))
+        attrs: dict[str, Any] = {}
+        for marker in ("__schema_group__", "__schema_component_key__"):
+            if hasattr(struct, marker):
+                attrs[marker] = getattr(struct, marker)
+        return cast("type[msgspec.Struct]", type(struct.__name__, (struct,), attrs, omit_defaults=config.omit_defaults))
 
     @staticmethod
     def _policy_key(config: DTOConfig) -> tuple[Any, ...]:
         return (config.rename_strategy, config.forbid_unknown_fields, config.max_nested_depth)
 
 
-class WireUnionBackend(DTOBackend):
-    """A backend holding one ordinary backend per struct arm of a union.
-
-    :class:`DTOBackend` assumes a single struct from its first statement
-    onwards - it reduces ``model_type`` to fields and names a transfer struct
-    after ``model_type.__name__``, and a union has neither - so this replaces
-    the constructor rather than extending it.
-
-    An arm whose member names belong to a specification passes through
-    untouched, as does an arm that is not a struct at all.
-    """
+class WireUnionBackend(DTOBackendBase):
+    """A backend holding one ordinary backend per struct arm of a union."""
 
     __slots__ = ("arm_backends",)
 
@@ -376,17 +310,7 @@ class WireUnionBackend(DTOBackend):
         model_type: Any,  # noqa: ANN401 - the union this backend was built for
         wrapper_attribute_name: str | None,
     ) -> None:
-        """Compose one backend per struct arm.
-
-        Args:
-            dto_factory: The DTO class installing this backend.
-            field_definition: The parsed annotation the union was found in.
-            handler_id: The handler the backend belongs to.
-            is_data_field: Whether this describes a request body.
-            model_type: The union itself.
-            wrapper_attribute_name: The attribute holding the union when it is
-                wrapped in a generic, such as a response.
-        """
+        """Compose one backend per struct arm."""
         self.dto_factory = dto_factory  # type: ignore[misc]  # replaces the constructor rather than extending it
         self.field_definition = field_definition  # type: ignore[misc]  # same
         self.is_data_field = is_data_field  # type: ignore[misc]  # same
@@ -420,18 +344,7 @@ class WireUnionBackend(DTOBackend):
         self.annotation = annotation
 
     def encode_data(self, data: Any) -> Any:  # noqa: ANN401 - Litestar transfers whatever the handler returned
-        """Transfer whichever arm the handler actually returned.
-
-        For union arms carried inside ``Response[X]``, the wire policy transfers
-        the response body ``content`` rather than the ``Response`` container.
-
-        Args:
-            data: The value the handler returned.
-
-        Returns:
-            The value with its renameable arm transferred, or unchanged when no
-            arm applies to it.
-        """
+        """Transfer whichever arm the handler actually returned."""
         value: Any = data
         if self.wrapper_attribute_name is not None:
             wrapped = self.attribute_accessor(value, self.wrapper_attribute_name)
@@ -449,17 +362,7 @@ class WireUnionBackend(DTOBackend):
         return response
 
     def populate_data_from_raw(self, raw: bytes, asgi_connection: "ASGIConnection[Any, Any, Any, Any]") -> Any:  # noqa: ANN401 - the signature Litestar decodes a body with
-        """Reject a request body narrowed to a union.
-
-        Args:
-            raw: The raw request body.
-            asgi_connection: The connection carrying it.
-
-        Raises:
-            ImproperlyConfiguredException: Always. No generated handler accepts
-                one of several request bodies, and which arm a body decodes to
-                would be ambiguous if one did.
-        """
+        """Reject a request body narrowed to a union."""
         del raw, asgi_connection
         message = "A generated request body cannot be narrowed to a union of schemas"
         raise ImproperlyConfiguredException(detail=message)
@@ -481,48 +384,24 @@ class WireDTO(MsgspecDTO[T]):
 
     @classmethod
     def create_for_field_definition(
-        cls, field_definition: FieldDefinition, handler_id: str, backend_cls: "type[DTOBackend] | None" = None
-    ) -> None:
-        """Create this handler's backend, defaulting to the wire backend.
-
-        Args:
-            field_definition: The parsed annotation the DTO applies to.
-            handler_id: The handler the backend belongs to.
-            backend_cls: An explicit backend class, which Litestar never passes.
-        """
-        super().create_for_field_definition(
+        cls, field_definition: FieldDefinition, handler_id: str, backend_cls: "type[DTOBackendBase] | None" = None
+    ) -> Any:  # noqa: ANN401 - returns DTOBackend on Litestar 3 and None on Litestar 2
+        """Create this handler's backend, defaulting to the wire backend."""
+        return super().create_for_field_definition(
             field_definition=field_definition, handler_id=handler_id, backend_cls=backend_cls or WireBackend
         )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:  # noqa: ANN401 - the class creation keywords Python passes
-        """Give every narrowed DTO class its own backend registry.
-
-        ``AbstractDTO._dto_backends`` is one dictionary shared by every DTO in
-        the process, keyed only by handler identity. Two applications
-        configuring different casing can produce the same handler identity, and
-        the second would then decode through the first's backend. A registry per
-        narrowed class makes a collision only ever match a backend that already
-        agrees.
-
-        Args:
-            **kwargs: Class creation keywords, passed through.
-        """
+        """Give every narrowed DTO class its own backend registry on Litestar 2."""
         super().__init_subclass__(**kwargs)
-        cls._dto_backends = {}
+        init_dto_subclass(cls)
 
 
 class WireUnionDTO(WireDTO[T]):
     """A wire DTO for a handler that returns one of several bodies."""
 
     def __class_getitem__(cls, annotation: Any) -> "type[WireUnionDTO[T]]":  # noqa: ANN401 - a union is not a type
-        """Narrow this DTO to a union, which the base class refuses.
-
-        Args:
-            annotation: The union, optionally annotated with a configuration.
-
-        Returns:
-            A DTO class narrowed to that union.
-        """
+        """Narrow this DTO to a union, which the base class refuses."""
         field_definition = FieldDefinition.from_annotation(annotation)
         config = cls.get_dto_config_from_annotated_type(field_definition) or DTOConfig()
         return cast(
@@ -534,49 +413,32 @@ class WireUnionDTO(WireDTO[T]):
 
     @classmethod
     def is_supported_model_type_field(cls, field_definition: FieldDefinition) -> bool:
-        """Report that this DTO applies to the handler's return annotation.
-
-        Args:
-            field_definition: The parsed return annotation.
-
-        Returns:
-            ``True``. This DTO is only ever installed on the handler whose union
-            it was built from.
-        """
+        """Report that this DTO applies to the handler's return annotation."""
         del field_definition
         return True
 
     @classmethod
     def create_for_field_definition(
-        cls, field_definition: FieldDefinition, handler_id: str, backend_cls: "type[DTOBackend] | None" = None
-    ) -> None:
-        """Create one union backend for this handler.
-
-        Args:
-            field_definition: The parsed annotation the DTO applies to.
-            handler_id: The handler the backend belongs to.
-            backend_cls: An explicit backend class, which Litestar never passes.
-
-        Raises:
-            ImproperlyConfiguredException: If the union describes a request
-                body, which no generated handler accepts.
-        """
+        cls, field_definition: FieldDefinition, handler_id: str, backend_cls: "type[DTOBackendBase] | None" = None
+    ) -> Any:  # noqa: ANN401 - returns DTOBackend on Litestar 3 and None on Litestar 2
+        """Create one union backend for this handler."""
         del backend_cls
-        if field_definition.name == "data":
+        if is_body_field(field_definition):
             message = "A generated request body cannot be narrowed to a union of schemas"
             raise ImproperlyConfiguredException(detail=message)
-        backends = cls._dto_backends.setdefault(handler_id, {})
-        if "return_backend" in backends:
-            return
-        inner, wrapper_attribute_name = cls._unwrap(field_definition)
-        backends["return_backend"] = WireUnionBackend(
-            dto_factory=cls,
-            field_definition=inner,
-            handler_id=handler_id,
-            is_data_field=False,
-            model_type=cls.model_type,
-            wrapper_attribute_name=wrapper_attribute_name,
-        )
+
+        def build() -> WireUnionBackend:
+            inner, wrapper_attribute_name = cls._unwrap(field_definition)
+            return WireUnionBackend(
+                dto_factory=cls,
+                field_definition=inner,
+                handler_id=handler_id,
+                is_data_field=False,
+                model_type=cls.model_type,
+                wrapper_attribute_name=wrapper_attribute_name,
+            )
+
+        return register_union_backend(cls, handler_id, build)
 
     @classmethod
     def _unwrap(cls, field_definition: FieldDefinition) -> tuple[FieldDefinition, str | None]:
@@ -593,8 +455,8 @@ class WireUnionDTO(WireDTO[T]):
         return field_definition, None
 
 
-_DTO_TYPES: "dict[tuple[Any, WirePolicy], type[WireDTO[Any]]]" = {}
-_UNION_DTO_TYPES: "dict[tuple[Any, WirePolicy], type[WireUnionDTO[Any]]]" = {}
+_DTO_TYPES: "WeakValueDictionary[tuple[Any, WirePolicy], type[WireDTO[Any]]]" = WeakValueDictionary()
+_UNION_DTO_TYPES: "WeakValueDictionary[tuple[Any, WirePolicy], type[WireUnionDTO[Any]]]" = WeakValueDictionary()
 
 
 def _annotated(
@@ -611,34 +473,46 @@ def _annotated(
     ]
 
 
-def _apply_wire_dto(handler: Any, policy: WirePolicy) -> None:  # noqa: ANN401 - one of several Litestar handler types
-    """Attach request, response, and error-response wire DTOs to one route handler.
+def _parse_handler_signature(fn: Any, signature_namespace: "Mapping[str, Any]") -> ParsedSignature:  # noqa: ANN401 - arbitrary handler callable
+    raw_signature = inspect.signature(fn)
+    params = tuple(raw_signature.parameters.values())
+    target = (
+        MethodType(fn, object())
+        if params and params[0].name in {"self", "cls"} and params[0].annotation is inspect.Parameter.empty
+        else fn
+    )
+    return ParsedSignature.from_fn(target, dict(signature_namespace))
 
-    Defaults ``handler.media_type`` to JSON when a DTO is attached without an
-    explicit media type so ``Response[X]`` return annotations never publish an
-    empty media-type key in OpenAPI.
-    """
-    signature = ParsedSignature.from_fn(handler.fn, handler.resolve_signature_namespace())
+
+def _wire_dto_changes(
+    handler: Any,  # noqa: ANN401 - one of several Litestar handler types
+    signature_namespace: "Mapping[str, Any]",
+    policy: WirePolicy,
+) -> dict[str, Any]:
+    """Compute request, response, and error-response wire DTO updates for one route handler."""
+    signature = _parse_handler_signature(handler.fn, signature_namespace)
+    changes: dict[str, Any] = {}
     attached = False
-    data_field = signature.parameters.get("data")
+    data_field = next((param for param in signature.parameters.values() if is_body_field(param)), None)
     if data_field is not None and (found := _wire_model(data_field)) is not None and not found[1]:
-        handler.dto = wire_dto(found[0], policy)
+        changes["dto"] = wire_dto(found[0], policy)
         attached = True
     if (found := _wire_model(signature.return_type)) is not None:
         model, is_union = found
-        handler.return_dto = union_wire_dto(model, policy) if is_union else wire_dto(model, policy)
+        changes["return_dto"] = union_wire_dto(model, policy) if is_union else wire_dto(model, policy)
         attached = True
-    if handler.responses:
-        handler.responses = {
+    if getattr(handler, "responses", None):
+        changes["responses"] = {
             status: (
                 replace(spec, data_container=wire_struct(spec.data_container, policy))
                 if _renames(spec.data_container)
                 else spec
             )
-            for status, spec in cast("dict[int, Any]", handler.responses).items()
+            for status, spec in cast("dict[int | str, Any]", handler.responses).items()
         }
-    if attached and not handler.media_type:
-        handler.media_type = MediaType.JSON
+    if attached and not getattr(handler, "media_type", None):
+        changes["media_type"] = MediaType.JSON
+    return changes
 
 
 def _wire_model(field_definition: FieldDefinition) -> tuple[Any, bool] | None:

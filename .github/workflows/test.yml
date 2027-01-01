@@ -89,7 +89,10 @@ jobs:
 
           assert files("litestar_security").joinpath("py.typed").is_file()
           assert "pytest" not in sys.modules
+          assert "click" not in sys.modules
+          assert "rich" not in sys.modules
           PY
+          uv pip install --python /tmp/litestar-security-wheel/bin/python "${wheels[0]}[cli]" "litestar[cli]"
           /tmp/litestar-security-wheel/bin/litestar security --version
 
       - name: Upload coverage artifact

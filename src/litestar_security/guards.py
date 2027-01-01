@@ -10,6 +10,7 @@ from litestar.connection import ASGIConnection
 from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException, PermissionDeniedException
 from litestar.handlers import BaseRouteHandler
 
+from litestar_security._internal import normalize_name
 from litestar_security.context import AuthorizationSnapshot, Principal, SecurityContext
 
 __all__ = (
@@ -57,7 +58,7 @@ class AssuranceRequirement:
     def __post_init__(self) -> None:
         """Normalize and validate the immutable assurance requirement."""
         try:
-            methods = frozenset(_normalize_name(method, "Assurance method") for method in self.methods)
+            methods = frozenset(normalize_name(method, "Assurance method") for method in self.methods)
             traits = frozenset(AssuranceTrait(trait) for trait in self.traits)
         except (TypeError, ValueError) as exc:
             message = "Assurance methods and traits must be supported non-blank values"
@@ -65,7 +66,7 @@ class AssuranceRequirement:
         if self.max_age is not None and self.max_age <= timedelta():
             message = "Assurance max_age must be positive"
             raise ImproperlyConfiguredException(detail=message)
-        purpose = _normalize_name(self.purpose, "Assurance purpose") if self.purpose is not None else None
+        purpose = normalize_name(self.purpose, "Assurance purpose") if self.purpose is not None else None
         object.__setattr__(self, "methods", methods)
         object.__setattr__(self, "traits", traits)
         object.__setattr__(self, "purpose", purpose)
@@ -155,7 +156,7 @@ def requires_scope(scope: str) -> AuthorizationPredicate:
     Returns:
         A predicate satisfied when the principal holds the scope.
     """
-    return _GrantPredicate(kind="scope", value=_normalize_name(scope, "Scope"))
+    return _GrantPredicate(kind="scope", value=normalize_name(scope, "Scope"))
 
 
 def requires_role(role: str) -> AuthorizationPredicate:
@@ -167,7 +168,7 @@ def requires_role(role: str) -> AuthorizationPredicate:
     Returns:
         A predicate satisfied when the principal holds the role.
     """
-    return _GrantPredicate(kind="role", value=_normalize_name(role, "Role"))
+    return _GrantPredicate(kind="role", value=normalize_name(role, "Role"))
 
 
 def requires_capability(capability: str) -> AuthorizationPredicate:
@@ -179,7 +180,7 @@ def requires_capability(capability: str) -> AuthorizationPredicate:
     Returns:
         A predicate satisfied when the principal holds the capability.
     """
-    return _GrantPredicate(kind="capability", value=_normalize_name(capability, "Capability"))
+    return _GrantPredicate(kind="capability", value=normalize_name(capability, "Capability"))
 
 
 def requires_tenant_role(*, tenant_parameter: str = "tenant_id", roles: Collection[str]) -> AuthorizationPredicate:
@@ -198,12 +199,12 @@ def requires_tenant_role(*, tenant_parameter: str = "tenant_id", roles: Collecti
     Raises:
         ImproperlyConfiguredException: If no roles are supplied.
     """
-    normalized_roles = frozenset(_normalize_name(role, "Tenant role") for role in roles)
+    normalized_roles = frozenset(normalize_name(role, "Tenant role") for role in roles)
     if not normalized_roles:
         message = "Tenant-role guard requires at least one role"
         raise ImproperlyConfiguredException(detail=message)
     return _TenantRolePredicate(
-        tenant_parameter=_normalize_name(tenant_parameter, "Tenant path parameter"), roles=normalized_roles
+        tenant_parameter=normalize_name(tenant_parameter, "Tenant path parameter"), roles=normalized_roles
     )
 
 
@@ -216,7 +217,7 @@ def requires_tenant(*, tenant_parameter: str = "tenant_id") -> AuthorizationPred
     Returns:
         A predicate satisfied when the principal belongs to that tenant.
     """
-    return _TenantPredicate(tenant_parameter=_normalize_name(tenant_parameter, "Tenant path parameter"))
+    return _TenantPredicate(tenant_parameter=normalize_name(tenant_parameter, "Tenant path parameter"))
 
 
 def requires_all_of(*children: AuthorizationPredicate) -> AuthorizationPredicate:
@@ -333,17 +334,6 @@ def _grant_decision(
     if granted:
         return _ALLOWED
     return AuthorizationDecision(granted=False, code=code, path=(path,))
-
-
-def _normalize_name(value: str, label: str) -> str:
-    value_object = cast("object", value)
-    if not isinstance(value_object, str):
-        raise TypeError
-    normalized = value_object.strip()
-    if not normalized:
-        message = f"{label} must not be blank"
-        raise ImproperlyConfiguredException(detail=message)
-    return normalized
 
 
 @dataclass(frozen=True, slots=True)

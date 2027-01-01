@@ -211,4 +211,66 @@ the plugin's router in one that carries the policy:
 Because the wrapper declares a policy, the wrapped routes must not also match an
 exclusion pattern.
 
+Per-layer ``plugin_configs`` on Litestar 3
+==========================================
+
+On Litestar 3, :class:`~litestar_security.SecurityPlugin` also implements
+``ConfigurablePlugin`` with :class:`~litestar_security.SecurityRouteConfig`.
+Instead of ``opt`` dictionaries, layers can attach typed ``plugin_configs`` on
+``Litestar``, ``Router``, ``Controller``, or route decorators:
+
+.. code-block:: python
+
+   from litestar import Litestar, Router, get
+
+   from litestar_security import SecurityConfig, SecurityPlugin, SecurityRouteConfig, public, required
+
+   @get("/health", plugin_configs=[SecurityRouteConfig(auth=public())])
+   async def health() -> dict[str, str]:
+       return {"status": "ok"}
+
+   admin = Router(
+       path="/admin",
+       route_handlers=[...],
+       plugin_configs=[SecurityRouteConfig(auth=required("session"))],
+   )
+
+   app = Litestar(route_handlers=[health, admin], plugins=[SecurityPlugin(SecurityConfig(...))])
+
+Litestar merges ``SecurityRouteConfig`` outermost-to-innermost so the closest
+layer declaring ``auth`` or ``exclude_from_auth`` wins, while
+``csrf_required=True`` remains restricted to individual HTTP route handlers.
+Litestar also rejects routes declaring :class:`~litestar_security.SecurityRouteConfig`
+when :class:`~litestar_security.SecurityPlugin` is not registered on the
+application.
+
+Plugin registration order
+=========================
+
+Litestar executes ``InitPlugin.on_app_init`` hooks in the order plugins appear
+in ``Litestar(plugins=[...])``. There is no plugin priority setting.
+
+Place ``SecurityPlugin`` after ``ProblemDetailsPlugin`` and after plugins that
+append route handlers during ``on_app_init``:
+
+.. code-block:: python
+
+   from litestar import Litestar
+   from litestar.plugins.problem_details import ProblemDetailsPlugin
+
+   from litestar_security import SecurityConfig, SecurityPlugin
+
+   app = Litestar(
+       route_handlers=[api_router],
+       plugins=[
+           ProblemDetailsPlugin(),
+           other_route_plugin,
+           SecurityPlugin(SecurityConfig(...)),
+       ],
+   )
+
+Registering ``SecurityPlugin`` last ensures route compilation inspects every
+application and plugin route before registration and detects problem-details
+response rewriting accurately.
+
 See :doc:`authentication` for the policy helpers themselves.

@@ -173,7 +173,7 @@ CORE_COVERAGE = src/litestar_security/authentication.py,src/litestar_security/gu
 .PHONY: test
 test:                                               ## Run the test suite
 	@echo "${INFO} Running test cases... 🧪"
-	@uv run pytest -m "not performance"
+	@uv run pytest -n auto -m "not performance"
 	@echo "${OK} Tests complete 🧪"
 
 .PHONY: test-all
@@ -182,7 +182,7 @@ test-all: test                                      ## Run all tests
 .PHONY: examples
 examples:                                           ## Run the runnable example applications
 	@echo "${INFO} Running example applications... 🧪"
-	@uv run pytest src/tests/examples
+	@uv run pytest -n auto src/tests/examples
 	@echo "${OK} Example applications passed 🧪"
 
 .PHONY: benchmark
@@ -209,7 +209,7 @@ release-smoke:                                      ## Verify release archives a
 .PHONY: coverage
 coverage:                                           ## Run the test suite with branch coverage
 	@echo "${INFO} Running tests with coverage... 🧪"
-	@uv run pytest -m "not performance" --cov=litestar_security --cov-branch --cov-report=
+	@uv run pytest -n auto -m "not performance" --cov=litestar_security --cov-branch --cov-report=
 	@uv run coverage report --fail-under=95
 	@uv run coverage report --include="${CORE_COVERAGE}" --fail-under=100
 	@echo "${OK} Coverage checks passed 📊"
@@ -217,7 +217,7 @@ coverage:                                           ## Run the test suite with b
 .PHONY: coverage-ci
 coverage-ci:                                        ## Run coverage gates and write the CI XML artifact
 	@echo "${INFO} Running CI coverage checks... 🧪"
-	@uv run pytest -m "not performance" --cov=litestar_security --cov-branch --cov-report=
+	@uv run pytest -n auto -m "not performance" --cov=litestar_security --cov-branch --cov-report=
 	@uv run coverage report --fail-under=95
 	@uv run coverage report --include="${CORE_COVERAGE}" --fail-under=100
 	@uv run coverage xml -o coverage.xml --fail-under=0

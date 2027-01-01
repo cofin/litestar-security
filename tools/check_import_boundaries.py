@@ -31,7 +31,12 @@ AWAITABILITY_EXEMPTIONS: dict[str, str] = {}
 R5_SCRIPT = (
     "import sys; import litestar_security; "
     "assert 'litestar_security.testing' not in sys.modules; "
-    "assert not hasattr(litestar_security, 'InMemorySecurityBackend')"
+    "assert not hasattr(litestar_security, 'InMemorySecurityBackend'); "
+    "assert 'click' not in sys.modules; "
+    "assert 'rich' not in sys.modules; "
+    "assert 'rich_click' not in sys.modules; "
+    "import litestar_security._compat as _compat; "
+    "assert _compat.HAS_OWNERSHIP_LAYERS or 'litestar_security._v2' not in sys.modules"
 )
 
 
@@ -160,31 +165,54 @@ def _self_test_r4(workspace: Path) -> list[str]:
 
 
 def _self_test_r5(workspace: Path) -> list[str]:
-    """Prove R5 fails against a package that eagerly imports its test kit.
+    """Prove R5 fails against stubs that eagerly import testing, CLI, or v2 modules.
 
     Args:
-        workspace: Temporary directory to build the stub package in.
+        workspace: Temporary directory to build the stub packages in.
 
     Returns:
-        One message if the deliberate violation went undetected.
+        One message per deliberate violation that went undetected.
     """
-    stub = workspace / "stub"
-    _write(stub / "litestar_security" / "testing.py", "InMemorySecurityBackend = object\n")
+    failures: list[str] = []
+
+    stub_testing = workspace / "stub_testing"
+    _write(stub_testing / "litestar_security" / "testing.py", "InMemorySecurityBackend = object\n")
+    _write(stub_testing / "litestar_security" / "_compat.py", "HAS_OWNERSHIP_LAYERS = True\n")
     _write(
-        stub / "litestar_security" / "__init__.py",
+        stub_testing / "litestar_security" / "__init__.py",
         "from litestar_security.testing import InMemorySecurityBackend\n\n__all__ = ('InMemorySecurityBackend',)\n",
     )
-    prelude = f"import sys; sys.path.insert(0, {str(stub)!r}); "
-    failure = eager_import_failure(prelude)
-    print(f"  R5 catches an eager test-kit import: {bool(failure)}")
-    return [] if failure else ["R5 passed against a stub that eagerly imports its testing surface"]
+    failure_testing = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_testing)!r}); ")
+    print(f"  R5 catches an eager test-kit import: {bool(failure_testing)}")
+    if not failure_testing:
+        failures.append("R5 passed against a stub that eagerly imports its testing surface")
+
+    stub_cli = workspace / "stub_cli"
+    _write(stub_cli / "click.py", "Group = object\n")
+    _write(stub_cli / "litestar_security" / "_compat.py", "HAS_OWNERSHIP_LAYERS = True\n")
+    _write(stub_cli / "litestar_security" / "__init__.py", "import click\n\n__all__ = ()\n")
+    failure_cli = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_cli)!r}); ")
+    print(f"  R5 catches an eager click import: {bool(failure_cli)}")
+    if not failure_cli:
+        failures.append("R5 passed against a stub that eagerly imports click")
+
+    stub_v2 = workspace / "stub_v2"
+    _write(stub_v2 / "litestar_security" / "_compat.py", "HAS_OWNERSHIP_LAYERS = False\n")
+    _write(stub_v2 / "litestar_security" / "_v2.py", "SENTINEL = True\n")
+    _write(stub_v2 / "litestar_security" / "__init__.py", "import litestar_security._v2\n\n__all__ = ()\n")
+    failure_v2 = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_v2)!r}); ")
+    print(f"  R5 catches an eager _v2 import on v3: {bool(failure_v2)}")
+    if not failure_v2:
+        failures.append("R5 passed against a stub that eagerly imports _v2 when HAS_OWNERSHIP_LAYERS is False")
+
+    return failures
 
 
 def self_test() -> int:
     """Prove every check fails on a deliberate violation.
 
     Returns:
-        ``0`` when all three deliberate violations were caught, ``1`` otherwise.
+        ``0`` when all deliberate violations were caught, ``1`` otherwise.
     """
     print("Self-test: each case below is a deliberate violation that must be caught.")
     with tempfile.TemporaryDirectory(prefix="litestar-security-boundaries-") as temporary:
@@ -194,7 +222,7 @@ def self_test() -> int:
         for failure in failures:
             sys.stderr.write(f" - {failure}\n")
         return 1
-    print("Self-test passed: 3 deliberate violations caught.")
+    print("Self-test passed: 5 deliberate violations caught.")
     return 0
 
 

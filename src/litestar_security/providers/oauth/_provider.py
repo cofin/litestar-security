@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, quote, urlencode
 import httpx2
 from typing_extensions import Self
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, exact_bool, exact_str, is_aware_datetime, strict_text
 from litestar_security.providers._internal import (
     AddressResolver,
     EndpointPinError,
@@ -154,7 +154,7 @@ class OAuthEndpointConfig:
 
     def __post_init__(self) -> None:
         """Validate provider identity, fixed endpoints, scopes, PKCE, and client auth."""
-        if not _strict_text(self.name) or not _strict_text(self.client_id):
+        if not strict_text(self.name) or not strict_text(self.client_id):
             raise_config("OAuth provider name and client ID must not be blank")
         self._validate_client_auth_and_mode()
         self._validate_endpoint(self.authorization_endpoint)
@@ -199,8 +199,8 @@ class OAuthEndpointConfig:
         normalized_parameters: dict[str, str] = {}
         for key, value in self.extra_authorization_parameters.items():
             if (
-                not _strict_text(key)
-                or not _strict_text(value)
+                not strict_text(key)
+                or not strict_text(value)
                 or key in _RESERVED_AUTHORIZATION_PARAMETERS
                 or key in normalized_parameters
             ):
@@ -231,7 +231,7 @@ class ProviderTokenSet:
             or self.token_type != _BEARER_TOKEN_TYPE
             or self.scopes.__class__ is not frozenset
             or any(not _valid_scope(scope) for scope in self.scopes)
-            or (self.expires_at is not None and not _aware_time(self.expires_at))
+            or (self.expires_at is not None and not is_aware_datetime(self.expires_at))
             or (self.refresh_token is not None and self.refresh_token.__class__ is not SecretStr)
             or (self.id_token is not None and self.id_token.__class__ is not SecretStr)
         ):
@@ -251,7 +251,7 @@ class ProviderGrant:
         if (
             self.scopes.__class__ is not frozenset
             or any(not _valid_scope(scope) for scope in self.scopes)
-            or (self.expires_at is not None and not _aware_time(self.expires_at))
+            or (self.expires_at is not None and not is_aware_datetime(self.expires_at))
         ):
             message = "Provider grant is invalid"
             raise ValueError(message)
@@ -276,19 +276,19 @@ class ProviderIdentity:
         """Require stable identity keys and freeze verified raw claims."""
         raw_claims = cast("object", self.raw_claims)
         if (
-            not _strict_text(self.provider)
-            or not _strict_text(self.issuer)
-            or not _strict_text(self.subject)
-            or (self.display_name is not None and not _strict_text(self.display_name))
-            or (self.email is not None and not _strict_text(self.email))
+            not strict_text(self.provider)
+            or not strict_text(self.issuer)
+            or not strict_text(self.subject)
+            or (self.display_name is not None and not strict_text(self.display_name))
+            or (self.email is not None and not strict_text(self.email))
             or self.email_verified.__class__ is not bool
-            or (self.acr is not None and not _strict_text(self.acr))
+            or (self.acr is not None and not strict_text(self.acr))
             or self.amr.__class__ is not tuple
-            or any(not _strict_text(method) for method in self.amr)
+            or any(not strict_text(method) for method in self.amr)
             or len(self.amr) != len(set(self.amr))
-            or (self.authenticated_at is not None and not _aware_time(self.authenticated_at))
+            or (self.authenticated_at is not None and not is_aware_datetime(self.authenticated_at))
             or not isinstance(raw_claims, Mapping)
-            or any(not _strict_text(key) for key in self.raw_claims)
+            or any(not strict_text(key) for key in self.raw_claims)
         ):
             message = "Provider identity is invalid"
             raise ValueError(message)
@@ -302,7 +302,7 @@ class ProviderIdentity:
     def _freeze_value(cls, value: object) -> object:
         if isinstance(value, Mapping):
             mapping = cast("Mapping[object, object]", value)
-            if any(not _strict_text(key) for key in mapping):
+            if any(not strict_text(key) for key in mapping):
                 message = "Provider identity is invalid"
                 raise ValueError(message)
             return FrozenDict({cast("str", key): cls._freeze_value(item) for key, item in mapping.items()})
@@ -490,7 +490,7 @@ class OAuthProviderClient:
             or not transaction.requested_scopes.issubset(self.config.allowed_scopes)
             or not self.config.required_scopes.issubset(transaction.requested_scopes)
         ):
-            _raise_provider()
+            raise_provider()
         query: dict[str, str] = {
             "client_id": self.config.client_id,
             "redirect_uri": transaction.redirect_uri,
@@ -526,7 +526,7 @@ class OAuthProviderClient:
         """
         self._require_open()
         if code.__class__ is not SecretStr or transaction.provider != self.name:
-            _raise_provider()
+            raise_provider()
         data = {
             "code": code.get_secret_value(),
             "grant_type": "authorization_code",
@@ -563,12 +563,12 @@ class OAuthProviderClient:
         self._require_open()
         if (
             code.__class__ is not SecretStr
-            or (client_id is not None and not _strict_text(client_id))
+            or (client_id is not None and not strict_text(client_id))
             or (client_secret is not None and client_secret.__class__ is not SecretStr)
             or scopes.__class__ is not frozenset
             or any(not _valid_scope(scope) for scope in scopes)
         ):
-            _raise_provider()
+            raise_provider()
         data = {"code": code.get_secret_value(), "grant_type": "authorization_code"}
         return await self._token_request(
             data, fallback_scopes=scopes, now=_response_time(now), client_id=client_id, client_secret=client_secret
@@ -592,7 +592,7 @@ class OAuthProviderClient:
         """
         self._require_open()
         if refresh_token.__class__ is not SecretStr:
-            _raise_provider()
+            raise_provider()
         return await self._token_request(
             {"grant_type": "refresh_token", "refresh_token": refresh_token.get_secret_value()},
             fallback_scopes=current_scopes if current_scopes is not None else self.config.required_scopes,
@@ -616,7 +616,7 @@ class OAuthProviderClient:
             or token.__class__ is not SecretStr
             or (token_type_hint is not None and token_type_hint not in {"access_token", "refresh_token"})
         ):
-            _raise_provider()
+            raise_provider()
         data = {"token": token.get_secret_value()}
         if token_type_hint is not None:
             data["token_type_hint"] = token_type_hint
@@ -630,7 +630,7 @@ class OAuthProviderClient:
                 data=request_data,
             ) as response:
                 if response.status_code != _HTTP_OK:
-                    _raise_provider()
+                    raise_provider()
                 await _read_bounded(response, self.policy.maximum_response_bytes)
         except OAuthProviderError:
             raise
@@ -708,7 +708,7 @@ class OAuthProviderClient:
                 if response.status_code != _HTTP_OK:
                     if self._is_invalid_grant_response(response.headers.get("content-type", ""), body):
                         raise InvalidProviderGrantError  # noqa: TRY301 - preserve provider reauthorization classification
-                    _raise_provider()
+                    raise_provider()
                 document = self._parse_token_document(response.headers.get("content-type", ""), body)
             return self._token_set(
                 document, fallback_scopes=fallback_scopes, fallback_refresh_token=fallback_refresh_token, now=now
@@ -739,7 +739,7 @@ class OAuthProviderClient:
         if callable(configured):
             resolved = configured()
             if resolved.__class__ is not SecretStr:
-                _raise_provider()
+                raise_provider()
             return resolved
         return cast("SecretStr", configured)
 
@@ -747,7 +747,7 @@ class OAuthProviderClient:
         try:
             return await pin_endpoint(endpoint, resolver=self._resolver)
         except EndpointPinError:
-            _raise_provider()
+            raise_provider()
 
     def _require_open(self) -> None:
         if self._closed:
@@ -771,7 +771,7 @@ class OAuthProviderClient:
                     raise ValueError
                 values[key] = value
             return values
-        return _raise_provider()
+        return raise_provider()
 
     @classmethod
     def _is_invalid_grant_response(cls, content_type: str, body: bytes) -> bool:
@@ -792,7 +792,7 @@ class OAuthProviderClient:
         access_token = self._required_text(document, "access_token")
         token_type = self._required_text(document, "token_type")
         if token_type.lower() != _BEARER_TOKEN_TYPE.lower():
-            _raise_provider()
+            raise_provider()
         expires_at = (
             now + timedelta(seconds=self._expires_seconds(document["expires_in"])) if "expires_in" in document else None
         )
@@ -800,7 +800,7 @@ class OAuthProviderClient:
             document.get("scope"), separator=self.config.response_scope_separator, fallback=fallback_scopes
         )
         if not self.config.required_scopes.issubset(scopes) or not scopes.issubset(self.config.allowed_scopes):
-            _raise_provider()
+            raise_provider()
         refresh_token = self._optional_secret(document, "refresh_token") or fallback_refresh_token
         id_token = self._optional_secret(document, "id_token")
         return ProviderTokenSet(
@@ -815,36 +815,36 @@ class OAuthProviderClient:
     @staticmethod
     def _required_text(document: Mapping[str, object], key: str) -> str:
         value = document.get(key)
-        if not _strict_text(value):
-            _raise_provider()
-        return cast("str", value)
+        if not strict_text(value):
+            raise_provider()
+        return value
 
     @staticmethod
     def _optional_secret(document: Mapping[str, object], key: str) -> SecretStr | None:
         value = document.get(key)
         if value is None:
             return None
-        if not _strict_text(value):
-            _raise_provider()
-        return SecretStr(cast("str", value))
+        if not strict_text(value):
+            raise_provider()
+        return SecretStr(value)
 
     @staticmethod
     def _expires_seconds(value: object) -> int:
-        if isinstance(value, str) and value.__class__ is str and value.isascii() and value.isdigit():
+        if exact_str(value) and value.isascii() and value.isdigit():
             value = int(value)
         if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= _MAXIMUM_EXPIRES_SECONDS:
-            _raise_provider()
+            raise_provider()
         return value
 
     @staticmethod
     def _response_scopes(value: object, *, separator: str, fallback: frozenset[str]) -> frozenset[str]:
         if value is None:
             return fallback
-        if not _strict_text(value):
-            _raise_provider()
-        parts = cast("str", value).split(separator)
+        if not strict_text(value):
+            raise_provider()
+        parts = value.split(separator)
         if any(not _valid_scope(part) for part in parts) or len(parts) != len(set(parts)):
-            _raise_provider()
+            raise_provider()
         return frozenset(parts)
 
 
@@ -946,12 +946,12 @@ class GitHubOAuthProvider:
             or transaction.expected_issuer != _GITHUB_ISSUER
             or not _GITHUB_REQUIRED_SCOPES.issubset(tokens.scopes)
         ):
-            _raise_provider()
+            raise_provider()
         profile, emails = await asyncio.gather(
             self._api_json("/user", tokens.access_token), self._api_json("/user/emails", tokens.access_token)
         )
         if not isinstance(profile, Mapping) or not isinstance(emails, list):
-            _raise_provider()
+            raise_provider()
         profile_document = cast("Mapping[str, object]", profile)
         user_id = profile_document.get("id")
         login = profile_document.get("login")
@@ -960,10 +960,10 @@ class GitHubOAuthProvider:
             not isinstance(user_id, int)
             or isinstance(user_id, bool)
             or user_id < 1
-            or not _strict_text(login)
-            or (name is not None and not _strict_text(name))
+            or not strict_text(login)
+            or (name is not None and not strict_text(name))
         ):
-            _raise_provider()
+            raise_provider()
         email = self._github_verified_email(cast("list[object]", emails))
         raw_claims = dict(profile_document)
         raw_claims["verified_email"] = email
@@ -971,7 +971,7 @@ class GitHubOAuthProvider:
             provider=self.name,
             issuer=_GITHUB_ISSUER,
             subject=str(user_id),
-            display_name=cast("str", name) if name is not None else cast("str", login),
+            display_name=name if name is not None else login,
             email=email,
             email_verified=email is not None,
             raw_claims=raw_claims,
@@ -1005,7 +1005,7 @@ class GitHubOAuthProvider:
         if self.oauth.closed:
             raise OAuthProviderError(closed=True)
         if token.__class__ is not SecretStr or token_type_hint not in {None, "access_token"}:
-            _raise_provider()
+            raise_provider()
         secret = cast("SecretStr", self.oauth.config.client_secret)
         try:
             async with self.oauth.stream_pinned(
@@ -1038,7 +1038,7 @@ class GitHubOAuthProvider:
                     self._raise_github_response(response)
                 body = await _read_bounded(response, self.oauth.policy.maximum_response_bytes)
                 if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
-                    _raise_provider()
+                    raise_provider()
             value = json.loads(body, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
             validate_depth(value, maximum=_MAXIMUM_JSON_DEPTH)
         except OAuthProviderError:
@@ -1052,17 +1052,17 @@ class GitHubOAuthProvider:
         verified: list[tuple[bool, str]] = []
         for value in values:
             if not isinstance(value, Mapping):
-                _raise_provider()
+                raise_provider()
             record = cast("Mapping[str, object]", value)
             email = record.get("email")
             is_verified = record.get("verified")
             is_primary = record.get("primary")
-            if not _strict_text(email):
-                _raise_provider()
+            if not strict_text(email):
+                raise_provider()
             verified_value = cls._exact_bool(is_verified)
             primary_value = cls._exact_bool(is_primary)
             if verified_value:
-                verified.append((primary_value, cast("str", email)))
+                verified.append((primary_value, email))
         if not verified:
             return None
         verified.sort(key=lambda candidate: not candidate[0])
@@ -1070,8 +1070,8 @@ class GitHubOAuthProvider:
 
     @staticmethod
     def _exact_bool(value: object) -> bool:
-        if not isinstance(value, bool) or value.__class__ is not bool:
-            _raise_provider()
+        if not exact_bool(value):
+            raise_provider()
         return value
 
     @staticmethod
@@ -1088,43 +1088,35 @@ class GitHubOAuthProvider:
 
 async def _read_bounded(response: httpx2.Response, maximum: int) -> bytes:
     if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-        _raise_provider()
+        raise_provider()
     content_length = response.headers.get("content-length")
     if content_length is not None:
         try:
             if int(content_length) > maximum:
-                _raise_provider()
+                raise_provider()
         except ValueError:
             raise OAuthProviderError from None
     body = bytearray()
     async for chunk in response.aiter_bytes():
         if len(chunk) > maximum - len(body):
-            _raise_provider()
+            raise_provider()
         body.extend(chunk)
     return bytes(body)
 
 
 def _response_time(value: datetime | None) -> datetime:
     now = value or datetime.now(timezone.utc)
-    if not _aware_time(now):
-        _raise_provider()
+    if not is_aware_datetime(now):
+        raise_provider()
     return now
 
 
 def _valid_scope(value: object) -> bool:
-    return _strict_text(value) and all(
+    return strict_text(value) and all(
         _SCOPE_ASCII_MINIMUM <= ord(character) <= _SCOPE_ASCII_MAXIMUM and character not in {'"', "\\"}
-        for character in cast("str", value)
+        for character in value
     )
 
 
-def _strict_text(value: object) -> bool:
-    return isinstance(value, str) and value.__class__ is str and bool(value.strip())
-
-
-def _aware_time(value: object) -> bool:
-    return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
-
-
-def _raise_provider() -> NoReturn:
+def raise_provider() -> NoReturn:
     raise OAuthProviderError

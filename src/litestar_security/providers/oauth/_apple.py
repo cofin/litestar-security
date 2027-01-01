@@ -11,7 +11,7 @@ from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
 from inspect import iscoroutinefunction
-from typing import ClassVar, NoReturn, cast
+from typing import ClassVar, cast
 
 import httpx2
 import jwt
@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.exceptions import PyJWTError
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, exact_bool, exact_bytes, exact_int, exact_str, is_aware_datetime
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
 from litestar_security.config import WorkerLimits
 from litestar_security.providers._internal import (
@@ -54,6 +54,7 @@ from litestar_security.providers.oauth._provider import (
     OAuthResponseMode,
     ProviderIdentity,
     ProviderTokenSet,
+    raise_provider,
 )
 from litestar_security.providers.oauth._transactions import (
     OAuthTransaction,
@@ -241,14 +242,14 @@ class AppleClientSecretSigner:
     @staticmethod
     def _normalize_key_bytes(value: bytes | str) -> bytes:
         raw = cast("object", value)
-        if isinstance(raw, str) and raw.__class__ is str:
+        if exact_str(raw):
             if not raw.strip():
                 raise_config("Apple .p8 private key must not be empty")
             try:
                 return raw.encode("ascii")
             except UnicodeEncodeError:
                 raise_config("Apple .p8 private key must be ASCII PEM")
-        if isinstance(raw, bytes) and raw.__class__ is bytes:
+        if exact_bytes(raw):
             if not raw.strip():
                 raise_config("Apple .p8 private key must not be empty")
             return raw
@@ -410,7 +411,7 @@ class AppleNativeExchangeOutcome:
         if (
             self.identity.__class__ is not ProviderIdentity
             or not _strict_identifier_text(self.audience)
-            or not _aware_time(self.authenticated_at)
+            or not is_aware_datetime(self.authenticated_at)
             or (self.tokens is not None and self.tokens.__class__ is not ProviderTokenSet)
         ):
             message = "Apple native exchange outcome is invalid"
@@ -459,12 +460,12 @@ class AppleServerNotification:
         if (
             self.event_type.__class__ is not AppleServerNotificationEventType
             or not _strict_identifier_text(self.subject)
-            or not _aware_time(self.event_time)
+            or not is_aware_datetime(self.event_time)
             or not _strict_identifier_text(self.token_id)
             or not _strict_identifier_text(self.issuer)
             or not self.audiences
-            or not _aware_time(self.issued_at)
-            or (self.expires_at is not None and not _aware_time(self.expires_at))
+            or not is_aware_datetime(self.issued_at)
+            or (self.expires_at is not None and not is_aware_datetime(self.expires_at))
             or (self.email is not None and not _valid_email_text(self.email))
             or (self.is_private_email is not None and self.is_private_email.__class__ is not bool)
             or not isinstance(cast("object", self.raw_event), Mapping)
@@ -857,7 +858,7 @@ class AppleOAuthProvider:
             or transaction.expected_issuer != APPLE_ISSUER
             or transaction.nonce is None
         ):
-            _raise_provider()
+            raise_provider()
         parsed_user = self._coerce_user_profile(user)
         verification_time = _verification_time(now)
         claims = await self._verify_id_token(
@@ -952,7 +953,7 @@ class AppleOAuthProvider:
         claims = await self._verify_id_token(token_text, audiences=accepted_audiences, now=verification_time)
         matched_audiences = claims.audiences.intersection(accepted_audiences)
         if len(matched_audiences) != 1:
-            _raise_provider()
+            raise_provider()
         matched_audience = next(iter(matched_audiences))
         self._validate_authorized_party(
             claims.raw.get("azp"), audiences=claims.audiences, accepted=frozenset({matched_audience})
@@ -977,7 +978,7 @@ class AppleOAuthProvider:
                     tokens.id_token.get_secret_value(), audiences=frozenset({matched_audience}), now=verification_time
                 )
                 if exchanged_claims.subject != claims.subject or matched_audience not in exchanged_claims.audiences:
-                    _raise_provider()
+                    raise_provider()
 
         identity = self._build_identity(claims, user=parsed_user)
         return AppleNativeExchangeOutcome(
@@ -1015,17 +1016,17 @@ class AppleOAuthProvider:
 
     def _require_oauth(self) -> OAuthProviderClient:
         if self.oauth is None:
-            _raise_provider()
+            raise_provider()
         return self.oauth
 
     async def _verify_id_token(self, token: str, *, audiences: frozenset[str], now: datetime) -> JWTClaims:
         if self._verifier is not None:
             outcome = await self._verifier.verify(token, now=now)
             if not isinstance(outcome, Authenticated):
-                _raise_provider()
+                raise_provider()
             claims = outcome.claims
             if claims.issuer != APPLE_ISSUER or claims.subject is None or not claims.audiences.intersection(audiences):
-                _raise_provider()
+                raise_provider()
             return claims
         verified = await _verify_apple_jws(
             token,
@@ -1037,10 +1038,10 @@ class AppleOAuthProvider:
             maximum_token_bytes=_MAXIMUM_TOKEN_BYTES,
         )
         if isinstance(verified, (InvalidCredentials, VerificationUnavailable)):
-            _raise_provider()
+            raise_provider()
         claims_outcome = normalize_claims(verified, self._validation_config, now=now, audiences=audiences)
         if isinstance(claims_outcome, InvalidCredentials) or claims_outcome.subject is None:
-            _raise_provider()
+            raise_provider()
         return claims_outcome
 
     def _build_identity(self, claims: JWTClaims, *, user: AppleUserProfile | None) -> ProviderIdentity:
@@ -1050,19 +1051,19 @@ class AppleOAuthProvider:
             email_verified = _parse_apple_bool(raw.get("email_verified"), default=False)
             private_claim = _parse_apple_optional_bool(raw.get("is_private_email"))
         except ValueError:
-            _raise_provider()
+            raise_provider()
         if email_verified and email is None:
-            _raise_provider()
+            raise_provider()
         private_relay = is_private_relay_email(email)
         is_private_email = bool(private_claim) or private_relay
         nonce_supported = raw.get("nonce_supported")
         if nonce_supported is not None and nonce_supported.__class__ is not bool:
-            _raise_provider()
+            raise_provider()
         real_user_status = raw.get("real_user_status")
         if real_user_status is not None and (
             real_user_status.__class__ is not int or real_user_status not in _REAL_USER_STATUSES
         ):
-            _raise_provider()
+            raise_provider()
         acr = _optional_strict_text(raw.get("acr"))
         amr = _authentication_methods(raw.get("amr"))
         authenticated_at = _authentication_time(raw.get("auth_time"))
@@ -1102,7 +1103,7 @@ class AppleOAuthProvider:
         if audiences is None:
             return allowed
         if audiences.__class__ is not frozenset or not audiences or not audiences.issubset(allowed):
-            _raise_provider()
+            raise_provider()
         return audiences
 
     def _resolve_secret_for_audience(self, audience: str, *, now: datetime) -> SecretStr:
@@ -1128,7 +1129,7 @@ class AppleOAuthProvider:
             if callable(source):
                 resolved = source()
                 if resolved.__class__ is not SecretStr:
-                    _raise_provider()
+                    raise_provider()
                 return resolved
         except OAuthProviderError:
             raise
@@ -1159,7 +1160,7 @@ class AppleOAuthProvider:
     @staticmethod
     def _resolve_expected_nonce(*, nonce: SecretStr | str | None, raw_nonce: SecretStr | str | None) -> str | None:
         if nonce is not None and raw_nonce is not None:
-            _raise_provider()
+            raise_provider()
         if raw_nonce is not None:
             raw_text = _unwrap_non_empty_secret(raw_nonce)
             return sha256(raw_text.encode("utf-8")).hexdigest()
@@ -1170,33 +1171,33 @@ class AppleOAuthProvider:
     @staticmethod
     def _validate_authorized_party(value: object, *, audiences: frozenset[str], accepted: frozenset[str]) -> None:
         if len(audiences) > 1 and (not isinstance(value, str) or value not in accepted):
-            _raise_provider()
+            raise_provider()
         if value is not None and (not isinstance(value, str) or value not in accepted):
-            _raise_provider()
+            raise_provider()
 
     @staticmethod
     def _validate_nonce(value: object, expected: str) -> None:
         if not _strict_identifier_text(value):
-            _raise_provider()
+            raise_provider()
         actual_digest = sha256(cast("str", value).encode("utf-8")).digest()
         expected_digest = sha256(expected.encode("utf-8")).digest()
         if not compare_digest(actual_digest, expected_digest):
-            _raise_provider()
+            raise_provider()
 
     @staticmethod
     def _validate_code_hash(value: object, code: str) -> None:
         if value is None:
             return
-        if not isinstance(value, str) or value.__class__ is not str or not value:
-            _raise_provider()
+        if not exact_str(value) or not value:
+            raise_provider()
         try:
             code_bytes = code.encode("ascii")
             presented_bytes = value.encode("ascii")
         except UnicodeEncodeError:
-            _raise_provider()
+            raise_provider()
         expected = urlsafe_b64encode(sha256(code_bytes).digest()[:16]).rstrip(b"=")
         if not compare_digest(presented_bytes, expected):
-            _raise_provider()
+            raise_provider()
 
     @staticmethod
     def _validate_custom_verifier(verifier: object, accepted_audiences: frozenset[str]) -> None:
@@ -1314,7 +1315,7 @@ async def _verify_apple_jws(  # noqa: PLR0913 - explicit JWKS and worker verific
 
 def _load_apple_user_document(payload: str | Mapping[str, object]) -> Mapping[str, object]:
     raw_payload = cast("object", payload)
-    if isinstance(raw_payload, str) and raw_payload.__class__ is str:
+    if exact_str(raw_payload):
         if not raw_payload.strip():
             message = "Apple user payload must not be blank"
             raise ValueError(message)
@@ -1365,7 +1366,7 @@ def _validate_apple_header(header: Mapping[str, JSONValue]) -> str | InvalidCred
 
 def _normalize_audiences_config(value: frozenset[str] | str, *, subject: str) -> frozenset[str]:
     raw = cast("object", value)
-    if isinstance(raw, str) and raw.__class__ is str:
+    if exact_str(raw):
         if not _strict_identifier_text(raw):
             raise_config(f"{subject} audiences must not be blank")
         return frozenset({raw})
@@ -1385,9 +1386,9 @@ def _parse_apple_bool(value: object, *, default: bool) -> bool:
 def _parse_apple_optional_bool(value: object) -> bool | None:
     if value is None:
         return None
-    if isinstance(value, bool) and value.__class__ is bool:
+    if exact_bool(value):
         return value
-    if isinstance(value, str) and value.__class__ is str:
+    if exact_str(value):
         if value == "true":
             return True
         if value == "false":
@@ -1399,7 +1400,7 @@ def _parse_apple_optional_bool(value: object) -> bool | None:
 def _normalize_optional_name(value: object) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or value.__class__ is not str:
+    if not exact_str(value):
         message = "Apple user name part must be a string"
         raise ValueError(message)
     cleaned = value.strip()
@@ -1414,7 +1415,7 @@ def _normalize_optional_name(value: object) -> str | None:
 def _normalize_optional_email(value: object) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or value.__class__ is not str:
+    if not exact_str(value):
         message = "Apple email must be a string"
         raise ValueError(message)
     cleaned = value.strip()
@@ -1448,7 +1449,7 @@ def _valid_email_text(value: str) -> bool:
 
 
 def _parse_unix_seconds(value: object) -> datetime | None:
-    if not isinstance(value, int) or value.__class__ is not int:
+    if not exact_int(value):
         return None
     if not 0 <= value <= _MAXIMUM_TIMESTAMP:
         return None
@@ -1459,7 +1460,7 @@ def _parse_unix_seconds(value: object) -> datetime | None:
 
 
 def _parse_event_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, int) or value.__class__ is not int:
+    if not exact_int(value):
         return None
     if 0 <= value <= _MAXIMUM_TIMESTAMP:
         return _parse_unix_seconds(value)
@@ -1473,7 +1474,7 @@ def _parse_event_timestamp(value: object) -> datetime | None:
 
 def _optional_aware_now(value: datetime | None) -> datetime | None:
     now = datetime.now(timezone.utc) if value is None else value
-    if not _aware_time(now):
+    if not is_aware_datetime(now):
         return None
     return now.astimezone(timezone.utc)
 
@@ -1481,7 +1482,7 @@ def _optional_aware_now(value: datetime | None) -> datetime | None:
 def _verification_time(value: datetime | None) -> datetime:
     resolved = _optional_aware_now(value)
     if resolved is None:
-        _raise_provider()
+        raise_provider()
     return resolved
 
 
@@ -1510,7 +1511,7 @@ def _optional_strict_text(value: object) -> str | None:
     if value is None:
         return None
     if not _strict_identifier_text(value):
-        _raise_provider()
+        raise_provider()
     return cast("str", value)
 
 
@@ -1518,12 +1519,12 @@ def _authentication_methods(value: object) -> tuple[str, ...]:
     if value is None:
         return ()
     if not isinstance(value, (list, tuple)):
-        _raise_provider()
+        raise_provider()
     methods = cast("list[object] | tuple[object, ...]", value)
     if any(not _strict_identifier_text(method) for method in methods) or len(methods) != len(
         set(cast("list[str] | tuple[str, ...]", methods))
     ):
-        _raise_provider()
+        raise_provider()
     return tuple(cast("list[str] | tuple[str, ...]", methods))
 
 
@@ -1532,12 +1533,8 @@ def _authentication_time(value: object) -> datetime | None:
         return None
     parsed = _parse_unix_seconds(value)
     if parsed is None:
-        _raise_provider()
+        raise_provider()
     return parsed
-
-
-def _aware_time(value: object) -> bool:
-    return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
 
 
 def _freeze_mapping(value: Mapping[str, object]) -> Mapping[str, object]:
@@ -1552,7 +1549,3 @@ def _freeze_value(value: object) -> object:
         items = cast("list[object] | tuple[object, ...]", value)
         return tuple(_freeze_value(item) for item in items)
     return value
-
-
-def _raise_provider() -> NoReturn:
-    raise OAuthProviderError

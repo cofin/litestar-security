@@ -20,7 +20,12 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
-dependencies = ["httpx2>=2.14.0", "litestar>=2.24.0", "PyJWT[crypto]>=2.13"]
+dependencies = [
+  "httpx2>=2.14.0",
+  "litestar>=2.25.0",
+  "PyJWT[crypto]>=2.13",
+  "typing-extensions>=4.12",
+]
 description = "Authentication and authorization for Litestar applications"
 keywords = [
   "api-keys",
@@ -42,6 +47,7 @@ version = "0.13.0"
 
 [project.optional-dependencies]
 argon2 = ["argon2-cffi>=25.1"]
+cli = ["click"]
 mfa = ["PyOTP>=2.10"]
 oauth = []
 passkeys = ["webauthn>=3"]
@@ -137,7 +143,7 @@ tests = ["coverage[toml]", "pytest", "pytest-cov", "pytest-xdist"]
 # Testing #
 ###########
 [tool.pytest.ini_options]
-addopts = ["-ra", "--strict-config", "--strict-markers", "--benchmark-disable", "-m", "not performance", "-n", "auto"]
+addopts = ["-ra", "--strict-config", "--strict-markers", "--benchmark-disable", "-m", "not performance"]
 # Every coroutine test in this suite runs on anyio, against the single backend
 # the session-scoped anyio_backend fixture pins. Auto mode makes that the
 # default so a new async test cannot be silently skipped for want of a marker.

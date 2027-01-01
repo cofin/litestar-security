@@ -3,6 +3,7 @@
 Acts as the sole package-internal consumer of the closed authentication policy AST.
 """
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from inspect import iscoroutine
@@ -10,22 +11,27 @@ from itertools import combinations, product
 from math import comb
 from re import Pattern
 from re import compile as recompile
-from typing import Generic, NoReturn, TypeVar, cast
-from warnings import catch_warnings, simplefilter, warn
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar, cast
+from warnings import warn
 
 from litestar import Response
-from litestar._openapi.plugin import OpenAPIPlugin
-from litestar.exceptions import ImproperlyConfiguredException, LitestarDeprecationWarning, LitestarWarning
+from litestar.exceptions import ImproperlyConfiguredException, LitestarWarning
 from litestar.handlers.base import BaseRouteHandler
 from litestar.handlers.http_handlers import HTTPRouteHandler
-from litestar.middleware._utils import build_exclude_path_pattern  # pyright: ignore[reportUnknownVariableType] - Litestar returns an unparameterized re.Pattern
 from litestar.openapi.config import OpenAPIConfig
-from litestar.openapi.controller import OpenAPIController
-from litestar.openapi.plugins import OpenAPIRenderPlugin
 from litestar.openapi.spec import Components, Reference, SecurityRequirement, SecurityScheme, Tag
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
-from litestar.types import Empty
 
+from litestar_security._compat import (
+    handler_ownership_layers,
+    layer_attr,
+    openapi_handler_modules,
+    prepare_route_entry,
+    replace_openapi_config,
+    resolve_response_class,
+    resolve_security,
+    route_scope_type,
+)
 from litestar_security._docs import converted_denial, describes_raised_denial, restated_denial
 from litestar_security._internal import (
     CSRF_INTERNAL_EXCLUDE_KEY,
@@ -54,36 +60,51 @@ from litestar_security.authentication import (
 from litestar_security.config import ExternalCSRF, RaisedErrorSchema
 from litestar_security.websocket import WebSocketSecurityConfig
 
+if TYPE_CHECKING:
+    from litestar.config.app import AppConfig
+
 __all__ = ()
 
 UserT = TypeVar("UserT")
-_OPENAPI_SECURITY_OPT_KEY = "litestar_security_openapi_security"
+OPENAPI_SECURITY_OPT_KEY = "litestar_security_openapi_security"
 _CSRF_COVERAGE_OPT_KEY = "litestar_security_csrf"
-_OPENAPI_HANDLER_MODULES = frozenset({
-    OpenAPIPlugin.__module__,
-    OpenAPIController.__module__,
-    OpenAPIRenderPlugin.__module__,
-})
-"""Modules that define Litestar's own OpenAPI schema and documentation handlers.
-
-`OpenAPIPlugin.__module__` covers the render-plugin router Litestar builds
-internally, `OpenAPIController.__module__` the deprecated controller, and
-`OpenAPIRenderPlugin.__module__` the handlers render plugins contribute
-directly. The modules are read from the classes rather than spelled as string
-literals so that a Litestar reorganization fails at import instead of silently
-reclassifying schema routes.
-"""
+_PREPARED_OPT_KEY = "litestar_security_prepared"
+_OPENAPI_HANDLER_MODULES = openapi_handler_modules()
 _RESERVED_OPT_KEYS = frozenset({
     AUTH_POLICY_OPT_KEY,
     CSRF_REQUIRED_OPT_KEY,
     CSRF_INTERNAL_EXCLUDE_KEY,
     _CSRF_COVERAGE_OPT_KEY,
-    _OPENAPI_SECURITY_OPT_KEY,
+    OPENAPI_SECURITY_OPT_KEY,
+    _PREPARED_OPT_KEY,
     GENERATED_ROUTE_OPT_KEY,
     RUNTIME_PLAN_OPT_KEY,
 })
 _EXCLUDE_FROM_AUTH_OPT_KEY = "exclude_from_auth"
 _MISSING = object()
+_GREEDY_EXCLUDE_PROBE = "/982c7064-6ac7-44b7-9be5-07a2ff6d8a92"
+
+
+def _compile_exclude_pattern(exclude_patterns: Sequence[str] | str | None) -> Pattern[str] | None:
+    """Compile configured route exclusion patterns into one combined regex."""
+    if exclude_patterns is None:
+        return None
+    expression = exclude_patterns if isinstance(exclude_patterns, str) else "|".join(exclude_patterns)
+    try:
+        pattern = recompile(expression)
+    except re.error as exc:
+        message = (
+            "Unable to compile exclude patterns for security policy. "
+            "Please make sure you passed a valid regular expression."
+        )
+        raise ImproperlyConfiguredException(detail=message) from exc
+    if pattern.match("/") and pattern.match(_GREEDY_EXCLUDE_PROBE):
+        message = (
+            f"Security exclude pattern {pattern.pattern!r} greedily matches all paths including '/' and random paths; "
+            "anchor patterns explicitly if you did not intend to exclude the entire application."
+        )
+        warn(message, category=LitestarWarning, stacklevel=2)
+    return pattern
 
 
 @dataclass(slots=True)
@@ -298,9 +319,7 @@ def prepare_openapi_config(config: OpenAPIConfig, schemes: OpenAPISchemeSet) -> 
             contribution.pop(name)
     if not contribution:
         return config
-    with catch_warnings():
-        simplefilter("ignore", LitestarDeprecationWarning)
-        return replace(config, components=[*components, Components(security_schemes=contribution)])
+    return replace_openapi_config(config, components=[*components, Components(security_schemes=contribution)])
 
 
 def merge_openapi_tags(config: OpenAPIConfig, tags: Sequence[Tag]) -> OpenAPIConfig:
@@ -314,9 +333,7 @@ def merge_openapi_tags(config: OpenAPIConfig, tags: Sequence[Tag]) -> OpenAPICon
     contribution = [tag for tag in tags if tag.name not in declared]
     if not contribution:
         return config
-    with catch_warnings():
-        simplefilter("ignore", LitestarDeprecationWarning)
-        return replace(config, tags=[*(config.tags or ()), *contribution])
+    return replace_openapi_config(config, tags=[*(config.tags or ()), *contribution])
 
 
 @dataclass(slots=True)
@@ -335,26 +352,27 @@ class RouteCompiler(Generic[UserT]):
     converts_to_problem_details: bool = False
     raised_error_schema: RaisedErrorSchema | None = None
     schemes: OpenAPISchemeSet | None = field(default=None, repr=False)
+    route_config_type: type[Any] | None = field(default=None, repr=False)
     _policy_compiler: PolicyCompiler[UserT] = field(init=False, repr=False)
     _exclude_pattern: Pattern[str] | None = field(init=False, repr=False)
     _reported_exclusions: tuple[tuple[str, Pattern[str]], ...] = field(init=False, repr=False)
     _matched_exclusions: set[str] = field(init=False, repr=False, default_factory=set[str])
     _reported_response_classes: set[type] = field(init=False, repr=False, default_factory=set[type])
+    _plans: dict[BaseRouteHandler, SecurityRuntimePlan] = field(
+        init=False, repr=False, default_factory=dict[BaseRouteHandler, SecurityRuntimePlan]
+    )
+    _openapi_router_opt: Mapping[str, object] | None = field(init=False, default=None, repr=False)
+    _openapi_router_config: Any = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
-        """Create the policy compiler, exclusion patterns, and OpenAPI scheme set.
-
-        ``build_exclude_path_pattern`` joins configured exclusion patterns into one
-        combined expression, so each source pattern is also compiled individually
-        solely to report unmatched exclusion patterns accurately.
-        """
+        """Create the policy compiler, exclusion patterns, and OpenAPI scheme set."""
         if self.csrf_exclude_key in _RESERVED_OPT_KEYS:
             message = "Native CSRF exclusion opt key collides with reserved Litestar Security metadata"
             raise ImproperlyConfiguredException(detail=message)
         if self.exclude_opt_key in _RESERVED_OPT_KEYS:
             message = "Route exclusion opt key collides with reserved Litestar Security metadata"
             raise ImproperlyConfiguredException(detail=message)
-        self._exclude_pattern = build_exclude_path_pattern(exclude=self.exclude, middleware_cls=type(self))
+        self._exclude_pattern = _compile_exclude_pattern(self.exclude)
         sources = (self.exclude,) if isinstance(self.exclude, str) else tuple(self.exclude or ())
         self._reported_exclusions = tuple((source, recompile(source)) for source in sources)
         self._policy_compiler = PolicyCompiler(self.registry, max_openapi_combinations=self.max_openapi_combinations)
@@ -363,11 +381,57 @@ class RouteCompiler(Generic[UserT]):
         elif self.schemes is None:
             self.schemes = OpenAPISchemeSet.from_registry(cast("AuthenticationRegistry[object]", self.registry))
 
+    def plan_for(self, route_handler: object) -> SecurityRuntimePlan | None:
+        """Return the compiled runtime plan recorded for one registered handler."""
+        if isinstance(route_handler, BaseRouteHandler):
+            return self._plans.get(route_handler)
+        return None
+
+    def prepare_app_config(self, app_config: "AppConfig") -> dict[int, object]:
+        """Compile unmerged route trees before registration without mutating shared handlers.
+
+        All handler-level metadata required before Litestar builds routes
+        (restated generated error responses, native CSRF exclusions, projected
+        OpenAPI security requirements, and layer-resolved runtime plans) is
+        attached to cloned handlers here so ``receive_route`` never mutates
+        registered handlers.
+
+        Returns:
+            Mapping from original entry ``id`` to prepared entry whenever an
+            entry was cloned.
+        """
+        openapi_config = app_config.openapi_config
+        openapi_router = getattr(openapi_config, "openapi_router", None) if openapi_config is not None else None
+        if openapi_router is not None:
+            router_opt = layer_attr(openapi_router, "opt")
+            self._openapi_router_opt = (
+                dict(cast("Mapping[str, object]", router_opt)) if isinstance(router_opt, Mapping) else None
+            )
+            self._openapi_router_config = self._layer_route_config(openapi_router)
+            prepared_router = prepare_route_entry(
+                openapi_router, prefix="", ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
+            )
+            if prepared_router is not openapi_router and openapi_config is not None:
+                app_config.openapi_config = replace_openapi_config(openapi_config, openapi_router=prepared_router)
+
+        replaced: dict[int, object] = {}
+        updated_entries: list[object] = []
+        for entry in app_config.route_handlers:
+            prepared_entry = prepare_route_entry(
+                entry, prefix="", ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
+            )
+            if prepared_entry is not entry:
+                replaced[id(entry)] = prepared_entry
+            updated_entries.append(prepared_entry)
+        if replaced:
+            app_config.route_handlers = cast("list[Any]", updated_entries)
+        return replaced
+
     def receive_route(self, route: BaseRoute) -> None:
-        """Compile and attach runtime plans for one registered native route.
+        """Record compiled runtime plans for one registered native route without mutating it.
 
         Args:
-            route: The route to compile.
+            route: The route to compile or verify.
 
         Raises:
             ImproperlyConfiguredException: If the route declares invalid policy
@@ -376,36 +440,13 @@ class RouteCompiler(Generic[UserT]):
         """
         if isinstance(route, HTTPRoute):
             for route_handler in route.route_handlers:
-                self._compile_http_handler(route, route_handler)
+                self._receive_http_handler(route, route_handler)
             return
         if isinstance(route, WebSocketRoute):
-            self._reject_csrf_metadata(route, route.route_handler)
-            policy = self._resolve_route_policy(route, route.route_handler)
-            if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
-                self._raise_route_error(
-                    route, route.route_handler, "Public CSRF cookie issuance is supported only on safe HTTP routes"
-                )
-            plan = self._compile_policy(route, route.route_handler, policy)
-            if not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins) and any(
-                self.registry.get_mechanism(name).session_capable for name in plan.participant_names or ()
-            ):
-                self._raise_route_error(
-                    route, route.route_handler, "Session-capable security requires a trusted WebSocket Origin"
-                )
-            self._attach_plan(route, route.route_handler, plan)
+            self._receive_non_http_handler(route, route.route_handler, is_websocket=True)
             return
         asgi_route = cast("ASGIRoute", route)
-        self._reject_csrf_metadata(asgi_route, asgi_route.route_handler)
-        policy = self._resolve_route_policy(asgi_route, asgi_route.route_handler)
-        if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
-            self._raise_route_error(
-                asgi_route,
-                asgi_route.route_handler,
-                "Public CSRF cookie issuance is supported only on safe HTTP routes",
-            )
-        self._attach_plan(
-            asgi_route, asgi_route.route_handler, self._compile_policy(asgi_route, asgi_route.route_handler, policy)
-        )
+        self._receive_non_http_handler(asgi_route, asgi_route.route_handler, is_websocket=False)
 
     def unmatched_exclusions(self) -> tuple[str, ...]:
         """Report configured exclusion patterns that no compiled route has matched.
@@ -416,30 +457,158 @@ class RouteCompiler(Generic[UserT]):
         """
         return tuple(source for source, _ in self._reported_exclusions if source not in self._matched_exclusions)
 
+    def _prepare_handler(
+        self, route_handler: BaseRouteHandler, path: str, scope_type: str, layers: tuple[object, ...]
+    ) -> dict[str, Any]:
+        if isinstance(route_handler, HTTPRouteHandler):
+            if is_generated_options_handler(route_handler.fn):
+                return {}
+            return self._prepare_http_handler(route_handler, path, scope_type, layers)
+        is_websocket = scope_type == "websocket"
+        self._reject_csrf_metadata(path, scope_type, route_handler, layers)
+        policy = self._resolve_route_policy(path, scope_type, route_handler, layers)
+        if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
+            self._raise_handler_error(
+                path, scope_type, route_handler, "Public CSRF cookie issuance is supported only on safe HTTP routes"
+            )
+        plan = self._compile_policy(path, scope_type, route_handler, policy)
+        if (
+            is_websocket
+            and not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins)
+            and any(self.registry.get_mechanism(name).session_capable for name in plan.participant_names or ())
+        ):
+            self._raise_handler_error(
+                path, scope_type, route_handler, "Session-capable security requires a trusted WebSocket Origin"
+            )
+        return self._prepared_opt_changes(route_handler, plan=plan)
+
+    def _prepare_http_handler(
+        self, route_handler: HTTPRouteHandler, path: str, scope_type: str, layers: tuple[object, ...]
+    ) -> dict[str, Any]:
+        changes: dict[str, Any] = {}
+        restated = self._restated_denial_responses(route_handler, layers)
+        if restated is not None:
+            changes["responses"] = restated
+        policy = self._resolve_route_policy(path, scope_type, route_handler, layers)
+        csrf_override = self._http_csrf_override(path, scope_type, route_handler, layers)
+        plan = self._compile_http_policy(path, scope_type, route_handler, policy, csrf_override=csrf_override)
+        plan, csrf_opt_updates = self._compute_csrf_enforcement(path, scope_type, route_handler, policy, plan)
+        opt_updates: dict[str, Any] = {**csrf_opt_updates}
+        if self.schemes is not None:
+            projection, canonical = self._compute_openapi_security(path, scope_type, route_handler, layers, plan)
+            if (
+                list(cast("Sequence[SecurityRequirement]", getattr(route_handler, "security", None) or ()))
+                != projection
+                or route_handler.opt.get(OPENAPI_SECURITY_OPT_KEY) != canonical
+            ):
+                changes["security"] = projection
+                opt_updates[OPENAPI_SECURITY_OPT_KEY] = canonical
+        changes.update(self._prepared_opt_changes(route_handler, plan=plan, extra_opt=opt_updates))
+        return changes
+
+    def _prepared_opt_changes(
+        self, route_handler: BaseRouteHandler, *, plan: SecurityRuntimePlan, extra_opt: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        current_opt = route_handler.opt
+        updates: dict[str, Any] = dict(extra_opt or ())
+        updates[RUNTIME_PLAN_OPT_KEY] = plan
+        updates[_PREPARED_OPT_KEY] = True
+        if all(key in current_opt and current_opt[key] == value for key, value in updates.items()):
+            return {}
+        return {"opt": {**current_opt, **updates}}
+
+    def _receive_http_handler(self, route: HTTPRoute, route_handler: HTTPRouteHandler) -> None:
+        self._report_customized_response_class(route, route_handler)
+        if self._record_prepared_plan(route, route_handler):
+            return
+        scope_type = route_scope_type(route)
+        layers = self._runtime_layers(route_handler)
+        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers)
+        csrf_override = (
+            False
+            if not isinstance(policy, ExcludePolicy) and is_generated_options_handler(route_handler.fn)
+            else self._http_csrf_override(route.path, scope_type, route_handler, layers)
+        )
+        plan = self._compile_http_policy(route.path, scope_type, route_handler, policy, csrf_override=csrf_override)
+        plan, _ = self._compute_csrf_enforcement(route.path, scope_type, route_handler, policy, plan)
+        if self.schemes is not None:
+            self._compute_openapi_security(route.path, scope_type, route_handler, layers, plan)
+        self._record_plan(route, route_handler, plan)
+
+    def _receive_non_http_handler(
+        self, route: BaseRoute, route_handler: BaseRouteHandler, *, is_websocket: bool
+    ) -> None:
+        if self._record_prepared_plan(route, route_handler):
+            return
+        scope_type = route_scope_type(route)
+        layers = self._runtime_layers(route_handler)
+        self._reject_csrf_metadata(route.path, scope_type, route_handler, layers)
+        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers)
+        if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
+            self._raise_handler_error(
+                route.path,
+                scope_type,
+                route_handler,
+                "Public CSRF cookie issuance is supported only on safe HTTP routes",
+            )
+        plan = self._compile_policy(route.path, scope_type, route_handler, policy)
+        if (
+            is_websocket
+            and not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins)
+            and any(self.registry.get_mechanism(name).session_capable for name in plan.participant_names or ())
+        ):
+            self._raise_handler_error(
+                route.path, scope_type, route_handler, "Session-capable security requires a trusted WebSocket Origin"
+            )
+        self._record_plan(route, route_handler, plan)
+
+    def _record_prepared_plan(self, route: BaseRoute, route_handler: BaseRouteHandler) -> bool:
+        if route_handler.opt.get(_PREPARED_OPT_KEY) is not True:
+            return False
+        scope_type = route_scope_type(route)
+        self._is_excluded(route.path)
+        prepared = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
+        if not isinstance(prepared, SecurityRuntimePlan):
+            self._raise_handler_error(
+                route.path, scope_type, route_handler, "Conflicting compiled security runtime plan"
+            )
+        if isinstance(route_handler, HTTPRouteHandler) and not (
+            prepared.bypass_authentication and prepared.csrf_required is not True
+        ):
+            desired_exclusion = not bool(prepared.csrf_required)
+            native_exclusion = desired_exclusion or prepared.csrf_header_exemption
+            self._validate_csrf_metadata(
+                route.path,
+                scope_type,
+                route_handler,
+                desired_exclusion=desired_exclusion,
+                native_exclusion=native_exclusion,
+            )
+        self._record_plan(route, route_handler, prepared)
+        return True
+
+    def _record_plan(self, route: BaseRoute, route_handler: BaseRouteHandler, plan: SecurityRuntimePlan) -> None:
+        scope_type = route_scope_type(route)
+        existing_in_map = self._plans.get(route_handler)
+        if existing_in_map is not None and existing_in_map != plan:
+            self._raise_handler_error(
+                route.path, scope_type, route_handler, "Conflicting compiled security runtime plan"
+            )
+        existing_in_opt = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
+        if existing_in_opt is not None and existing_in_opt != plan:
+            self._raise_handler_error(
+                route.path, scope_type, route_handler, "Conflicting compiled security runtime plan"
+            )
+        self._plans[route_handler] = existing_in_map if existing_in_map is not None else plan
+
+    def _runtime_layers(self, route_handler: BaseRouteHandler) -> tuple[object, ...] | None:
+        return handler_ownership_layers(route_handler)
+
     def _report_customized_response_class(self, route: HTTPRoute, route_handler: HTTPRouteHandler) -> None:
-        """Report once that a generated route no longer renders through Litestar's own response.
-
-        The documented response specifications describe what the generated
-        handlers return. A response class that reshapes the body - a
-        presentation plugin's, or an application's own - makes them describe
-        something the route no longer sends. Every generated handler resolves
-        the same application-level class, so the report is one per distinct
-        class rather than one per route.
-
-        This warns rather than raises: a customized response class is
-        legitimate, and refusing to run beside one would make this plugin
-        incompatible with presentation plugins for no security reason.
-
-        Args:
-            route: The route being compiled, named as the representative one.
-            route_handler: The handler whose resolved response class is read.
-        """
+        """Report once that a generated route no longer renders through Litestar's own response."""
         if not route_handler.opt.get(GENERATED_ROUTE_OPT_KEY) or is_generated_options_handler(route_handler.fn):
             return
-        resolved = cast(
-            "type[object]",
-            route_handler.resolve_response_class(),  # pyright: ignore[reportUnknownMemberType] - Litestar returns an unparameterized Response type
-        )
+        resolved = resolve_response_class(route_handler)
         if resolved is Response or resolved in self._reported_response_classes or self.raised_error_schema is not None:
             return
         self._reported_response_classes.add(resolved)
@@ -450,32 +619,24 @@ class RouteCompiler(Generic[UserT]):
         )
         warn(message, category=LitestarWarning, stacklevel=1)
 
-    def _restate_denials_as_problem_details(self, route_handler: HTTPRouteHandler) -> None:
-        """Restate a generated route's raised denials as the bodies the application converts them to.
-
-        The denial specifications are module-level, shared by every application
-        that installs this plugin, so whether problem details are in effect
-        cannot be decided where they are declared. It is decided here, per
-        application, against the copy of the handler this registration owns -
-        by assigning a new mapping rather than mutating the shared one.
-
-        Only a specification for a status the route *raises* is restated. A
-        status the handler returns is untouched: the second-factor challenge
-        and the conflict are return values, and no exception handling sees
-        them.
-
-        Args:
-            route_handler: The handler whose response specifications are restated.
-        """
-        if not route_handler.opt.get(GENERATED_ROUTE_OPT_KEY):
-            return
+    def _restated_denial_responses(
+        self, route_handler: HTTPRouteHandler, layers: tuple[object, ...]
+    ) -> dict[int, Any] | None:
+        """Build restated error responses for generated routes when problem details or custom schema applies."""
+        is_generated = any(
+            isinstance(layer_opt := layer_attr(layer, "opt"), Mapping)
+            and cast("Mapping[str, object]", layer_opt).get(GENERATED_ROUTE_OPT_KEY)
+            for layer in layers
+        )
+        if not is_generated:
+            return None
         declaration = self.raised_error_schema
         if declaration is None and not self.converts_to_problem_details:
-            return
+            return None
         responses = route_handler.responses
         if not responses or not any(describes_raised_denial(spec) for spec in responses.values()):
-            return
-        route_handler.responses = {
+            return None
+        return {
             status: (
                 restated_denial(declaration.schema, declaration.media_type, spec.description)
                 if declaration is not None and describes_raised_denial(spec)
@@ -486,36 +647,17 @@ class RouteCompiler(Generic[UserT]):
             for status, spec in responses.items()
         }
 
-    def _compile_http_handler(self, route: HTTPRoute, route_handler: HTTPRouteHandler) -> None:
-        self._report_customized_response_class(route, route_handler)
-        self._restate_denials_as_problem_details(route_handler)
-        policy = self._resolve_route_policy(route, route_handler)
-        csrf_override = (
-            False
-            if not isinstance(policy, ExcludePolicy) and is_generated_options_handler(route_handler.fn)
-            else self._http_csrf_override(route, route_handler)
-        )
-        plan = self._compile_http_policy(route, route_handler, policy, csrf_override=csrf_override)
-        plan = self._apply_csrf_enforcement(route, route_handler, policy, plan)
-        self._attach_plan(route, route_handler, plan)
-        if self.schemes is not None:
-            self._attach_openapi_security(route, route_handler, plan)
-
     def _compile_http_policy(
         self,
-        route: HTTPRoute,
+        path: str,
+        scope_type: str,
         route_handler: HTTPRouteHandler,
         policy: AuthenticationPolicy,
         *,
         csrf_override: bool | None,
     ) -> SecurityRuntimePlan:
-        """Compile an HTTP policy with derived or handler-overridden CSRF semantics.
-
-        Excluded routes are unowned by this plugin and derive no implicit CSRF
-        requirement from default session-capable mechanisms, preventing excluded
-        asset routes from forcing application-wide CSRF configuration.
-        """
-        base_plan = self._compile_policy(route, route_handler, policy)
+        """Compile an HTTP policy with derived or handler-overridden CSRF semantics."""
+        base_plan = self._compile_policy(path, scope_type, route_handler, policy)
         derived = not isinstance(policy, ExcludePolicy) and any(
             self.registry.get_mechanism(name).session_capable
             for name in self.registry.mechanism_names
@@ -524,11 +666,14 @@ class RouteCompiler(Generic[UserT]):
         effective = derived if csrf_override is None else csrf_override
         if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie and csrf_override is not False:
             if self.csrf_exclude_key is None or not route_handler.http_methods <= SAFE_HTTP_METHODS:
-                self._raise_route_error(
-                    route, route_handler, "Public CSRF cookie issuance requires native CSRF and a safe HTTP handler"
+                self._raise_handler_error(
+                    path,
+                    scope_type,
+                    route_handler,
+                    "Public CSRF cookie issuance requires native CSRF and a safe HTTP handler",
                 )
             effective = True
-        plan = self._compile_policy(route, route_handler, policy, csrf_required=effective)
+        plan = self._compile_policy(path, scope_type, route_handler, policy, csrf_required=effective)
         header_only_alternative = any(
             bool(alternative)
             and all(self.registry.get_mechanism(requirement.name).header_credential for requirement in alternative)
@@ -544,114 +689,126 @@ class RouteCompiler(Generic[UserT]):
             return replace(plan, csrf_header_exemption=True)
         return plan
 
-    def _apply_csrf_enforcement(
-        self, route: HTTPRoute, route_handler: HTTPRouteHandler, policy: AuthenticationPolicy, plan: SecurityRuntimePlan
-    ) -> SecurityRuntimePlan:
-        """Validate and attach native or external CSRF enforcement for an HTTP route.
-
-        Excluded routes without an explicit ``csrf_required=True`` override are left
-        untouched for Litestar's native CSRF middleware without writing exclusion
-        metadata. Public routes can opt in to native CSRF cookie issuance.
-        """
+    def _compute_csrf_enforcement(
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: HTTPRouteHandler,
+        policy: AuthenticationPolicy,
+        plan: SecurityRuntimePlan,
+    ) -> tuple[SecurityRuntimePlan, dict[str, Any]]:
+        """Validate CSRF coverage and return the compiled plan plus any native exclusion opt updates."""
         native = self.csrf_exclude_key is not None
         if isinstance(policy, ExcludePolicy) and plan.csrf_required is not True:
-            return plan
+            return plan, {}
         desired_exclusion = not bool(plan.csrf_required)
         native_exclusion = desired_exclusion or plan.csrf_header_exemption
         self._validate_csrf_metadata(
-            route, route_handler, desired_exclusion=desired_exclusion, native_exclusion=native_exclusion
+            path, scope_type, route_handler, desired_exclusion=desired_exclusion, native_exclusion=native_exclusion
         )
-        enforcement = self._resolve_csrf_enforcement(route, route_handler, plan, native=native)
+        enforcement = self._resolve_csrf_enforcement(path, scope_type, route_handler, plan, native=native)
         compiled = replace(plan, csrf_enforcement=enforcement)
         existing_plan = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
         if existing_plan == compiled:
-            return cast("SecurityRuntimePlan", existing_plan)
+            return cast("SecurityRuntimePlan", existing_plan), {}
         if enforcement not in {None, "native"}:
-            self._validate_external_csrf(route, route_handler, policy)
+            self._validate_external_csrf(path, scope_type, route_handler, policy)
+        opt_updates: dict[str, Any] = {}
         if native:
             if native_exclusion:
-                route_handler.opt[cast("str", self.csrf_exclude_key)] = True
-            route_handler.opt[_CSRF_COVERAGE_OPT_KEY] = desired_exclusion
-        return compiled
+                opt_updates[cast("str", self.csrf_exclude_key)] = True
+            opt_updates[_CSRF_COVERAGE_OPT_KEY] = desired_exclusion
+        return compiled, opt_updates
 
     def _validate_csrf_metadata(
-        self, route: HTTPRoute, route_handler: HTTPRouteHandler, *, desired_exclusion: bool, native_exclusion: bool
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: HTTPRouteHandler,
+        *,
+        desired_exclusion: bool,
+        native_exclusion: bool,
     ) -> None:
         if CSRF_INTERNAL_EXCLUDE_KEY in route_handler.opt:
-            self._raise_route_error(route, route_handler, "Internal CSRF exclusion metadata is reserved")
+            self._raise_handler_error(path, scope_type, route_handler, "Internal CSRF exclusion metadata is reserved")
         marker = route_handler.opt.get(_CSRF_COVERAGE_OPT_KEY)
         existing = (
             route_handler.opt.get(self.csrf_exclude_key, _MISSING) if self.csrf_exclude_key is not None else _MISSING
         )
         if marker is None and existing is not _MISSING:
             if existing is not True:
-                self._raise_route_error(route, route_handler, "Native CSRF exclusions must be exactly True")
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "Native CSRF exclusions must be exactly True"
+                )
             if not desired_exclusion:
-                self._raise_route_error(route, route_handler, "Session-capable routes cannot exclude native CSRF")
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "Session-capable routes cannot exclude native CSRF"
+                )
         elif marker is not None and (
             marker != desired_exclusion
             or (native_exclusion and existing is not True)
             or (not native_exclusion and existing is not _MISSING)
         ):
-            self._raise_route_error(route, route_handler, "Conflicting compiled native CSRF coverage")
+            self._raise_handler_error(path, scope_type, route_handler, "Conflicting compiled native CSRF coverage")
 
     def _resolve_csrf_enforcement(
-        self, route: HTTPRoute, route_handler: HTTPRouteHandler, plan: SecurityRuntimePlan, *, native: bool
+        self, path: str, scope_type: str, route_handler: HTTPRouteHandler, plan: SecurityRuntimePlan, *, native: bool
     ) -> str | None:
         if plan.csrf_required:
             if native:
                 return "native"
             if self.external_csrf is not None:
                 return self.external_csrf.name
-            self._raise_route_error(route, route_handler, "Route requires native CSRF or a named ExternalCSRF")
+            self._raise_handler_error(
+                path, scope_type, route_handler, "Route requires native CSRF or a named ExternalCSRF"
+            )
         return None
 
     def _validate_external_csrf(
-        self, route: HTTPRoute, route_handler: HTTPRouteHandler, policy: AuthenticationPolicy
+        self, path: str, scope_type: str, route_handler: HTTPRouteHandler, policy: AuthenticationPolicy
     ) -> None:
         external = cast("ExternalCSRF", self.external_csrf)
         for method in sorted(route_handler.http_methods):
-            result = cast("object", external.validate(route.path, method, policy))
+            result = cast("object", external.validate(path, method, policy))
             if iscoroutine(result):
                 result.close()
             if result is not True:
-                self._raise_route_error(
-                    route, route_handler, f"External CSRF integration {external.name} rejected coverage for {method}"
+                self._raise_handler_error(
+                    path,
+                    scope_type,
+                    route_handler,
+                    f"External CSRF integration {external.name} rejected coverage for {method}",
                 )
 
-    def _resolve_route_policy(self, route: BaseRoute, route_handler: BaseRouteHandler) -> AuthenticationPolicy:
-        """Resolve the effective route policy across path exclusions, framework routes, and defaults.
-
-        A route that declares an explicit authentication policy while matching a path
-        exclusion pattern states contradictory intentions and fails startup rather than
-        silently preferring one rule over the other.
-        """
-        resolved_policy = self._resolve_effective_policy(route, route_handler)
-        if self._is_excluded(route):
+    def _resolve_route_policy(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...] | None
+    ) -> AuthenticationPolicy:
+        """Resolve the effective route policy across path exclusions, framework routes, and defaults."""
+        resolved_policy = self._resolve_effective_policy(path, scope_type, route_handler, layers)
+        if self._is_excluded(path):
             if resolved_policy is not None and not isinstance(resolved_policy, ExcludePolicy):
-                self._raise_route_error(
-                    route, route_handler, "Route declares auth but matches a security exclusion pattern"
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "Route declares auth but matches a security exclusion pattern"
                 )
             return exclude()
         if is_generated_options_handler(route_handler.fn):
             return public()
         if isinstance(route_handler, HTTPRouteHandler) and self._is_openapi_handler(route_handler):
-            return self._nearest_non_application_policy(route, route_handler) or public()
+            return self._nearest_non_application_policy(path, scope_type, route_handler, layers) or public()
         if resolved_policy is not None:
             return resolved_policy
         return required() if self.registry.mechanism_names else public()
 
-    def _is_excluded(self, route: BaseRoute) -> bool:
-        if self._exclude_pattern is None or not self._exclude_pattern.match(route.path):
+    def _is_excluded(self, path: str) -> bool:
+        if self._exclude_pattern is None or not self._exclude_pattern.match(path):
             return False
-        self._matched_exclusions.update(
-            source for source, pattern in self._reported_exclusions if pattern.match(route.path)
-        )
+        self._matched_exclusions.update(source for source, pattern in self._reported_exclusions if pattern.match(path))
         return True
 
     def _compile_policy(
         self,
-        route: BaseRoute,
+        path: str,
+        scope_type: str,
         route_handler: BaseRouteHandler,
         policy: AuthenticationPolicy,
         *,
@@ -660,195 +817,297 @@ class RouteCompiler(Generic[UserT]):
         try:
             return self._policy_compiler.compile(policy, csrf_required=csrf_required)
         except ImproperlyConfiguredException as exc:
-            self._raise_route_error(route, route_handler, exc.detail)
+            self._raise_handler_error(path, scope_type, route_handler, exc.detail)
 
-    def _resolve_effective_policy(  # noqa: C901 - each precedence level validates and returns its own outcome
-        self, route: BaseRoute, route_handler: BaseRouteHandler
+    def _resolve_effective_policy(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...] | None
     ) -> AuthenticationPolicy | None:
-        """Resolve the effective authentication policy or exclusion for one route.
+        """Resolve effective auth policy or exclusion innermost-first across layers.
 
-        Whether the route is excluded is read from the **resolved** handler
-        ``opt`` by truthiness, exactly as Litestar's own
-        ``should_bypass_middleware`` reads the key. Litestar has already merged
-        the ownership layers innermost-wins, so a handler declaring a falsy value
-        opts back into authentication under an excluded owner, and an owning
-        layer's exclusion only stands while the resolved handler ``opt`` still
-        agrees.
-
-        Precedence between a declared ``auth`` policy and an exclusion is
-        resolved innermost-first across the owning layers, so the nearest owner
-        wins. A policy object has no "absent" spelling the way a falsy opt does,
-        so an inherited policy is told apart from a declared one by identity.
+        When ``layers`` is unavailable (a late or dynamic route on Litestar 3),
+        merged handler ``opt`` is inspected and an ambiguous combination of both
+        ``auth`` and truthy ``exclude_from_auth`` fails closed.
         """
-        owners: list[tuple[AuthenticationPolicy | None, bool]] = []
-        for layer in route_handler.ownership_layers[:-1]:
-            layer_opt = getattr(layer, "opt", None)
-            if not isinstance(layer_opt, Mapping):
-                continue
-            opt_map = cast("Mapping[str, object]", layer_opt)
-            layer_excluded = bool(opt_map.get(self.exclude_opt_key))
-            layer_policy = self._policy_from_opt(route, route_handler, opt_map)
-            if layer_excluded and layer_policy is not None:
-                self._raise_route_error(route, route_handler, "Route declares both auth and exclude_from_auth")
-            owners.append((layer_policy, layer_excluded))
+        if layers is None:
+            return self._resolve_flat_opt_policy(path, scope_type, route_handler)
+        return self._resolve_layered_opt_policy(path, scope_type, route_handler, layers)
 
-        excluded = bool(route_handler.opt.get(self.exclude_opt_key))
-        handler_policy = self._policy_from_opt(route, route_handler, route_handler.opt)
-        handler_declared_exclude = excluded and not any(owner_excluded for _, owner_excluded in owners)
-        handler_declared_policy = handler_policy is not None and all(
-            owner_policy is not handler_policy for owner_policy, _ in owners
-        )
-        if handler_declared_exclude and handler_declared_policy:
-            self._raise_route_error(route, route_handler, "Route declares both auth and exclude_from_auth")
+    def _layer_route_config(self, layer: object) -> Any:  # noqa: ANN401 - dynamic SecurityRouteConfig instance
+        if self.route_config_type is None:
+            return None
+        configs = layer_attr(layer, "plugin_configs")
+        if not isinstance(configs, Sequence) or isinstance(configs, (str, bytes)):
+            return None
+        matched: list[Any] = [
+            item for item in cast("Sequence[object]", configs) if isinstance(item, self.route_config_type)
+        ]
+        if not matched:
+            return None
+        merged: Any = matched[0]
+        for item in matched[1:]:
+            merged = item.merge(merged)
+        return merged
 
-        if handler_declared_exclude:
+    @staticmethod
+    def _policy_from_route_config(cfg: object) -> AuthenticationPolicy | None:
+        if cfg is None:
+            return None
+        if getattr(cfg, "exclude_from_auth", None) is True:
             return exclude()
-        if handler_declared_policy:
-            return handler_policy
+        auth = getattr(cfg, "auth", None)
+        return cast("AuthenticationPolicy", auth) if auth is not None else None
 
-        for owner_policy, owner_excluded in reversed(owners):
+    def _validate_layer_sources(
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: BaseRouteHandler,
+        opt_state: tuple[AuthenticationPolicy | None, bool | None],
+        cfg: object,
+    ) -> tuple[AuthenticationPolicy | None, bool | None]:
+        opt_policy, opt_excluded = opt_state
+        cfg_policy = cast("AuthenticationPolicy | None", getattr(cfg, "auth", None)) if cfg is not None else None
+        cfg_excluded = cast("bool | None", getattr(cfg, "exclude_from_auth", None)) if cfg is not None else None
+        if opt_policy is not None and cfg_policy is not None:
+            self._raise_handler_error(
+                path, scope_type, route_handler, "Route declares auth in both opt and SecurityRouteConfig"
+            )
+        if (opt_excluded is True or cfg_excluded is True) and (opt_policy is not None or cfg_policy is not None):
+            self._raise_handler_error(path, scope_type, route_handler, "Route declares both auth and exclude_from_auth")
+        if opt_excluded is not None and cfg_excluded is not None and opt_excluded != cfg_excluded:
+            self._raise_handler_error(
+                path,
+                scope_type,
+                route_handler,
+                "Route declares conflicting exclude_from_auth in opt and SecurityRouteConfig",
+            )
+        return (cfg_policy if cfg_policy is not None else opt_policy, cfg_excluded)
+
+    def _resolve_flat_opt_policy(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler
+    ) -> AuthenticationPolicy | None:
+        cfg = self._layer_route_config(route_handler)
+        opt_excluded = (
+            bool(route_handler.opt[self.exclude_opt_key]) if self.exclude_opt_key in route_handler.opt else None
+        )
+        handler_policy = self._policy_from_opt(path, scope_type, route_handler, route_handler.opt)
+        effective_policy, cfg_excluded = self._validate_layer_sources(
+            path, scope_type, route_handler, (handler_policy, opt_excluded), cfg
+        )
+        if cfg_excluded is True:
+            return exclude()
+        if effective_policy is not None:
+            return effective_policy
+        if cfg_excluded is False:
+            return None
+        return exclude() if opt_excluded else None
+
+    def _collect_owner_policies(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...]
+    ) -> tuple[dict[str, object], list[tuple[AuthenticationPolicy | None, bool | None, bool]]]:
+        merged_opt: dict[str, object] = {}
+        owners: list[tuple[AuthenticationPolicy | None, bool | None, bool]] = []
+        for layer in layers[:-1]:
+            layer_opt = layer_attr(layer, "opt")
+            opt_map: Mapping[str, object] = (
+                cast("Mapping[str, object]", layer_opt) if isinstance(layer_opt, Mapping) else {}
+            )
+            if opt_map:
+                merged_opt.update(opt_map)
+            opt_excluded = bool(opt_map[self.exclude_opt_key]) if self.exclude_opt_key in opt_map else None
+            opt_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
+            cfg = self._layer_route_config(layer)
+            layer_policy, cfg_excluded = self._validate_layer_sources(
+                path, scope_type, route_handler, (opt_policy, opt_excluded), cfg
+            )
+            layer_excluded = cfg_excluded if cfg_excluded is not None else opt_excluded
+            owners.append((layer_policy, layer_excluded, cfg_excluded is not None))
+        return merged_opt, owners
+
+    @staticmethod
+    def _resolve_owner_fallback(
+        owners: Sequence[tuple[AuthenticationPolicy | None, bool | None, bool]],
+        *,
+        excluded: bool,
+        handler_policy: AuthenticationPolicy | None,
+    ) -> AuthenticationPolicy | None:
+        for owner_policy, owner_excluded, from_cfg in reversed(owners):
             if owner_policy is not None:
                 return owner_policy
-            if owner_excluded and excluded:
+            if owner_excluded is False:
+                return None
+            if owner_excluded is True and (from_cfg or excluded):
                 return exclude()
+        return exclude() if excluded else handler_policy
 
-        if excluded:
+    def _resolve_layered_opt_policy(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...]
+    ) -> AuthenticationPolicy | None:
+        merged_opt, owners = self._collect_owner_policies(path, scope_type, route_handler, layers)
+        merged_opt.update(route_handler.opt)
+        excluded = bool(merged_opt.get(self.exclude_opt_key))
+        handler_cfg = self._layer_route_config(route_handler)
+        handler_policy = self._policy_from_opt(path, scope_type, route_handler, route_handler.opt)
+        handler_declared_exclude = bool(route_handler.opt.get(self.exclude_opt_key)) and not any(
+            owner_excluded is True for _, owner_excluded, _ in owners
+        )
+        handler_declared_policy = handler_policy is not None and all(
+            owner_policy is not handler_policy for owner_policy, _, _ in owners
+        )
+        effective_handler_policy, cfg_excluded = self._validate_layer_sources(
+            path,
+            scope_type,
+            route_handler,
+            (handler_policy if handler_declared_policy else None, True if handler_declared_exclude else None),
+            handler_cfg,
+        )
+        if handler_declared_exclude or cfg_excluded is True:
             return exclude()
-        return handler_policy
+        if effective_handler_policy is not None:
+            return effective_handler_policy
+        if cfg_excluded is False:
+            return None
+        return self._resolve_owner_fallback(owners, excluded=excluded, handler_policy=handler_policy)
+
+    def _policy_from_openapi_layer(
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: HTTPRouteHandler,
+        opt_map: Mapping[str, object] | None,
+        cfg: object,
+    ) -> AuthenticationPolicy | None:
+        policy = self._policy_from_route_config(cfg)
+        if policy is not None or opt_map is None:
+            return policy
+        opt_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
+        if opt_policy is not None:
+            return opt_policy
+        return exclude() if opt_map.get(self.exclude_opt_key) else None
 
     def _nearest_non_application_policy(
-        self, route: BaseRoute, route_handler: BaseRouteHandler
+        self, path: str, scope_type: str, route_handler: HTTPRouteHandler, layers: tuple[object, ...] | None
     ) -> AuthenticationPolicy | None:
-        """Resolve the policy an owning layer declares for a generated handler.
-
-        The walk covers ``ownership_layers[1:-1]``, which excludes the
-        application layer and the handler itself: a Litestar-generated schema
-        handler carries no ``auth=`` of its own, and an application-wide default
-        must not silently protect the documentation. Wrapping the schema router
-        or controller in an owner that carries ``opt={"auth": ...}`` is the
-        supported way to require authentication for the schema routes.
-
-        Only handlers `_is_openapi_handler` identified as Litestar's own reach
-        this walk, so excluding the handler layer cannot discard an application
-        route's declared policy.
-
-        Args:
-            route: The route being compiled.
-            route_handler: The handler being compiled.
-
-        Returns:
-            The policy declared by the nearest owning layer, or None when no
-            layer between the application and the handler declares one.
-        """
-        for layer in reversed(route_handler.ownership_layers[1:-1]):
-            layer_opt = getattr(layer, "opt", None)
-            if not isinstance(layer_opt, Mapping):
-                continue  # pragma: no cover - Litestar ownership layers expose opt as mappings
-            opt_map = cast("Mapping[str, object]", layer_opt)
-            policy = self._policy_from_opt(route, route_handler, opt_map)
+        """Resolve the policy an owning layer declares for a Litestar OpenAPI handler."""
+        if layers is None:
+            return self._policy_from_openapi_layer(
+                path, scope_type, route_handler, self._openapi_router_opt, self._openapi_router_config
+            )
+        for layer in reversed(layers[1:-1]):
+            layer_opt = layer_attr(layer, "opt")
+            opt_map = cast("Mapping[str, object]", layer_opt) if isinstance(layer_opt, Mapping) else None
+            policy = self._policy_from_openapi_layer(
+                path, scope_type, route_handler, opt_map, self._layer_route_config(layer)
+            )
             if policy is not None:
                 return policy
-            if opt_map.get(self.exclude_opt_key):
-                return exclude()
         return None
 
     def _policy_from_opt(
-        self, route: BaseRoute, route_handler: BaseRouteHandler, opt: Mapping[str, object]
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, opt: Mapping[str, object]
     ) -> AuthenticationPolicy | None:
         if AUTH_POLICY_OPT_KEY not in opt:
             return None
         value = opt[AUTH_POLICY_OPT_KEY]
         if not isinstance(value, AuthenticationPolicy):
-            self._raise_route_error(route, route_handler, "Invalid Litestar Security auth policy")
+            self._raise_handler_error(path, scope_type, route_handler, "Invalid Litestar Security auth policy")
         return value
 
-    def _http_csrf_override(self, route: HTTPRoute, route_handler: HTTPRouteHandler) -> bool | None:
-        owner_layers = cast("Sequence[object]", route_handler.ownership_layers[:-1])
-        for layer in owner_layers:
-            layer_opt = getattr(layer, "opt", None)
-            if isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt:
-                self._raise_route_error(
-                    route, route_handler, "csrf_required is supported only on individual HTTP route handlers"
+    def _http_csrf_override(
+        self, path: str, scope_type: str, route_handler: HTTPRouteHandler, layers: tuple[object, ...] | None
+    ) -> bool | None:
+        if layers is not None:
+            for layer in layers[:-1]:
+                layer_opt = layer_attr(layer, "opt")
+                layer_cfg = self._layer_route_config(layer)
+                if (isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt) or (
+                    layer_cfg is not None and layer_cfg.csrf_required is not None
+                ):
+                    self._raise_handler_error(
+                        path,
+                        scope_type,
+                        route_handler,
+                        "csrf_required is supported only on individual HTTP route handlers",
+                    )
+        handler_cfg = self._layer_route_config(route_handler)
+        if handler_cfg is not None and handler_cfg.has_outer_csrf:
+            self._raise_handler_error(
+                path, scope_type, route_handler, "csrf_required is supported only on individual HTTP route handlers"
+            )
+        if CSRF_REQUIRED_OPT_KEY in route_handler.opt:
+            if route_handler.opt[CSRF_REQUIRED_OPT_KEY] is not True:
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "csrf_required must be exactly True when present"
                 )
-        if CSRF_REQUIRED_OPT_KEY not in route_handler.opt:
-            return None
-        if route_handler.opt[CSRF_REQUIRED_OPT_KEY] is not True:
-            self._raise_route_error(route, route_handler, "csrf_required must be exactly True when present")
-        return True
+            return True
+        if handler_cfg is not None and handler_cfg.csrf_required is True:
+            return True
+        return None
 
-    def _reject_csrf_metadata(self, route: BaseRoute, route_handler: BaseRouteHandler) -> None:
-        for layer in route_handler.ownership_layers:
-            layer_opt = getattr(layer, "opt", None)
-            if isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt:
-                self._raise_route_error(route, route_handler, "csrf_required is supported only on HTTP routes")
+    def _reject_csrf_metadata(
+        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...] | None
+    ) -> None:
+        check_layers = layers if layers is not None else (route_handler,)
+        for layer in check_layers:
+            layer_opt = layer_attr(layer, "opt")
+            layer_cfg = self._layer_route_config(layer)
+            if (isinstance(layer_opt, Mapping) and CSRF_REQUIRED_OPT_KEY in layer_opt) or (
+                layer_cfg is not None and (layer_cfg.csrf_required is not None or layer_cfg.has_outer_csrf)
+            ):
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "csrf_required is supported only on HTTP routes"
+                )
 
     def _is_openapi_handler(self, route_handler: HTTPRouteHandler) -> bool:
-        """Report whether a handler is one Litestar generated to serve the schema.
-
-        The handler is matched by the module that defines it, never by its URL.
-        An application route is free to share the configured OpenAPI base path;
-        it is still an application route and its own ``auth=`` is honored.
-
-        A handler this cannot positively identify is reported as an application
-        handler, so an unrecognized route is authenticated rather than served
-        anonymously. An application that serves documentation from its own
-        handlers therefore declares ``opt={"auth": public()}`` on the owning
-        router or controller to keep them open.
-
-        Args:
-            route_handler: The handler compiled for the current route.
-
-        Returns:
-            True when Litestar defined the handler as part of its OpenAPI
-            support, False for every application handler.
-        """
+        """Report whether a handler is one Litestar generated to serve the schema."""
         if self.openapi_config is None:
             return False
         return getattr(route_handler.fn, "__module__", None) in _OPENAPI_HANDLER_MODULES
 
-    def _attach_openapi_security(
-        self, route: HTTPRoute, route_handler: HTTPRouteHandler, plan: SecurityRuntimePlan
-    ) -> None:
-        """Project and attach native OpenAPI security requirements onto one HTTP handler.
-
-        Drops any cached ``_resolved_security`` memoized by an earlier plugin so
-        subsequent ``resolve_security()`` calls merge fresh layer requirements after
-        verifying no competing native declaration exists on owning layers.
-        """
+    def _compute_openapi_security(
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: HTTPRouteHandler,
+        layers: tuple[object, ...] | None,
+        plan: SecurityRuntimePlan,
+    ) -> tuple[list[SecurityRequirement], tuple[tuple[tuple[str, tuple[str, ...]], ...], ...]]:
+        """Validate competing native security declarations and return projected requirements."""
         schemes = cast("OpenAPISchemeSet", self.schemes)
         try:
             projection = schemes.project(plan)
         except ImproperlyConfiguredException as exc:
-            self._raise_route_error(route, route_handler, exc.detail)
+            self._raise_handler_error(path, scope_type, route_handler, exc.detail)
         canonical = tuple(tuple((name, tuple(scopes)) for name, scopes in item.items()) for item in projection)
-        existing_canonical = route_handler.opt.get(_OPENAPI_SECURITY_OPT_KEY)
-        for layer in route_handler.ownership_layers:
-            native_security = getattr(layer, "security", None)
-            if not isinstance(native_security, Sequence) or isinstance(native_security, str) or not native_security:
-                continue
-            if (
-                layer is route_handler
-                and existing_canonical == canonical
+        existing_canonical = route_handler.opt.get(OPENAPI_SECURITY_OPT_KEY)
+        if layers is not None:
+            for layer in layers:
+                native_security = layer_attr(layer, "security")
+                if not isinstance(native_security, Sequence) or isinstance(native_security, str) or not native_security:
+                    continue
+                if (
+                    layer is route_handler
+                    and existing_canonical == canonical
+                    and list(cast("Sequence[SecurityRequirement]", native_security)) == projection
+                ):
+                    continue
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "Competing native Litestar security declaration"
+                )
+        else:
+            native_security = resolve_security(route_handler)
+            if native_security and not (
+                existing_canonical == canonical
                 and list(cast("Sequence[SecurityRequirement]", native_security)) == projection
             ):
-                continue
-            self._raise_route_error(route, route_handler, "Competing native Litestar security declaration")
-        route_handler.security = projection
-        route_handler._resolved_security = Empty  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - Litestar exposes no resolution-invalidation API
-        route_handler.opt[_OPENAPI_SECURITY_OPT_KEY] = canonical
+                self._raise_handler_error(
+                    path, scope_type, route_handler, "Competing native Litestar security declaration"
+                )
+        return projection, canonical
 
     @staticmethod
-    def _attach_plan(route: BaseRoute, route_handler: BaseRouteHandler, plan: SecurityRuntimePlan) -> None:
-        existing = route_handler.opt.get(RUNTIME_PLAN_OPT_KEY)
-        if existing is not None:
-            if existing != plan:
-                RouteCompiler._raise_route_error(route, route_handler, "Conflicting compiled security runtime plan")
-            return
-        route_handler.opt[RUNTIME_PLAN_OPT_KEY] = plan
-
-    @staticmethod
-    def _raise_route_error(route: BaseRoute, route_handler: BaseRouteHandler, detail: str) -> NoReturn:
+    def _raise_handler_error(path: str, scope_type: str, route_handler: BaseRouteHandler, detail: str) -> NoReturn:
         methods = getattr(route_handler, "http_methods", None)
-        method = ",".join(sorted(methods)) if methods else route.scope_type.value
-        message = f"{detail} for {method} {route.path}"
+        method = ",".join(sorted(methods)) if methods else scope_type
+        message = f"{detail} for {method} {path}"
         raise ImproperlyConfiguredException(detail=message)

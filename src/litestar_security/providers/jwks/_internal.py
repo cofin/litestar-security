@@ -5,9 +5,10 @@ without constructing a provider.
 """
 
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 
 from litestar_security._internal import FrozenDict
+from litestar_security._internal import aware_utc as _aware_utc
 from litestar_security.providers._internal import raise_config
 
 __all__ = ("aware_utc", "empty_headers", "etag", "strict_value", "valid_selection_value")
@@ -39,14 +40,7 @@ def valid_selection_value(value: object) -> bool:
 
 
 def aware_utc(value: datetime) -> datetime:
-    time_value: object = value
-    if (
-        not isinstance(time_value, datetime)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or time_value.tzinfo is None
-        or time_value.utcoffset() is None
-    ):
-        raise_config("JWKS selection time must be timezone-aware")
-    return time_value.astimezone(timezone.utc)
+    return _aware_utc(value, message="JWKS selection time must be timezone-aware", config_error=True)
 
 
 def etag(value: str | None) -> str | None:

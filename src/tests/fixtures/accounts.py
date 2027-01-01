@@ -526,7 +526,8 @@ def _native_session_connection(
 
 
 def _queued_binding_token(connection: ASGIConnection[Any, Any, Any, Any]) -> str:
-    headers = cast("list[tuple[bytes, bytes]]", connection.scope["_litestar_security_response_headers"])
+    state = cast("dict[str, object]", connection.scope.get("state", {}))
+    headers = cast("list[tuple[bytes, bytes]]", state["_litestar_security_response_headers"])
     name_value = headers[-1][1].decode().partition(";")[0]
     return name_value.partition("=")[2].strip('"')
 

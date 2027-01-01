@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from litestar.types import Message, Send
 
 
+from litestar_security._internal import exact_str
 from litestar_security.websocket._internal import DEFAULT_UNAUTHORIZED_CLOSE, DEFAULT_UNAVAILABLE_CLOSE, aware_utc
 
 __all__ = ("WebSocketCloseCoordinator", "close_websocket", "supervise_websocket_lifetime")
@@ -56,16 +57,13 @@ def websocket_policy_fingerprint(plan: object) -> str:
             name = cast("object", getattr(requirement, "name", None))
             scopes = cast("object", getattr(requirement, "scopes", None))
             if (
-                name.__class__ is not str
+                not exact_str(name)
                 or not name
                 or scopes.__class__ is not tuple
                 or any(scope.__class__ is not str or not scope for scope in cast("tuple[object, ...]", scopes))
             ):
                 raise ValueError(_INVALID_POLICY_FINGERPRINT)
-            serialized_alternative.append({
-                "name": cast("str", name),  # type: ignore[redundant-cast]  # pyright retains object narrowing
-                "scopes": list(cast("tuple[str, ...]", scopes)),
-            })
+            serialized_alternative.append({"name": name, "scopes": list(cast("tuple[str, ...]", scopes))})
         serialized_alternatives.append(serialized_alternative)
     payload = dumps(
         {

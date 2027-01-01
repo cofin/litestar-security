@@ -22,7 +22,7 @@ from typing import Any
 from litestar import Controller, Request, Response, Router, get, post
 from litestar.connection import ASGIConnection
 from litestar.datastructures import CacheControlHeader
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.openapi.datastructures import ResponseSpec
 from litestar.params import FromPath, JSONBody, SkipValidation
 from litestar.status_codes import (
@@ -35,6 +35,7 @@ from litestar.status_codes import (
     HTTP_503_SERVICE_UNAVAILABLE,
 )
 
+from litestar_security._compat import make_provider
 from litestar_security._docs import ROUTE_TAGS, RouteDocs, apply_route_docs, raised_denial
 from litestar_security._dto import apply_wire_dtos
 from litestar_security._internal import GENERATED_ROUTE_OPT_KEY
@@ -137,6 +138,7 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
     route_prefix: str = "/auth",
     docs: RouteDocs | None = None,
     wire: "WirePolicy | None" = None,
+    dependency_scope: str = "app",
 ) -> Router:
     """Build generated MFA and passkey routes around explicit services.
 
@@ -154,6 +156,7 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
         docs: Application-owned OpenAPI documentation for the generated routes.
         wire: How the request and response bodies are spelled. Defaults to the
             field names as Python spells them, with unknown members rejected.
+        dependency_scope: Lifetime scope for singleton service providers.
 
     Returns:
         One native Litestar router containing only enabled feature controllers.
@@ -184,6 +187,10 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
             handlers.append(
                 _PasskeySessionAuthenticationController if session_capable else _PasskeyTokenAuthenticationController
             )
+
+    def provide_mfa_service() -> _MFAFeatureService:
+        return mfa_service
+
     return apply_wire_dtos(
         apply_route_docs(
             Router(
@@ -192,7 +199,11 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
                 cache_control=CacheControlHeader(no_store=True),
                 response_headers={"Pragma": "no-cache"},
                 opt={GENERATED_ROUTE_OPT_KEY: True},
-                dependencies={"mfa_service": Provide(lambda: mfa_service, sync_to_thread=False, use_cache=False)},
+                dependencies={
+                    "mfa_service": make_provider(
+                        provide_mfa_service, key="mfa_service", scope=dependency_scope, sync_to_thread=False
+                    )
+                },
             ),
             RouteDocs() if docs is None else docs,
         ),
@@ -277,7 +288,9 @@ _MFA_BAD_REQUEST_RESPONSES = {
 
 _MFA_CONFLICT_RESPONSES = {
     **_MFA_BAD_REQUEST_RESPONSES,
-    HTTP_409_CONFLICT: ResponseSpec(OperationMessage, description="The change would remove the final login method."),
+    HTTP_409_CONFLICT: ResponseSpec(
+        OperationMessage, description="The change would remove the final login method.", generate_examples=False
+    ),
 }
 
 

@@ -1,6 +1,5 @@
 """Atomic OAuth transaction and dedicated browser-binding contracts."""
 
-from base64 import urlsafe_b64encode
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -17,7 +16,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.datastructures import Cookie
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, encode_base64url, is_aware_datetime, strict_text
+from litestar_security._internal import aware_utc as _aware_utc
 
 __all__ = (
     "OAUTH_BINDING_COOKIE_NAME",
@@ -162,7 +162,7 @@ class OAuthTransactionProtectorKey:
 
     def __post_init__(self) -> None:
         """Require a stable version and exact AES-256 key material."""
-        if not _strict_text(self.key_version) or self.key.__class__ is not bytes or len(self.key) != _AES_256_KEY_BYTES:
+        if not strict_text(self.key_version) or self.key.__class__ is not bytes or len(self.key) != _AES_256_KEY_BYTES:
             message = "OAuth transaction protector key requires a version and 32-byte key"
             raise ImproperlyConfiguredException(detail=message)
 
@@ -265,20 +265,20 @@ class OAuthTransaction:
             or self.binding_digest.__class__ is not bytes
             or len(self.binding_digest) != sha256().digest_size
             or self.operation.__class__ is not OAuthOperation
-            or not _strict_text(self.provider)
+            or not strict_text(self.provider)
             or self.requested_scopes.__class__ is not frozenset
-            or any(not _strict_text(scope) for scope in self.requested_scopes)
+            or any(not strict_text(scope) for scope in self.requested_scopes)
             or self.pkce_verifier.__class__ is not SecretStr
             or (self.nonce is not None and self.nonce.__class__ is not SecretStr)
-            or (self.expected_issuer is not None and not _strict_text(self.expected_issuer))
-            or (self.account_id is not None and not _strict_text(self.account_id))
-            or (self.session_binding is not None and not _strict_text(self.session_binding))
+            or (self.expected_issuer is not None and not strict_text(self.expected_issuer))
+            or (self.account_id is not None and not strict_text(self.account_id))
+            or (self.session_binding is not None and not strict_text(self.session_binding))
             or (
                 self.security_epoch is not None
                 and (self.security_epoch.__class__ is not int or self.security_epoch < 0)
             )
-            or (self.provider_account_id is not None and not _strict_text(self.provider_account_id))
-            or (self.step_up_purpose is not None and not _strict_text(self.step_up_purpose))
+            or (self.provider_account_id is not None and not strict_text(self.provider_account_id))
+            or (self.step_up_purpose is not None and not strict_text(self.step_up_purpose))
             or (
                 self.maximum_authentication_age is not None
                 and (
@@ -287,7 +287,7 @@ class OAuthTransaction:
                     or self.maximum_authentication_age > _MAXIMUM_COOKIE_AGE
                 )
             )
-            or not _aware_time(self.expires_at)
+            or not is_aware_datetime(self.expires_at)
         ):
             message = "OAuth transaction is invalid"
             raise ValueError(message)
@@ -401,7 +401,7 @@ class MemoryOAuthTransactionStore:
         async with self._lock:
             if self._clock is not None:
                 now = self._clock()
-                if not _aware_time(now):
+                if not is_aware_datetime(now):
                     message = "OAuth transaction store clock must return aware time"
                     raise ValueError(message)
                 expired = tuple(key for key, stored in self._records.items() if now >= stored.transaction.expires_at)
@@ -499,12 +499,7 @@ class OAuthRedirectPolicy:
             message = "OAuth callback URI configuration must not be empty"
             raise ImproperlyConfiguredException(detail=message)
         for provider, uris in self.callback_uris.items():
-            if (
-                not _strict_text(provider)
-                or provider != provider.strip()
-                or uris.__class__ is not frozenset
-                or not uris
-            ):
+            if not strict_text(provider) or provider != provider.strip() or uris.__class__ is not frozenset or not uris:
                 message = "OAuth callback URI configuration is invalid"
                 raise ImproperlyConfiguredException(detail=message)
             for uri in uris:
@@ -672,19 +667,19 @@ class OAuthTransactionService:
         if (
             operation.__class__ is not OAuthOperation
             or requested_scopes.__class__ is not frozenset
-            or any(not _strict_text(scope) for scope in requested_scopes)
-            or not _aware_time(now)
+            or any(not strict_text(scope) for scope in requested_scopes)
+            or not is_aware_datetime(now)
         ):
             raise InvalidOAuthCallback
         try:
             entropy = cast("Callable[[int], bytes]", self.entropy)
-            state = SecretStr(_encode_random(self._entropy(entropy, _STATE_BYTES)))
+            state = SecretStr(encode_base64url(self._entropy(entropy, _STATE_BYTES)))
             if browser_binding is None:
-                browser_binding = SecretStr(_encode_random(self._entropy(entropy, _BINDING_BYTES)))
+                browser_binding = SecretStr(encode_base64url(self._entropy(entropy, _BINDING_BYTES)))
             elif self._callback_secret(browser_binding) is None:
                 raise ValueError  # noqa: TRY301 - normalize invalid caller-supplied binding through one failure path
-            verifier = SecretStr(_encode_random(self._entropy(entropy, _PKCE_BYTES)))
-            nonce = SecretStr(_encode_random(self._entropy(entropy, _NONCE_BYTES))) if include_nonce else None
+            verifier = SecretStr(encode_base64url(self._entropy(entropy, _PKCE_BYTES)))
+            nonce = SecretStr(encode_base64url(self._entropy(entropy, _NONCE_BYTES))) if include_nonce else None
             transaction = OAuthTransaction(
                 state_digest=self._digest(_STATE_DIGEST_DOMAIN, state),
                 binding_digest=self._digest(_BINDING_DIGEST_DOMAIN, browser_binding),
@@ -748,9 +743,9 @@ class OAuthTransactionService:
         if (
             state_value is None
             or binding_value is None
-            or not _strict_text(provider)
+            or not strict_text(provider)
             or (operation is not None and operation.__class__ is not OAuthOperation)
-            or not _aware_time(now)
+            or not is_aware_datetime(now)
         ):
             raise InvalidOAuthCallback
         try:
@@ -818,7 +813,7 @@ def pkce_s256(verifier: SecretStr | str) -> str:
     ):
         message = "PKCE verifier must contain 43-128 unreserved ASCII characters"
         raise ValueError(message)
-    return _encode_random(sha256(value.encode("ascii")).digest())
+    return encode_base64url(sha256(value.encode("ascii")).digest())
 
 
 def oauth_binding_cookie(
@@ -873,10 +868,7 @@ def aware_utc(value: datetime) -> datetime:
     Raises:
         ValueError: If ``value`` is not a timezone-aware ``datetime``.
     """
-    if not _aware_time(value):
-        message = "OAuth timestamp must be timezone-aware"
-        raise ValueError(message)
-    return value.astimezone(timezone.utc)
+    return _aware_utc(value, message="OAuth timestamp must be timezone-aware")
 
 
 def oauth_transaction_associated_data(
@@ -908,7 +900,7 @@ def oauth_transaction_associated_data(
         or len(state_digest) != sha256().digest_size
         or binding_digest.__class__ is not bytes
         or len(binding_digest) != sha256().digest_size
-        or not _strict_text(provider)
+        or not strict_text(provider)
     ):
         message = "OAuth transaction associated data inputs are invalid"
         raise ValueError(message)
@@ -919,15 +911,3 @@ def oauth_transaction_associated_data(
         message = "OAuth transaction secret purpose must be 'pkce' or 'nonce'"
         raise ValueError(message)
     return prefix + purpose.encode("ascii")
-
-
-def _encode_random(value: bytes) -> str:
-    return urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
-def _strict_text(value: object) -> bool:
-    return isinstance(value, str) and value.__class__ is str and bool(value.strip())
-
-
-def _aware_time(value: object) -> bool:
-    return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from math import isfinite
 from secrets import token_urlsafe
 from typing import cast
@@ -14,6 +14,7 @@ from litestar_security.providers.jwt._internal import (
     aware_utc,
     freeze_json,
     is_strict_identifier,
+    numeric_date,
     raise_value,
     strict_identifier_value,
 )
@@ -161,10 +162,10 @@ def normalize_capability_claims(  # noqa: PLR0911 - preserve explicit sanitized 
         or claim_purpose != purpose
     ):
         return _INVALID
-    issued_at = _numeric_date(payload.get("iat"))
-    expires_at = _numeric_date(payload.get("exp"))
+    issued_at = numeric_date(payload.get("iat"), allow_float=True)
+    expires_at = numeric_date(payload.get("exp"), allow_float=True)
     not_before_value = payload.get("nbf")
-    not_before = None if not_before_value is None else _numeric_date(not_before_value)
+    not_before = None if not_before_value is None else numeric_date(not_before_value, allow_float=True)
     if issued_at is None or expires_at is None or (not_before_value is not None and not_before is None):
         return _INVALID
     if (
@@ -190,15 +191,6 @@ def normalize_capability_claims(  # noqa: PLR0911 - preserve explicit sanitized 
         token_id=claim_token_id,
         claims=application_claims,
     )
-
-
-def _numeric_date(value: JSONValue | None) -> datetime | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
 
 
 def _copy_json(value: object, *, depth: int = 1) -> JSONValue:

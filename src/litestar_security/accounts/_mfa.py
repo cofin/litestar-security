@@ -13,6 +13,7 @@ from typing import Literal, Protocol, cast, runtime_checkable
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._internal import exact_int, exact_str
 from litestar_security.accounts._internal import (
     AES_256_KEY_BYTES,
     MINIMUM_PEPPER_BYTES,
@@ -99,26 +100,16 @@ class TOTPPolicy:
         digits = cast("object", self.digits)
         period_seconds = cast("object", self.period_seconds)
         allowed_drift_steps = cast("object", self.allowed_drift_steps)
-        if digits.__class__ is not int or digits not in {6, 8}:
+        if not exact_int(digits) or digits not in {6, 8}:
             message = "TOTP digits must be 6 or 8"
             raise ImproperlyConfiguredException(detail=message)
-        if (
-            period_seconds.__class__ is not int
-            or not 1
-            <= cast("int", period_seconds)  # type: ignore[redundant-cast]  # pyright does not narrow from __class__
-            <= _MAXIMUM_PERIOD_SECONDS
-        ):
+        if not exact_int(period_seconds) or not 1 <= period_seconds <= _MAXIMUM_PERIOD_SECONDS:
             message = "TOTP period must be a positive bounded integer"
             raise ImproperlyConfiguredException(detail=message)
         if self.algorithm not in _ALGORITHMS:
             message = "TOTP algorithm must be SHA1, SHA256, or SHA512"
             raise ImproperlyConfiguredException(detail=message)
-        if (
-            allowed_drift_steps.__class__ is not int
-            or not 0
-            <= cast("int", allowed_drift_steps)  # type: ignore[redundant-cast]  # pyright does not narrow from __class__
-            <= _MAXIMUM_DRIFT_STEPS
-        ):
+        if not exact_int(allowed_drift_steps) or not 0 <= allowed_drift_steps <= _MAXIMUM_DRIFT_STEPS:
             message = "TOTP drift must be a bounded non-negative integer"
             raise ImproperlyConfiguredException(detail=message)
         if not timedelta() < self.enrollment_ttl <= _MAXIMUM_ENROLLMENT_TTL:
@@ -1005,8 +996,7 @@ class MFAService:
 
     @staticmethod
     def _validate_secret(secret: str) -> None:
-        secret_value = cast("object", secret)
-        if not isinstance(secret_value, str) or secret_value.__class__ is not str:
+        if not exact_str(cast("object", secret)):
             raise ValueError
         try:
             decoded = b32decode(secret, casefold=False)
@@ -1024,12 +1014,7 @@ class MFAService:
     @classmethod
     def _accepted_counter(cls, secret: str, code: str, now: datetime, policy: TOTPPolicy) -> int | None:
         code_value = cast("object", code)
-        if (
-            not isinstance(code_value, str)
-            or code_value.__class__ is not str
-            or len(code_value) != policy.digits
-            or not code_value.isascii()
-        ):
+        if not exact_str(code_value) or len(code_value) != policy.digits or not code_value.isascii():
             return None
         if not code.isdigit():
             return None
@@ -1082,7 +1067,7 @@ class MFAService:
     @staticmethod
     def _recovery_code_version(code: str) -> str:
         code_value = cast("object", code)
-        if not isinstance(code_value, str) or code_value.__class__ is not str:
+        if not exact_str(code_value):
             raise TypeError
         parts = code_value.split("_")
         if (

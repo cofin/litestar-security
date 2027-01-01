@@ -244,11 +244,11 @@ class CachedJWKSProvider:
                 if coordination.refresh is not None:
                     refresh = cast("_Refresh", coordination.refresh)
                     task = refresh.task
-                    assert task is not None  # noqa: S101 - internal coordination invariant
-                    if coordination.users == 0:
-                        task.cancel()
-                    tasks.append(task)
-                    refreshes.append((state, refresh))
+                    if task is not None:
+                        if coordination.users == 0:
+                            task.cancel()
+                        tasks.append(task)
+                        refreshes.append((state, refresh))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for state, _refresh in refreshes:

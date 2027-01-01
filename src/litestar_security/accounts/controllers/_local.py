@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, cast
 from litestar import Controller, Request, Response, Router, delete, get, post
 from litestar.connection import ASGIConnection
 from litestar.datastructures import CacheControlHeader
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.exceptions import (
     ClientException,
     NotAuthorizedException,
@@ -31,6 +31,7 @@ from litestar.status_codes import (
     HTTP_503_SERVICE_UNAVAILABLE,
 )
 
+from litestar_security._compat import make_provider
 from litestar_security._docs import ROUTE_TAGS, apply_route_docs, raised_denial
 from litestar_security._dto import apply_wire_dtos
 from litestar_security._internal import GENERATED_ROUTE_OPT_KEY
@@ -101,20 +102,24 @@ _LOCAL_AUTH_REQUIRED_RESPONSES = {
 _LOCAL_MFA_LOGIN_RESPONSES = {
     **_LOCAL_BAD_REQUEST_RESPONSES,
     HTTP_403_FORBIDDEN: ResponseSpec(
-        LocalMFAChallenge, description="The password was verified and the returned challenge requires a second factor."
+        LocalMFAChallenge,
+        description="The password was verified and the returned challenge requires a second factor.",
+        generate_examples=False,
     ),
 }
 
 
 _LOCAL_SESSION_MFA_LOGIN_RESPONSES = {
-    HTTP_200_OK: ResponseSpec(LocalAccount, description="The signed-in account projection."),
+    HTTP_200_OK: ResponseSpec(LocalAccount, description="The signed-in account projection.", generate_examples=False),
     **_LOCAL_AUTH_REQUIRED_RESPONSES,
     **_LOCAL_MFA_LOGIN_RESPONSES,
 }
 
 
 _LOCAL_TOKEN_MFA_LOGIN_RESPONSES = {
-    HTTP_200_OK: ResponseSpec(TokenPair, description="A newly issued access and refresh token pair."),
+    HTTP_200_OK: ResponseSpec(
+        TokenPair, description="A newly issued access and refresh token pair.", generate_examples=False
+    ),
     **_LOCAL_AUTH_REQUIRED_RESPONSES,
     **_LOCAL_MFA_LOGIN_RESPONSES,
 }
@@ -138,7 +143,9 @@ def require_local_bearer(connection: ASGIConnection[Any, Any, Any, Any], _: Base
         raise NotAuthorizedException(detail="Authentication required")
 
 
-def build_local_auth_routes(config: "LocalAuthConfig[Any]", wire: "WirePolicy | None" = None) -> Router:
+def build_local_auth_routes(
+    config: "LocalAuthConfig[Any]", wire: "WirePolicy | None" = None, *, dependency_scope: str = "app"
+) -> Router:
     """Build one native Litestar route tree for an explicit local-auth profile.
 
     Which controllers are mounted follows the profile: session routes for a
@@ -149,6 +156,7 @@ def build_local_auth_routes(config: "LocalAuthConfig[Any]", wire: "WirePolicy | 
         config: The configured profile the routes are built for.
         wire: How the request and response bodies are spelled. Defaults to the
             field names as Python spells them, with unknown members rejected.
+        dependency_scope: Lifetime scope for singleton service providers.
 
     Returns:
         One router mounted at the profile's route prefix, with caching disabled
@@ -183,7 +191,12 @@ def build_local_auth_routes(config: "LocalAuthConfig[Any]", wire: "WirePolicy | 
                 route_handlers=route_handlers,
                 cache_control=CacheControlHeader(no_store=True),
                 dependencies={
-                    "local_auth_service": Provide(provide_local_auth_service, sync_to_thread=False, use_cache=False)
+                    "local_auth_service": make_provider(
+                        provide_local_auth_service,
+                        key="local_auth_service",
+                        scope=dependency_scope,
+                        sync_to_thread=False,
+                    )
                 },
                 opt={GENERATED_ROUTE_OPT_KEY: True},
                 response_headers={"Pragma": "no-cache"},

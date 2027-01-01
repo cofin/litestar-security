@@ -5,7 +5,6 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from threading import Event as ThreadEvent
-from threading import Lock as ThreadLock
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any, cast
@@ -17,6 +16,7 @@ from litestar.exceptions import HTTPException, ImproperlyConfiguredException, To
 from litestar.stores.memory import MemoryStore
 
 import litestar_security.accounts as accounts_module
+import litestar_security.accounts._operations as operations_module
 import litestar_security.accounts._rate_limits as rate_limits_module
 import litestar_security.accounts.controllers._local as controllers_module
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
@@ -265,13 +265,17 @@ async def test_store_rate_limiter_serializes_concurrent_shared_store_acquires(cl
     assert sum(decision.allowed for decision in decisions) == 5
 
 
+def test_default_rate_limit_policies_cover_every_rate_limited_operation() -> None:
+    assert rate_limits_module.DEFAULT_RATE_LIMIT_POLICIES.keys() == operations_module.RATE_LIMITED_OPERATIONS
+
+
 async def test_process_rate_limit_lock_releases_after_cancellation() -> None:
-    lock = ThreadLock()
+    lock = rate_limits_module._ProcessAsyncLock()  # noqa: SLF001 - verify cleanup
     entered = Event()
     blocked = Event()
 
     async def hold() -> None:
-        async with rate_limits_module._hold_process_rate_limit_lock(lock):  # noqa: SLF001 - verify cleanup
+        async with lock:
             entered.set()
             await blocked.wait()
 
@@ -280,19 +284,18 @@ async def test_process_rate_limit_lock_releases_after_cancellation() -> None:
         await entered.wait()
         task_group.cancel_scope.cancel()
 
-    assert lock.acquire(blocking=False)
-    lock.release()
+    assert not lock.is_locked()
 
 
 async def test_process_rate_limit_lock_cancels_promptly_while_waiting() -> None:
-    lock = ThreadLock()
-    assert lock.acquire(blocking=False)
+    lock = rate_limits_module._ProcessAsyncLock()  # noqa: SLF001 - cancellation regression
+    await lock.acquire()
     started = Event()
     entered = Event()
 
     async def wait_for_lock() -> None:
         started.set()
-        async with rate_limits_module._hold_process_rate_limit_lock(lock):  # noqa: SLF001 - cancellation regression
+        async with lock:
             entered.set()
 
     with fail_after(1):
@@ -302,12 +305,13 @@ async def test_process_rate_limit_lock_cancels_promptly_while_waiting() -> None:
             task_group.cancel_scope.cancel()
 
     assert not entered.is_set()
-    assert not lock.acquire(blocking=False)
+    assert lock.is_locked()
     lock.release()
+    assert not lock.is_locked()
 
 
 def test_process_rate_limit_lock_supports_separate_event_loop_threads() -> None:
-    lock = ThreadLock()
+    lock = rate_limits_module._ProcessAsyncLock()  # noqa: SLF001 - cross-loop regression
     first_entered = ThreadEvent()
     second_started = ThreadEvent()
     second_entered = ThreadEvent()
@@ -315,13 +319,13 @@ def test_process_rate_limit_lock_supports_separate_event_loop_threads() -> None:
     failures: list[BaseException] = []
 
     async def first() -> None:
-        async with rate_limits_module._hold_process_rate_limit_lock(lock):  # noqa: SLF001 - cross-loop regression
+        async with lock:
             first_entered.set()
             await to_thread.run_sync(release_first.wait)
 
     async def second() -> None:
         second_started.set()
-        async with rate_limits_module._hold_process_rate_limit_lock(lock):  # noqa: SLF001 - cross-loop regression
+        async with lock:
             second_entered.set()
 
     def run(target: Callable[[], Awaitable[None]]) -> None:

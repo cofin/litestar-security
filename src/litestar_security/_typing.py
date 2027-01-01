@@ -101,26 +101,72 @@ T = TypeVar("T")
 _dependency_cache: "dict[str, bool]" = {}
 _optional_module_cache: "dict[str, ModuleType | None]" = {}
 
-_DISTRIBUTIONS = {"argon2": "argon2-cffi", "jwt": "PyJWT", "pyotp": "PyOTP", "webauthn": "webauthn"}
-_EXTRAS = {"argon2": "argon2", "pyotp": "mfa", "webauthn": "passkeys"}
+_DISTRIBUTIONS = {"argon2": "argon2-cffi", "click": "click", "jwt": "PyJWT", "pyotp": "PyOTP", "webauthn": "webauthn"}
+_EXTRAS = {"argon2": "argon2", "click": "cli", "pyotp": "mfa", "webauthn": "passkeys"}
+
+OAUTH_ROOT_EXPORTS: frozenset[str] = frozenset({
+    "AESGCMOAuthTransactionProtector",
+    "AppleClientSecretSigner",
+    "AppleNativeExchange",
+    "AppleNativeExchangeOutcome",
+    "AppleNativeUser",
+    "AppleOAuthProvider",
+    "AppleServerNotification",
+    "AppleServerNotificationEventType",
+    "AppleServerNotificationPayload",
+    "AppleServerNotificationVerifier",
+    "AppleUserName",
+    "AppleUserProfile",
+    "GitHubOAuthProvider",
+    "OAuthAccountService",
+    "OAuthAccountStore",
+    "OAuthCallbackOutcome",
+    "OAuthConfig",
+    "OAuthConfirmation",
+    "OAuthFormPostCallback",
+    "OAuthLifecycle",
+    "OAuthLoginOutcome",
+    "OAuthProvider",
+    "OAuthReauthenticationOutcome",
+    "OAuthReauthenticationProvider",
+    "OAuthRevalidationOutcome",
+    "OAuthTransactionProtectorKey",
+    "OIDCReauthenticationPolicy",
+})
+
+OAUTH_PROVIDER_EXPORTS: frozenset[str] = OAUTH_ROOT_EXPORTS | frozenset({
+    "GOOGLE_ISSUER",
+    "GOOGLE_TOKENINFO_ENDPOINT",
+    "GOOGLE_USERINFO_ENDPOINT",
+    "CachedOpaqueTokenVerifier",
+    "GoogleTokenInfoVerifier",
+    "OAuthIntrospectionVerifier",
+    "OpaqueTokenCachePolicy",
+    "ProtectedResourceConfig",
+    "apple_jwks_source",
+    "is_private_relay_email",
+    "parse_apple_user",
+})
 
 
 class MissingDependencyError(ImportError):
     """A capability was used without the dependency that implements it."""
 
-    def __init__(self, package: str, install_package: str | None = None) -> None:
+    def __init__(self, package: str, install_package: str | None = None, *, extra: str | None = None) -> None:
         """Record which distribution to install and why.
 
         Args:
             package: The importable module that could not be resolved.
             install_package: The distribution to install, when it differs from
                 the module name.
+            extra: Optional ``litestar-security`` extra name overriding the
+                default lookup table.
         """
         target = install_package or _DISTRIBUTIONS.get(package, package)
-        extra = _EXTRAS.get(package)
+        resolved_extra = _EXTRAS.get(package) if extra is None else extra
         install_hint = (
-            f"Install it with 'pip install litestar-security[{extra}]' or 'pip install {target}'."
-            if extra is not None
+            f"Install it with 'pip install litestar-security[{resolved_extra}]' or 'pip install {target}'."
+            if resolved_extra is not None
             else f"Install it with 'pip install {target}'."
         )
         super().__init__(f"Package {package!r} is not installed but is required for this feature. {install_hint}")
@@ -182,6 +228,21 @@ def import_optional(module_name: str) -> "ModuleType | None":
         module = None
     _optional_module_cache[module_name] = module
     return module
+
+
+def import_optional_attribute(
+    module_name: str, attribute_name: str, *, extras: str, dependencies: frozenset[str]
+) -> Any:  # noqa: ANN401 - package lazy-export hooks resolve arbitrary public objects
+    """Import one optional-feature attribute without masking unrelated failures."""
+    try:
+        for dependency in sorted(dependencies):
+            import_module(dependency)
+        module = import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name not in dependencies:
+            raise
+        raise MissingDependencyError(error.name or extras, extra=extras) from None
+    return getattr(module, attribute_name)
 
 
 def import_optional_attr(module_name: str, attr: str) -> Any:  # noqa: ANN401 - the value is whatever the module defines
@@ -250,22 +311,22 @@ def require_dependency(module_name: str, install_package: str | None = None) -> 
 def ensure_argon2() -> None:
     """Ensure the optional ``[argon2]`` extra is installed."""
     if import_optional("argon2") is None:
-        msg = "litestar-security feature requires the [argon2] extra: pip install 'litestar-security[argon2]'"
-        raise ImportError(msg)
+        package = "argon2"
+        raise MissingDependencyError(package)
 
 
 def ensure_pyotp() -> None:
     """Ensure the optional ``[mfa]`` extra is installed."""
     if import_optional("pyotp") is None:
-        msg = "litestar-security feature requires the [mfa] extra: pip install 'litestar-security[mfa]'"
-        raise ImportError(msg)
+        package = "pyotp"
+        raise MissingDependencyError(package)
 
 
 def ensure_webauthn() -> None:
     """Ensure the optional ``[passkeys]`` extra is installed."""
     if import_optional("webauthn") is None:
-        msg = "litestar-security feature requires the [passkeys] extra: pip install 'litestar-security[passkeys]'"
-        raise ImportError(msg)
+        package = "webauthn"
+        raise MissingDependencyError(package)
 
 
 @dataclass(frozen=True, slots=True)

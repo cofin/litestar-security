@@ -14,6 +14,7 @@ from litestar.exceptions import (
     TooManyRequestsException,
 )
 
+import litestar_security._compat as compat_module
 import litestar_security.accounts as accounts_module
 import litestar_security.accounts.controllers._local as local_controllers
 import litestar_security.accounts.controllers._mfa as mfa_controllers
@@ -27,6 +28,7 @@ from litestar_security import (
     VerificationUnavailable,
 )
 from litestar_security._internal import GENERATED_ROUTE_OPT_KEY
+from tests.fixtures.auth_stubs import iter_router_handlers
 
 _NOW = datetime(2026, 3, 21, 12, 0, tzinfo=timezone.utc)
 _LIFECYCLE_ROUTE_NAMES = frozenset({
@@ -117,10 +119,14 @@ def test_build_local_auth_routes_selects_handlers_and_headers(
     router = local_controllers.build_local_auth_routes(cast("Any", config))
 
     _assert_generated_router_invariants(router, path="/auth")
-    provider = router.dependencies["local_auth_service"]
+    provider = cast("Any", router.dependencies["local_auth_service"])
     assert provider.sync_to_thread is False
-    assert provider.use_cache is False
-    assert cast("Any", provider.dependency)() is service
+    if compat_module.HAS_PROVIDER:
+        assert provider.scope == "app"
+        assert provider.fn() is service
+    else:
+        assert provider.use_cache is True
+        assert provider.dependency() is service
 
     handlers = _router_handlers_by_name(router)
     assert set(handlers) == expected_names
@@ -193,10 +199,14 @@ def test_build_mfa_routes_selects_factor_and_transport_handlers(
     )
 
     _assert_generated_router_invariants(router, path="/factors")
-    provider = router.dependencies["mfa_service"]
+    provider = cast("Any", router.dependencies["mfa_service"])
     assert provider.sync_to_thread is False
-    assert provider.use_cache is False
-    feature = cast("Any", provider.dependency)()
+    if compat_module.HAS_PROVIDER:
+        assert provider.scope == "app"
+        feature = provider.fn()
+    else:
+        assert provider.use_cache is True
+        feature = provider.dependency()
     assert feature.step_up is step_up
     assert feature.epochs is epochs
     assert feature.mfa is mfa_stub
@@ -326,10 +336,9 @@ def test_passkey_removal_response_raises_when_service_unavailable() -> None:
 
 def _router_handlers_by_name(router: Any) -> dict[str, tuple[str, Any]]:
     return {
-        handler.name: (route.path, handler)
-        for route in router.routes
-        for handler in cast("tuple[Any, ...]", getattr(route, "route_handlers", ()))
-        if getattr(handler, "http_methods", None) != {"OPTIONS"}
+        handler.name: (path, handler)
+        for path, handler in iter_router_handlers(router)
+        if handler.name is not None and getattr(handler, "http_methods", None) != {"OPTIONS"}
     }
 
 

@@ -1,63 +1,30 @@
 """Integration contracts for the security CLI command group."""
 
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, cast
+import builtins
+import sys
+from subprocess import run
+from typing import Any
 
+import pytest
 from click.testing import CliRunner
 from litestar import Litestar, Router, get, post, route
-from litestar.cli._utils import LitestarEnv
 from litestar.cli.main import litestar_group
 from litestar.config.csrf import CSRFConfig
 from litestar.openapi.spec import SecurityScheme
 
 from litestar_security import SecurityConfig, SecurityPlugin, any_of
-from litestar_security.authentication import (
-    Authenticated,
-    AuthenticationEvidence,
-    AuthenticationMechanism,
-    NoCredentials,
-    PresentedCredential,
-    public,
-)
-from litestar_security.context import Principal
+from litestar_security.authentication import AuthenticationMechanism, NoCredentials, public
 from litestar_security.guards import requires_role
-
-
-class _Slot:
-    name = "slot-api-key"
-
-    def extract(self, connection: Any) -> object:
-        value = cast("str | None", connection.headers.get("x-api-key"))
-        return PresentedCredential("user") if value else NoCredentials()
-
-
-class _Authenticator:
-    participates_by_default = True
-    name = "api-key"
-    slot = "slot-api-key"
-
-    async def authenticate(self, credential: object, _connection: object) -> Authenticated[str]:
-        return Authenticated(
-            claims=cast("str", credential),
-            evidence=AuthenticationEvidence(
-                mechanism=self.name, slot=self.slot, authenticated_at=datetime(2026, 8, 4, tzinfo=timezone.utc)
-            ),
-        )
-
-
-class _Resolver:
-    async def resolve(self, claims: str) -> Principal[object]:
-        return Principal(id=claims)
+from tests.fixtures.auth_stubs import HeaderAuthenticator, HeaderResolver, HeaderSlot
 
 
 def _config(**kwargs: Any) -> SecurityConfig[object]:
     return SecurityConfig(
-        slots=(_Slot(),),  # type: ignore[arg-type]
+        slots=(HeaderSlot(header="x-api-key", require_non_empty=True),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
-                authenticator=_Authenticator(),  # type: ignore[arg-type]
-                resolver=_Resolver(),
+                authenticator=HeaderAuthenticator(),  # type: ignore[arg-type]
+                resolver=HeaderResolver(),
                 scheme_name="api-key",
                 security_scheme=SecurityScheme(type="http", scheme="bearer"),
             ),
@@ -99,10 +66,24 @@ def _app(**kwargs: Any) -> Litestar:
     )
 
 
+_CURRENT_APP: Litestar | None = None
+
+
+def _current_app() -> Litestar:
+    if _CURRENT_APP is None:  # pragma: no cover - test helper invariant
+        msg = "Active CLI test application was not set"
+        raise RuntimeError(msg)
+    return _CURRENT_APP
+
+
 def _run(app: Litestar, *args: str) -> Any:
+    global _CURRENT_APP  # noqa: PLW0603 - bridges Click's --app factory path to the active test app
     runner = CliRunner()
-    env = LitestarEnv(app_path="", app=app, cwd=Path.cwd(), is_app_factory=False)
-    return runner.invoke(litestar_group, ["security", *args], obj=env)
+    _CURRENT_APP = app
+    try:
+        return runner.invoke(litestar_group, ["--app", f"{__name__}:_current_app", "security", *args])
+    finally:
+        _CURRENT_APP = None
 
 
 def test_routes_command_reports_compiled_posture_for_every_route() -> None:
@@ -159,9 +140,9 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
             del connection
             return NoCredentials()
 
-    class _SessionAuth(_Authenticator):
-        name = "session"
-        slot = "slot-session"
+    class _SessionAuth(HeaderAuthenticator):
+        def __init__(self) -> None:
+            super().__init__(name="session", slot="slot-session")
 
     @post("/hybrid", auth=any_of("api-key", "session"))
     async def hybrid() -> None:
@@ -178,16 +159,16 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
-                    slots=(_Slot(), _SessionSlot()),  # type: ignore[arg-type]
+                    slots=(HeaderSlot(header="x-api-key", require_non_empty=True), _SessionSlot()),  # type: ignore[arg-type]
                     mechanisms=(
                         AuthenticationMechanism(
-                            authenticator=_Authenticator(),  # type: ignore[arg-type]
-                            resolver=_Resolver(),
+                            authenticator=HeaderAuthenticator(),  # type: ignore[arg-type]
+                            resolver=HeaderResolver(),
                             header_credential=True,
                         ),
                         AuthenticationMechanism(
                             authenticator=_SessionAuth(),  # type: ignore[arg-type]
-                            resolver=_Resolver(),
+                            resolver=HeaderResolver(),
                             session_capable=True,
                         ),
                     ),
@@ -208,3 +189,100 @@ def test_routes_command_marks_header_exempt_csrf_routes() -> None:
     assert "native (header-exempt)" in multi_post_line
     assert "native" in multi_get_line
     assert "header-exempt" not in multi_get_line
+
+
+def test_routes_command_falls_back_to_plain_text_when_rich_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def blocked_rich_import(
+        name: str,
+        globals_: dict[str, Any] | None = None,
+        locals_: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "rich" or name.startswith("rich."):
+            raise ImportError(name)
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_rich_import)
+
+    result = _run(_app(), "routes")
+
+    assert result.exit_code == 0, result.output
+    assert "Litestar Security route posture" in result.output
+    assert "/api/me" in result.output
+    assert "/guarded/asset.css" in result.output
+    assert "1 excluded route carries inherited guards" in result.output
+
+
+def test_routes_command_unwraps_sync_guards_and_deduplicates_inherited_guards() -> None:
+    def custom_guard(_connection: Any, _handler: Any) -> None:
+        return None
+
+    @get("/deduped", guards=[custom_guard], sync_to_thread=False)
+    def deduped() -> str:
+        return "ok"
+
+    app = Litestar(
+        route_handlers=[Router(path="/scoped", route_handlers=[deduped], guards=[custom_guard])],
+        openapi_config=None,
+        plugins=[SecurityPlugin(_config())],
+    )
+
+    result = _run(app, "routes")
+
+    assert result.exit_code == 0, result.output
+    line = next(entry for entry in result.output.splitlines() if "/scoped/deduped" in entry)
+    assert "custom_guard" in line
+    assert line.count("custom_guard") == 1
+    assert "AsyncCallable" not in line
+
+
+def test_plugin_builds_app_without_click_or_rich_and_cli_import_names_cli_extra() -> None:
+    script = """
+import sys
+
+sys.modules["click"] = None
+sys.modules["rich_click"] = None
+sys.modules["rich"] = None
+sys.modules["rich.console"] = None
+sys.modules["rich.table"] = None
+
+from litestar import Litestar, get
+from litestar_security import SecurityConfig, SecurityPlugin
+from litestar_security.typing import MissingDependencyError
+
+@get("/health", sync_to_thread=False)
+def health() -> str:
+    return "ok"
+
+app = Litestar(route_handlers=[health], openapi_config=None, plugins=[SecurityPlugin(SecurityConfig())])
+assert len(app.routes) == 1
+assert "litestar_security._cli" not in sys.modules
+
+try:
+    import litestar_security._cli  # noqa: F401
+except MissingDependencyError as error:
+    assert "litestar-security[cli]" in str(error), str(error)
+else:
+    raise AssertionError("expected MissingDependencyError when click is unavailable")
+"""
+    result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_falls_back_to_plain_click_when_rich_click_is_unavailable() -> None:
+    script = """
+import sys
+
+sys.modules["rich_click"] = None
+
+import click
+from litestar_security._cli import security_group
+
+assert isinstance(security_group, click.Group)
+assert security_group.name == "security"
+"""
+    result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr

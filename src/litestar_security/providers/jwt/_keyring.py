@@ -409,6 +409,7 @@ def build_local_jwks_handler(config: LocalJWKSConfig) -> HTTPRouteHandler:
             HTTP_304_NOT_MODIFIED: ResponseSpec(
                 data_container=None,
                 description="The client's entity tag already identifies the current key-set generation.",
+                generate_examples=False,
             )
         },
         summary="Local JSON Web Key Set",

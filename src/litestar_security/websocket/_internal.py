@@ -4,13 +4,16 @@ Nothing here depends on another module in the package, so each of them may
 import these freely.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 from string import hexdigits
 from typing import TYPE_CHECKING, NoReturn, cast
 from urllib.parse import urlsplit
 
-from litestar.exceptions import ImproperlyConfiguredException, WebSocketException
+from litestar.exceptions import WebSocketException
+
+from litestar_security._internal import aware_utc as _aware_utc
+from litestar_security._internal import exact_type, raise_config, strict_trimmed_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -21,7 +24,6 @@ __all__ = ()
 DEFAULT_UNAUTHENTICATED_CLOSE = 4401
 DEFAULT_UNAUTHORIZED_CLOSE = 4403
 DEFAULT_UNAVAILABLE_CLOSE = 1013
-_ASCII_CONTROL_LIMIT = 32
 RESERVED_QUERY_PARAMETERS = frozenset({"access_token", "authorization", "bearer", "jwt", "token"})
 HTTP_ORIGIN_PREFIXES = ("http://", "https://")
 _HTTP_DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -43,29 +45,17 @@ _MAXIMUM_HOST_LABEL_LENGTH = 63
 
 
 def strict_text(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and value.__class__ is str
-        and bool(value)
-        and value == value.strip()
-        and all(ord(character) >= _ASCII_CONTROL_LIMIT for character in value)
-    )
+    return strict_trimmed_text(value)
 
 
 def aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        message = "WebSocket connect token timestamp must be timezone-aware"
-        raise ValueError(message)
-    return value.astimezone(timezone.utc)
+    return _aware_utc(value, message="WebSocket connect token timestamp must be timezone-aware")
 
 
 def duration(value: object, name: str) -> timedelta:
-    if not isinstance(value, timedelta) or value.__class__ is not timedelta:
+    if not exact_type(value, timedelta) or value <= timedelta(0):
         configuration_error(f"WebSocket {name} must be positive")
-    duration = value
-    if duration <= timedelta(0):
-        configuration_error(f"WebSocket {name} must be positive")
-    return duration
+    return value
 
 
 def normalize_allowed_origins(value: object, *, native: bool = False) -> frozenset[str]:
@@ -92,7 +82,7 @@ def validate_origin(value: str, *, native: bool = False) -> None:
 
 
 def configuration_error(detail: str) -> NoReturn:
-    raise ImproperlyConfiguredException(detail=detail)
+    raise_config(detail)
 
 
 def transport_error(code: int, detail: str) -> NoReturn:

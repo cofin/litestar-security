@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from litestar_security.__metadata__ import __project__, __version__
 from litestar_security._docs import ROUTE_TAGS, RouteDocs
-from litestar_security._lazy import import_optional_attribute
+from litestar_security._typing import OAUTH_ROOT_EXPORTS, import_optional_attribute
 from litestar_security.authentication import (
     CSRF_REQUIRED_OPT_KEY,
     Authenticated,
@@ -73,7 +73,7 @@ from litestar_security.guards import (
     requires_tenant_role,
 )
 from litestar_security.headers import ContentSecurityPolicy, CSPMode, SecurityHeadersConfig, csp_nonce
-from litestar_security.plugin import CurrentUser, SecurityPlugin
+from litestar_security.plugin import CurrentUser, SecurityPlugin, SecurityRouteConfig
 from litestar_security.schema import ProblemDetail, RouteError, WireStruct
 from litestar_security.websocket import (
     AuthorizationSnapshotRefresher,
@@ -198,6 +198,7 @@ __all__ = (
     "SecurityContext",
     "SecurityHeadersConfig",
     "SecurityPlugin",
+    "SecurityRouteConfig",
     "SessionHandle",
     "SessionPersistenceUnavailableError",
     "SessionUnavailableError",
@@ -238,35 +239,7 @@ __all__ = (
     "websocket_policy_fingerprint",
 )
 
-_OAUTH_EXPORTS = frozenset({
-    "AESGCMOAuthTransactionProtector",
-    "AppleClientSecretSigner",
-    "AppleNativeExchange",
-    "AppleNativeExchangeOutcome",
-    "AppleNativeUser",
-    "AppleOAuthProvider",
-    "AppleServerNotification",
-    "AppleServerNotificationEventType",
-    "AppleServerNotificationPayload",
-    "AppleServerNotificationVerifier",
-    "AppleUserName",
-    "AppleUserProfile",
-    "GitHubOAuthProvider",
-    "OAuthAccountService",
-    "OAuthAccountStore",
-    "OAuthCallbackOutcome",
-    "OAuthConfig",
-    "OAuthConfirmation",
-    "OAuthFormPostCallback",
-    "OAuthLifecycle",
-    "OAuthLoginOutcome",
-    "OAuthProvider",
-    "OAuthReauthenticationOutcome",
-    "OAuthReauthenticationProvider",
-    "OAuthRevalidationOutcome",
-    "OAuthTransactionProtectorKey",
-    "OIDCReauthenticationPolicy",
-})
+_OAUTH_EXPORTS = OAUTH_ROOT_EXPORTS
 
 
 def __getattr__(name: str) -> Any:  # noqa: ANN401 - module lazy-export hooks are dynamically typed

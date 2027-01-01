@@ -283,7 +283,9 @@ def build_protected_resource_handler(config: ProtectedResourceConfig) -> HTTPRou
         ),
         responses={
             HTTP_304_NOT_MODIFIED: ResponseSpec(
-                data_container=None, description="The client's entity tag already identifies the current advertisement."
+                data_container=None,
+                description="The client's entity tag already identifies the current advertisement.",
+                generate_examples=False,
             )
         },
         summary="OAuth 2.0 protected resource metadata",

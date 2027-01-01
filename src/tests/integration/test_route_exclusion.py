@@ -1,7 +1,6 @@
 """Integration tests for path-pattern route exclusion."""
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from re import escape
 from secrets import token_hex
@@ -15,71 +14,32 @@ from litestar.config.csrf import CSRFConfig
 from litestar.exceptions import ImproperlyConfiguredException, LitestarWarning
 from litestar.openapi import OpenAPIConfig
 from litestar.openapi.spec import SecurityScheme
-from litestar.routes import ASGIRoute, BaseRoute, WebSocketRoute
+from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 from litestar.static_files import create_static_files_router
 from litestar.testing import TestClient
 from litestar.types import Receive, Scope, Send
 
 from litestar_security import PublicController, SecureController, SecurityConfig, SecurityPlugin
-from litestar_security.authentication import (
-    Authenticated,
-    AuthenticationEvidence,
-    AuthenticationMechanism,
-    InvalidCredentials,
-    NoCredentials,
-    PresentedCredential,
-    SecurityRuntimePlan,
-    required,
-)
-from litestar_security.context import Principal
+from litestar_security.authentication import AuthenticationMechanism, SecurityRuntimePlan, required
+from tests.fixtures.auth_stubs import HeaderAuthenticator, HeaderResolver, HeaderSlot, http_handler
 
 if TYPE_CHECKING:
     from litestar.handlers.base import BaseRouteHandler
 
 
-class _HeaderSlot:
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-    def extract(self, connection: Any) -> object:
-        value = cast("str | None", connection.headers.get(f"x-auth-{self.name.removeprefix('slot-')}"))
-        if value is None:
-            return NoCredentials()
-        if value != "valid":
-            return InvalidCredentials()
-        return PresentedCredential("user")
-
-
-class _HeaderAuthenticator:
-    participates_by_default = True
-
-    def __init__(self, name: str, slot: str) -> None:
-        self.name = name
-        self.slot = slot
-
-    async def authenticate(self, credential: object, _connection: object) -> Authenticated[str]:
-        return Authenticated(
-            claims=cast("str", credential),
-            evidence=AuthenticationEvidence(
-                mechanism=self.name, slot=self.slot, authenticated_at=datetime(2026, 8, 4, tzinfo=timezone.utc)
-            ),
-        )
-
-
-class _HeaderResolver:
-    async def resolve(self, claims: str) -> Principal[object]:
-        return Principal(id=claims)
+def _header_slot(name: str) -> HeaderSlot:
+    return HeaderSlot(name=name, expected="valid")
 
 
 def _api_team_config(*, exclude: Sequence[str] | str | None = None) -> SecurityConfig[object]:
     """Build a minimal two-mechanism configuration with optional path exclusion."""
     names = ("api-key", "service-jwt")
     return SecurityConfig(
-        slots=tuple(_HeaderSlot(name=f"slot-{name}") for name in names),  # type: ignore[arg-type]
+        slots=tuple(_header_slot(name=f"slot-{name}") for name in names),  # type: ignore[arg-type]
         mechanisms=tuple(
             AuthenticationMechanism(
-                authenticator=_HeaderAuthenticator(name=name, slot=f"slot-{name}"),  # type: ignore[arg-type]
-                resolver=_HeaderResolver(),
+                authenticator=HeaderAuthenticator(name=name, slot=f"slot-{name}"),  # type: ignore[arg-type]
+                resolver=HeaderResolver(),
                 scheme_name=name,
                 security_scheme=SecurityScheme(type="http", scheme="bearer"),
             )
@@ -92,11 +52,11 @@ def _api_team_config(*, exclude: Sequence[str] | str | None = None) -> SecurityC
 def _session_config() -> SecurityConfig[object]:
     """Build a session-capable configuration, which derives native CSRF coverage."""
     return SecurityConfig(
-        slots=(_HeaderSlot(name="slot-session"),),  # type: ignore[arg-type]
+        slots=(_header_slot(name="slot-session"),),  # type: ignore[arg-type]
         mechanisms=(
             AuthenticationMechanism(
-                authenticator=_HeaderAuthenticator(name="session", slot="slot-session"),  # type: ignore[arg-type]
-                resolver=_HeaderResolver(),
+                authenticator=HeaderAuthenticator(name="session", slot="slot-session"),  # type: ignore[arg-type]
+                resolver=HeaderResolver(),
                 scheme_name="session",
                 security_scheme=SecurityScheme(type="http", scheme="bearer"),
                 session_capable=True,
@@ -133,7 +93,9 @@ async def _declared_asgi(scope: Scope, receive: Receive, send: Send) -> None:
 def _plan(app: Litestar, route_type: type[BaseRoute], path: str) -> SecurityRuntimePlan:
     route = next(value for value in app.routes if isinstance(value, route_type) and value.path == path)
     handler = cast("BaseRouteHandler", route.route_handler)  # type: ignore[attr-defined]
-    return cast("SecurityRuntimePlan", handler.opt["litestar_security_plan"])
+    plan = app.plugins.get(SecurityPlugin).plan_for(handler)
+    assert plan is not None
+    return plan
 
 
 @pytest.fixture(name="static_directory")
@@ -374,7 +336,9 @@ def test_excluded_route_keeps_native_csrf_when_the_application_configures_it() -
         plugins=[SecurityPlugin(_session_config())],
     )
     handler = next(
-        route.route_handler_map["GET"][0] for route in app.routes if getattr(route, "path", None) == "/assets/app.css"
+        http_handler(route, "GET")
+        for route in app.routes
+        if isinstance(route, HTTPRoute) and route.path == "/assets/app.css"
     )
 
     assert "exclude_from_csrf" not in handler.opt

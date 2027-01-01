@@ -7,7 +7,7 @@ sets display order in the emitted document, presenting session and token login
 flows before account-repair and recovery flows.
 """
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,13 +16,12 @@ from litestar.exceptions import ImproperlyConfiguredException
 from litestar.openapi.datastructures import ResponseSpec
 from litestar.openapi.spec import Tag
 
+from litestar_security._compat import apply_router_docs
 from litestar_security._internal import FrozenDict
 from litestar_security.schema import ProblemDetail, RouteError
 
 if TYPE_CHECKING:
     from litestar import Router
-    from litestar.handlers import BaseRouteHandler
-    from litestar.handlers.http_handlers import HTTPRouteHandler
 
 __all__ = (
     "LOCAL_TAG_KEYS",
@@ -304,25 +303,17 @@ def apply_route_docs(router: "Router", docs: "RouteDocs") -> "Router":
     renames = {ROUTE_TAGS[key].name: name for key, name in docs.tags.items() if ROUTE_TAGS[key].name != name}
     if not renames and docs.operation_id is None and docs.route_name is None:
         return router
-    handlers: dict[int, HTTPRouteHandler] = {
-        id(handler): handler
-        for route in router.routes
-        for handler in cast("tuple[HTTPRouteHandler, ...]", getattr(route, "route_handlers", ()))
-    }
-    retagged: set[int] = set()
     operation_ids: set[str] = set()
     route_names: set[str] = set()
-    for handler in handlers.values():
-        for layer in _documentation_layers(handler, router):
-            if id(layer) in retagged:
-                continue
-            retagged.add(id(layer))
-            layer.tags = _renamed(layer.tags, renames)
-        handler.operation_id = _transformed(
-            cast("str | None", handler.operation_id), docs.operation_id, operation_ids, subject="operation_id"
-        )
-        handler.name = _transformed(handler.name, docs.route_name, route_names, subject="route name")
-    return router
+    return apply_router_docs(
+        router,
+        renames=renames,
+        rename_tags=_renamed,
+        transform_operation_id=lambda value: _transformed(
+            value, docs.operation_id, operation_ids, subject="operation_id"
+        ),
+        transform_route_name=lambda value: _transformed(value, docs.route_name, route_names, subject="route name"),
+    )
 
 
 def _renamed(tags: "Sequence[str] | None", renames: "Mapping[str, str]") -> "tuple[str, ...] | None":
@@ -340,17 +331,3 @@ def _transformed(
         raise ImproperlyConfiguredException(detail=message)
     seen.add(resolved)
     return resolved
-
-
-def _documentation_layers(handler: "BaseRouteHandler", router: "Router") -> "Iterator[Any]":
-    """Yield every ownership layer from one handler up to the router that owns it.
-
-    Litestar unions tags up the ownership chain, and a controller contributes its
-    class-level tags as an intermediate router, so renaming a group means visiting
-    every layer rather than the handler alone.
-    """
-    layer: Any = handler
-    while layer is not router:
-        yield layer
-        layer = layer.owner
-    yield router

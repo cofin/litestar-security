@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from anyio import sleep
 
+from litestar_security._internal import exact_str, exact_type
 from litestar_security.websocket._bindings import AuthorizationSnapshotRefresher, WebSocketRevocationSource
 from litestar_security.websocket._connect_tokens import MAXIMUM_CONNECT_TOKEN_TTL, WebSocketConnectTokenStore
 from litestar_security.websocket._internal import (
@@ -80,7 +81,7 @@ class WebSocketSecurityConfig:
             configuration_error("WebSocket connect token TTL cannot exceed its configured maximum")
 
         query_name_value = cast("object", self.connect_token_query_parameter)
-        if not isinstance(query_name_value, str) or query_name_value.__class__ is not str:
+        if not exact_str(query_name_value):
             configuration_error("WebSocket connect token query parameter must be text")
         query_name = query_name_value
         if (
@@ -107,7 +108,7 @@ class WebSocketSecurityConfig:
 
     @staticmethod
     def _validate_close_codes(value: object) -> None:
-        if not isinstance(value, WebSocketCloseCodes) or value.__class__ is not WebSocketCloseCodes:
+        if not exact_type(value, WebSocketCloseCodes):
             configuration_error("WebSocket close codes must use WebSocketCloseCodes")
         codes = value
         values = (codes.unauthenticated, codes.unauthorized, codes.verification_unavailable)
