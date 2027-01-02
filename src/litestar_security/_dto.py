@@ -47,7 +47,7 @@ from litestar_security._compat import (
 from litestar_security.schema import WirePolicy, WireStruct
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping
     from collections.abc import Set as AbstractSet
 
     import msgspec
@@ -114,10 +114,7 @@ def wire_dto(schema: "type[WireStruct]", policy: WirePolicy) -> "type[WireDTO[An
     return cached
 
 
-def union_wire_dto(
-    union: Any,  # noqa: ANN401 - a union of schemas is not itself a type
-    policy: WirePolicy,
-) -> "type[WireUnionDTO[Any]]":
+def union_wire_dto(union: Any, policy: WirePolicy) -> "type[WireUnionDTO[Any]]":
     """Build the DTO wrapper for a handler that returns one of several bodies.
 
     Args:
@@ -168,11 +165,7 @@ class WireBackend(WireBackendBase):
     _transfer_shapes: ClassVar[dict[tuple[Any, ...], tuple[Any, ...]]] = {}
 
     @classmethod
-    def transfer_model_for(
-        cls,
-        model_type: Any,  # noqa: ANN401 - Litestar hands a backend an unconstrained model
-        config: DTOConfig,
-    ) -> "type[msgspec.Struct] | None":
+    def transfer_model_for(cls, model_type: Any, config: DTOConfig) -> "type[msgspec.Struct] | None":
         """Return the struct already built for one model under one configuration.
 
         Args:
@@ -189,9 +182,9 @@ class WireBackend(WireBackendBase):
         cache_key = (*name_key, shape)
         return cls._transfer_models.get(cache_key)
 
-    def parse_model(  # noqa: PLR0913, PLR0917 - matches Litestar 2 and 3 DTOBackend.parse_model signature
+    def parse_model(  # noqa: PLR0917
         self,
-        model_type: Any,  # noqa: ANN401 - the signature Litestar reduces a model with
+        model_type: Any,
         exclude: "AbstractSet[str]",
         include: "AbstractSet[str]",
         rename_fields: dict[str, str],
@@ -277,10 +270,7 @@ class WireBackend(WireBackendBase):
         return cast("dict[int, tuple[Any, Any]]", store)
 
     @staticmethod
-    def _mirroring_defaults(
-        struct: "type[msgspec.Struct]",
-        model_type: Any,  # noqa: ANN401 - the model a transfer struct mirrors
-    ) -> "type[msgspec.Struct]":
+    def _mirroring_defaults(struct: "type[msgspec.Struct]", model_type: Any) -> "type[msgspec.Struct]":
         """Carry the model's ``omit_defaults`` onto the struct that replaces it on the wire."""
         config = getattr(model_type, "__struct_config__", None)
         if config is None or config.omit_defaults == struct.__struct_config__.omit_defaults:
@@ -301,13 +291,13 @@ class WireUnionBackend(DTOBackendBase):
 
     __slots__ = ("arm_backends",)
 
-    def __init__(  # noqa: PLR0913, PLR0917 - the signature Litestar constructs a backend with
+    def __init__(  # noqa: PLR0917
         self,
         dto_factory: "type[AbstractDTO[Any]]",
         field_definition: FieldDefinition,
         handler_id: str,
-        is_data_field: bool,  # noqa: FBT001 - same
-        model_type: Any,  # noqa: ANN401 - the union this backend was built for
+        is_data_field: bool,  # noqa: FBT001
+        model_type: Any,
         wrapper_attribute_name: str | None,
     ) -> None:
         """Compose one backend per struct arm."""
@@ -340,10 +330,11 @@ class WireUnionBackend(DTOBackendBase):
             annotation = build_annotation_for_backend(
                 arm, FieldDefinition.from_annotation(annotation), backend.transfer_model_type
             )
-        self.transfer_model_type = Union[tuple(transfer_arms)]  # type: ignore[assignment]  # noqa: UP007 - Union[] is the only form that accepts a tuple
+        union_type: Any = Union
+        self.transfer_model_type = union_type[tuple(transfer_arms)]
         self.annotation = annotation
 
-    def encode_data(self, data: Any) -> Any:  # noqa: ANN401 - Litestar transfers whatever the handler returned
+    def encode_data(self, data: Any) -> Any:
         """Transfer whichever arm the handler actually returned."""
         value: Any = data
         if self.wrapper_attribute_name is not None:
@@ -361,22 +352,19 @@ class WireUnionBackend(DTOBackendBase):
             response.content = self._encoded(inner, content)
         return response
 
-    def populate_data_from_raw(self, raw: bytes, asgi_connection: "ASGIConnection[Any, Any, Any, Any]") -> Any:  # noqa: ANN401 - the signature Litestar decodes a body with
+    def populate_data_from_raw(self, raw: bytes, asgi_connection: "ASGIConnection[Any, Any, Any, Any]") -> Any:
         """Reject a request body narrowed to a union."""
         del raw, asgi_connection
         message = "A generated request body cannot be narrowed to a union of schemas"
         raise ImproperlyConfiguredException(detail=message)
 
-    def _backend_for(self, value: Any) -> "WireBackend | None":  # noqa: ANN401 - any returned value may be an arm
+    def _backend_for(self, value: Any) -> "WireBackend | None":
         return next((backend for arm, backend in self.arm_backends.items() if isinstance(value, arm)), None)
 
     @staticmethod
-    def _encoded(backend: "WireBackend", value: Any) -> Any:  # noqa: ANN401 - transfers whatever the handler returned
+    def _encoded(backend: "WireBackend", value: Any) -> Any:
         """Transfer one value through a backend without inheriting Litestar's open return type."""
-        return cast(
-            "Any",
-            backend.encode_data(value),  # pyright: ignore[reportUnknownMemberType] - unparameterized alias
-        )
+        return cast("Any", backend.encode_data(value))
 
 
 class WireDTO(MsgspecDTO[T]):
@@ -385,13 +373,14 @@ class WireDTO(MsgspecDTO[T]):
     @classmethod
     def create_for_field_definition(
         cls, field_definition: FieldDefinition, handler_id: str, backend_cls: "type[DTOBackendBase] | None" = None
-    ) -> Any:  # noqa: ANN401 - returns DTOBackend on Litestar 3 and None on Litestar 2
+    ) -> Any:
         """Create this handler's backend, defaulting to the wire backend."""
-        return super().create_for_field_definition(
+        base_create = cast("Callable[..., Any]", super().create_for_field_definition)
+        return base_create(
             field_definition=field_definition, handler_id=handler_id, backend_cls=backend_cls or WireBackend
         )
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:  # noqa: ANN401 - the class creation keywords Python passes
+    def __init_subclass__(cls, **kwargs: Any) -> None:
         """Give every narrowed DTO class its own backend registry on Litestar 2."""
         super().__init_subclass__(**kwargs)
         init_dto_subclass(cls)
@@ -400,7 +389,7 @@ class WireDTO(MsgspecDTO[T]):
 class WireUnionDTO(WireDTO[T]):
     """A wire DTO for a handler that returns one of several bodies."""
 
-    def __class_getitem__(cls, annotation: Any) -> "type[WireUnionDTO[T]]":  # noqa: ANN401 - a union is not a type
+    def __class_getitem__(cls, annotation: Any) -> "type[WireUnionDTO[T]]":
         """Narrow this DTO to a union, which the base class refuses."""
         field_definition = FieldDefinition.from_annotation(annotation)
         config = cls.get_dto_config_from_annotated_type(field_definition) or DTOConfig()
@@ -420,7 +409,7 @@ class WireUnionDTO(WireDTO[T]):
     @classmethod
     def create_for_field_definition(
         cls, field_definition: FieldDefinition, handler_id: str, backend_cls: "type[DTOBackendBase] | None" = None
-    ) -> Any:  # noqa: ANN401 - returns DTOBackend on Litestar 3 and None on Litestar 2
+    ) -> Any:
         """Create one union backend for this handler."""
         del backend_cls
         if is_body_field(field_definition):
@@ -429,12 +418,13 @@ class WireUnionDTO(WireDTO[T]):
 
         def build() -> WireUnionBackend:
             inner, wrapper_attribute_name = cls._unwrap(field_definition)
+            dto_cls: type[Any] = cls
             return WireUnionBackend(
                 dto_factory=cls,
                 field_definition=inner,
                 handler_id=handler_id,
                 is_data_field=False,
-                model_type=cls.model_type,
+                model_type=dto_cls.model_type,
                 wrapper_attribute_name=wrapper_attribute_name,
             )
 
@@ -443,10 +433,11 @@ class WireUnionDTO(WireDTO[T]):
     @classmethod
     def _unwrap(cls, field_definition: FieldDefinition) -> tuple[FieldDefinition, str | None]:
         resolved = cls.resolve_model_type(field_definition=field_definition)
-        if resolved.annotation is cls.model_type or resolved.origin is None:
+        model_type: Any = cast("type[Any]", cls).model_type
+        if resolved.annotation is model_type or resolved.origin is None:
             return field_definition, None
         for candidate in resolved.inner_types:
-            if cls.resolve_model_type(candidate).annotation != cls.model_type:
+            if cls.resolve_model_type(candidate).annotation != model_type:
                 continue
             for attribute, attribute_type in cls.get_model_type_hints(resolved.origin).items():
                 if attribute_type.is_type_var or any(inner.is_type_var for inner in attribute_type.inner_types):
@@ -459,10 +450,7 @@ _DTO_TYPES: "WeakValueDictionary[tuple[Any, WirePolicy], type[WireDTO[Any]]]" = 
 _UNION_DTO_TYPES: "WeakValueDictionary[tuple[Any, WirePolicy], type[WireUnionDTO[Any]]]" = WeakValueDictionary()
 
 
-def _annotated(
-    annotation: Any,  # noqa: ANN401 - carries a schema or a union of them
-    policy: WirePolicy,
-) -> Any:  # noqa: ANN401 - an Annotated alias is not a type
+def _annotated(annotation: Any, policy: WirePolicy) -> Any:
     return Annotated[
         annotation,
         DTOConfig(
@@ -473,7 +461,7 @@ def _annotated(
     ]
 
 
-def _parse_handler_signature(fn: Any, signature_namespace: "Mapping[str, Any]") -> ParsedSignature:  # noqa: ANN401 - arbitrary handler callable
+def _parse_handler_signature(fn: Any, signature_namespace: "Mapping[str, Any]") -> ParsedSignature:
     raw_signature = inspect.signature(fn)
     params = tuple(raw_signature.parameters.values())
     target = (
@@ -484,11 +472,7 @@ def _parse_handler_signature(fn: Any, signature_namespace: "Mapping[str, Any]") 
     return ParsedSignature.from_fn(target, dict(signature_namespace))
 
 
-def _wire_dto_changes(
-    handler: Any,  # noqa: ANN401 - one of several Litestar handler types
-    signature_namespace: "Mapping[str, Any]",
-    policy: WirePolicy,
-) -> dict[str, Any]:
+def _wire_dto_changes(handler: Any, signature_namespace: "Mapping[str, Any]", policy: WirePolicy) -> dict[str, Any]:
     """Compute request, response, and error-response wire DTO updates for one route handler."""
     signature = _parse_handler_signature(handler.fn, signature_namespace)
     changes: dict[str, Any] = {}
@@ -529,5 +513,5 @@ def _wire_model(field_definition: FieldDefinition) -> tuple[Any, bool] | None:
     return None
 
 
-def _renames(annotation: Any) -> bool:  # noqa: ANN401 - classifies any annotation a handler declares
+def _renames(annotation: Any) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, WireStruct) and annotation.__wire_casing__

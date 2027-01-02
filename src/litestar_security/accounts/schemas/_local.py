@@ -1,7 +1,7 @@
 """Request and response payloads for the built-in local-auth routes."""
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 import msgspec
 
@@ -31,16 +31,16 @@ _DISPLAY_NAME = msgspec.Meta(description="An optional human-readable name to sto
 class LocalCredentials(WireStruct, frozen=True):
     """Password credentials accepted by generated login handlers."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"password"})
+
     identifier: Annotated[str, _IDENTIFIER]
     password: Annotated[str, msgspec.Meta(description="The account password.")]
-
-    def __repr__(self) -> str:
-        """Redact the presented password."""
-        return f"{type(self).__name__}(identifier={self.identifier!r}, password=<redacted>)"
 
 
 class LocalMFAChallenge(WireStruct, frozen=True):
     """A one-time challenge returned when password login requires MFA completion."""
+
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"challenge"})
 
     challenge: Annotated[str, msgspec.Meta(description="The opaque one-time challenge to present at completion.")]
     account_id: Annotated[str, msgspec.Meta(description="The account bound to this challenge.")]
@@ -59,17 +59,11 @@ class LocalMFAChallenge(WireStruct, frozen=True):
         ),
     ] = ()
 
-    def __repr__(self) -> str:
-        """Redact the opaque challenge credential."""
-        return (
-            f"{type(self).__name__}(challenge=<redacted>, account_id={self.account_id!r}, "
-            f"expires_at={self.expires_at!r}, methods={self.methods!r}, totp_method_ids={self.totp_method_ids!r}, "
-            f"code={self.code!r}, detail={self.detail!r})"
-        )
-
 
 class LocalMFACompletion(WireStruct, frozen=True):
     """Typed input that completes a pending password-login MFA challenge."""
+
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"challenge", "code"})
 
     challenge: Annotated[str, msgspec.Meta(description="The opaque one-time challenge from password login.")]
     account_id: Annotated[str, msgspec.Meta(description="The account identifier returned with the challenge.")]
@@ -79,43 +73,26 @@ class LocalMFACompletion(WireStruct, frozen=True):
         str | None, msgspec.Meta(description="The selected TOTP method identifier, when required.")
     ] = None
 
-    def __repr__(self) -> str:
-        """Redact the one-time challenge and factor proof."""
-        return (
-            f"{type(self).__name__}(challenge=<redacted>, account_id={self.account_id!r}, method={self.method!r}, "
-            f"code=<redacted>, method_id={self.method_id!r})"
-        )
-
 
 class LocalRegistration(WireStruct, frozen=True):
     """Typed public self-service registration input."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"password"})
+
     identifier: Annotated[str, _IDENTIFIER]
     password: Annotated[str, _NEW_PASSWORD]
     display_name: Annotated[str | None, _DISPLAY_NAME] = None
-
-    def __repr__(self) -> str:
-        """Redact the proposed password."""
-        return (
-            f"{type(self).__name__}(identifier={self.identifier!r}, password=<redacted>, "
-            f"display_name={self.display_name!r})"
-        )
 
 
 class LocalInvitationRegistration(WireStruct, frozen=True):
     """Typed invite-only self-service registration input."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"password", "invitation_token"})
+
     identifier: Annotated[str, _IDENTIFIER]
     password: Annotated[str, _NEW_PASSWORD]
     invitation_token: Annotated[str, msgspec.Meta(description="The single-use invitation token.")]
     display_name: Annotated[str | None, _DISPLAY_NAME] = None
-
-    def __repr__(self) -> str:
-        """Redact the proposed password and the single-use invitation token."""
-        return (
-            f"{type(self).__name__}(identifier={self.identifier!r}, password=<redacted>, "
-            f"invitation_token=<redacted>, display_name={self.display_name!r})"
-        )
 
 
 class LocalIdentifier(WireStruct, frozen=True):
@@ -127,26 +104,24 @@ class LocalIdentifier(WireStruct, frozen=True):
 class LocalToken(WireStruct, frozen=True):
     """Typed one-time or refresh-token request."""
 
-    token: Annotated[str, msgspec.Meta(description="The opaque token issued by a previous request.")]
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"token"})
 
-    def __repr__(self) -> str:
-        """Redact the presented token."""
-        return f"{type(self).__name__}(token=<redacted>)"
+    token: Annotated[str, msgspec.Meta(description="The opaque token issued by a previous request.")]
 
 
 class LocalPasswordReset(WireStruct, frozen=True):
     """Typed password recovery completion input."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"token", "password"})
+
     token: Annotated[str, msgspec.Meta(description="The single-use recovery token.")]
     password: Annotated[str, _NEW_PASSWORD]
-
-    def __repr__(self) -> str:
-        """Redact the recovery token and the replacement password."""
-        return f"{type(self).__name__}(token=<redacted>, password=<redacted>)"
 
 
 class LocalPasswordChange(WireStruct, frozen=True):
     """Typed authenticated password-change input."""
+
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"current_password", "password"})
 
     current_password: Annotated[str, msgspec.Meta(description="The caller's current password.")]
     password: Annotated[str, _NEW_PASSWORD]
@@ -159,12 +134,6 @@ class LocalPasswordChange(WireStruct, frozen=True):
             )
         ),
     ] = False
-
-    def __repr__(self) -> str:
-        """Redact both the current and the replacement password."""
-        return (
-            f"{type(self).__name__}(current_password=<redacted>, password=<redacted>, compromise={self.compromise!r})"
-        )
 
 
 class LocalAccount(WireStruct, frozen=True):

@@ -32,10 +32,9 @@ repos:
     # Must match the locked ruff. A hook on a different release enables a
     # different set of rules, so the gate and `uv run ruff` would disagree
     # about the same file.
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       - id: ruff-check
-        args: [--fix]
       - id: ruff-format
         types_or: [python, pyi, jupyter]
 

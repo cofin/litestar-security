@@ -6,14 +6,12 @@ OIDC ``userinfo_endpoint`` enrichment only after audience and expiry checks
 succeed.
 """
 
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from inspect import iscoroutinefunction
 from time import perf_counter
 from typing import Literal, cast
 
-import httpx2
 from litestar.status_codes import (
     HTTP_200_OK,
     HTTP_400_BAD_REQUEST,
@@ -22,8 +20,8 @@ from litestar.status_codes import (
     HTTP_429_TOO_MANY_REQUESTS,
     HTTP_500_INTERNAL_SERVER_ERROR,
 )
-from typing_extensions import Self
 
+from litestar_security._typing import Self
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationOutcome,
@@ -31,17 +29,22 @@ from litestar_security.authentication import (
     VerificationUnavailable,
 )
 from litestar_security.context import AuthenticationEvidence
+from litestar_security.providers._http import (
+    HTTPBackend,
+    HTTPOutcome,
+    HTTPPolicy,
+    HTTPTransport,
+    HTTPTransportError,
+    HTTPTransportInput,
+    _PinnedHTTPClient,
+    basic_auth_header,
+    decode_bounded_json_object,
+)
 from litestar_security.providers._internal import (
     AddressResolver,
-    BoundedBodyError,
-    EndpointPinError,
     JSONValue,
-    oauth_basic_auth,
     parse_retry_after,
-    pin_endpoint,
     raise_config,
-    read_bounded_json_object,
-    resolve_addresses,
     safe_observe,
     validate_https_endpoint,
     validate_metrics,
@@ -53,7 +56,7 @@ from litestar_security.providers.jwt import (
     normalize_opaque_claims,
 )
 from litestar_security.providers.jwt._internal import is_strict_identifier, strict_identifier
-from litestar_security.providers.oauth._provider import OAuthClientAuth, OAuthClientSecretFactory, OAuthHTTPPolicy
+from litestar_security.providers.oauth._provider import OAuthClientAuth, OAuthClientSecretFactory
 from litestar_security.providers.oauth._transactions import SecretStr
 from litestar_security.workers import SecurityMetrics
 
@@ -72,7 +75,6 @@ GOOGLE_USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
 
 _INVALID = InvalidCredentials()
 _UNAVAILABLE = VerificationUnavailable()
-_DEFAULT_MAXIMUM_TOKEN_BYTES = 16_384
 _MAXIMUM_JSON_DEPTH = 32
 _OPAQUE_METHODS = frozenset({"opaque-token"})
 _OPAQUE_TRAITS = frozenset({"federated"})
@@ -96,7 +98,7 @@ class OAuthIntrospectionVerifier:
         "_userinfo_endpoint",
     )
 
-    def __init__(  # noqa: PLR0913 - explicit trust, client auth, and SSRF transport seams
+    def __init__(
         self,
         config: OpaqueTokenValidationConfig,
         *,
@@ -105,13 +107,14 @@ class OAuthIntrospectionVerifier:
         client_secret: SecretStr | OAuthClientSecretFactory | None = None,
         client_auth: OAuthClientAuth = OAuthClientAuth.CLIENT_SECRET_BASIC,
         bearer_token: SecretStr | OAuthClientSecretFactory | None = None,
-        token_type_hint: Literal["access_token", "refresh_token"] | None = "access_token",  # noqa: S107 - RFC 7009 hint
+        token_type_hint: Literal["access_token", "refresh_token"] | None = "access_token",  # noqa: S107
         userinfo_endpoint: str | None = None,
-        http_policy: OAuthHTTPPolicy | None = None,
+        http_policy: HTTPPolicy | None = None,
         allow_private_hosts: bool = False,
         allow_loopback_http: bool = False,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        transport: HTTPTransportInput | None = None,
         resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
         metrics: SecurityMetrics | None = None,
     ) -> None:
         """Create a bounded RFC 7662 introspection verifier.
@@ -130,8 +133,9 @@ class OAuthIntrospectionVerifier:
             http_policy: Bounded timeout, connection, and response-byte policy.
             allow_private_hosts: Allow private/internal network addresses for internal IdPs.
             allow_loopback_http: Allow plain HTTP strictly to ``127.0.0.1``, ``::1``, or ``localhost``.
-            transport: Optional application or test ``httpx2`` transport.
+            transport: Optional application or test transport.
             resolver: Optional async DNS resolver for outbound pinning.
+            http_backend: Optional HTTP client backend selector.
             metrics: Optional :class:`~litestar_security.workers.SecurityMetrics` sink.
         """
         if not isinstance(cast("object", config), OpaqueTokenValidationConfig):
@@ -170,6 +174,7 @@ class OAuthIntrospectionVerifier:
             allow_loopback_http=allow_loopback_http,
             transport=transport,
             resolver=resolver,
+            http_backend=http_backend,
         )
 
     @property
@@ -182,7 +187,7 @@ class OAuthIntrospectionVerifier:
         """Return whether the owned HTTP client has been closed."""
         return self._http.closed
 
-    async def verify(  # noqa: PLR0911 - explicit fail-closed returns per RFC 7662 boundary
+    async def verify(  # noqa: PLR0911
         self, token: str, *, now: datetime
     ) -> AuthenticationOutcome[OpaqueTokenClaims]:
         """Introspect ``token`` and validate the returned claims against ``self.config``.
@@ -205,8 +210,8 @@ class OAuthIntrospectionVerifier:
             credentials = self._build_request_auth(token)
             if credentials is None:
                 return _UNAVAILABLE
-            auth, headers, form = credentials
-            document = await self._introspect(auth=auth, headers=headers, form=form)
+            headers, form = credentials
+            document = await self._introspect(headers=headers, form=form)
             if isinstance(document, (InvalidCredentials, VerificationUnavailable)):
                 return document
             active = document.get("active")
@@ -220,6 +225,13 @@ class OAuthIntrospectionVerifier:
         finally:
             safe_observe(self._metrics, "security.opaque.verify_duration", perf_counter() - started)
 
+    def _bind_default_transport(self, transport: HTTPTransport) -> None:
+        self._http.bind_default_transport(transport)
+
+    async def aopen(self) -> None:
+        """Re-open the owned HTTP client for reuse across lifespan cycles."""
+        await self._http.aopen()
+
     async def aclose(self) -> None:
         """Close the owned HTTP client idempotently."""
         await self._http.aclose()
@@ -232,40 +244,39 @@ class OAuthIntrospectionVerifier:
         """Close the verifier on context exit."""
         await self.aclose()
 
-    def _build_request_auth(self, token: str) -> tuple[httpx2.Auth | None, dict[str, str], dict[str, str]] | None:
+    def _build_request_auth(self, token: str) -> tuple[dict[str, str], dict[str, str]] | None:
         form: dict[str, str] = {"token": token}
         if self._token_type_hint is not None:
             form["token_type_hint"] = self._token_type_hint
-        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        headers = {"Accept": "application/json"}
         if self._bearer_token is not None:
             resolved_bearer = _resolve_secret(self._bearer_token)
             if resolved_bearer is None:
                 return None
             headers["Authorization"] = f"Bearer {resolved_bearer.get_secret_value()}"
-            return None, headers, form
+            return headers, form
         resolved_secret = _resolve_secret(cast("SecretStr | OAuthClientSecretFactory", self._client_secret))
         if resolved_secret is None:
             return None
         client_id = cast("str", self._client_id)
         if self._client_auth is OAuthClientAuth.CLIENT_SECRET_BASIC:
-            return oauth_basic_auth(client_id, resolved_secret.get_secret_value()), headers, form
+            headers["Authorization"] = basic_auth_header(
+                client_id, resolved_secret.get_secret_value(), form_encode=True
+            )
+            return headers, form
         form["client_id"] = client_id
         form["client_secret"] = resolved_secret.get_secret_value()
-        return None, headers, form
+        return headers, form
 
     async def _introspect(
-        self, *, auth: httpx2.Auth | None, headers: Mapping[str, str], form: Mapping[str, str]
+        self, *, headers: Mapping[str, str], form: Mapping[str, str]
     ) -> dict[str, JSONValue] | InvalidCredentials | VerificationUnavailable:
         try:
-            async with self._http.stream(
-                "POST", self._introspection_endpoint, headers=headers, auth=auth, data=form
-            ) as response:
-                if response.status_code != HTTP_200_OK:
-                    return _unavailable_for_response(response)
-                return await read_bounded_json_object(
-                    response, maximum_bytes=self._http.policy.maximum_response_bytes, maximum_depth=_MAXIMUM_JSON_DEPTH
-                )
-        except (BoundedBodyError, EndpointPinError, httpx2.HTTPError, TypeError, ValueError):
+            outcome = await self._http.exchange("POST", self._introspection_endpoint, headers=headers, data=form)
+            if outcome.status_code != HTTP_200_OK:
+                return _unavailable_for_outcome(outcome)
+            return decode_bounded_json_object(outcome, maximum_depth=_MAXIMUM_JSON_DEPTH)
+        except (HTTPTransportError, TypeError, ValueError):
             return _UNAVAILABLE
 
     @staticmethod
@@ -296,7 +307,7 @@ class GoogleTokenInfoVerifier:
 
     __slots__ = ("_config", "_http", "_metrics", "_tokeninfo_endpoint", "_userinfo_endpoint")
 
-    def __init__(  # noqa: PLR0913 - explicit Google audience, scope, and SSRF transport seams
+    def __init__(
         self,
         *,
         audiences: str | frozenset[str],
@@ -307,11 +318,12 @@ class GoogleTokenInfoVerifier:
         userinfo_endpoint: str | None = None,
         tokeninfo_endpoint: str = GOOGLE_TOKENINFO_ENDPOINT,
         issuer: str = GOOGLE_ISSUER,
-        http_policy: OAuthHTTPPolicy | None = None,
+        http_policy: HTTPPolicy | None = None,
         allow_private_hosts: bool = False,
         allow_loopback_http: bool = False,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        transport: HTTPTransportInput | None = None,
         resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
         metrics: SecurityMetrics | None = None,
     ) -> None:
         """Create a verifier for Google OAuth 2.0 opaque bearer tokens.
@@ -329,8 +341,9 @@ class GoogleTokenInfoVerifier:
             http_policy: Bounded timeout, connection, and response-byte policy.
             allow_private_hosts: Allow private/internal addresses when pointing to a proxy/emulator.
             allow_loopback_http: Allow plain HTTP strictly to ``127.0.0.1``, ``::1``, or ``localhost``.
-            transport: Optional application or test ``httpx2`` transport.
+            transport: Optional application or test transport.
             resolver: Optional async DNS resolver for outbound pinning.
+            http_backend: Optional HTTP client backend selector.
             metrics: Optional :class:`~litestar_security.workers.SecurityMetrics` sink.
         """
         normalized_audiences = _normalize_identifier_set(audiences, label="Google tokeninfo audiences", required=True)
@@ -369,6 +382,7 @@ class GoogleTokenInfoVerifier:
             allow_loopback_http=allow_loopback_http,
             transport=transport,
             resolver=resolver,
+            http_backend=http_backend,
         )
 
     @property
@@ -415,6 +429,13 @@ class GoogleTokenInfoVerifier:
         finally:
             safe_observe(self._metrics, "security.opaque.verify_duration", perf_counter() - started)
 
+    def _bind_default_transport(self, transport: HTTPTransport) -> None:
+        self._http.bind_default_transport(transport)
+
+    async def aopen(self) -> None:
+        """Re-open the owned HTTP client for reuse across lifespan cycles."""
+        await self._http.aopen()
+
     async def aclose(self) -> None:
         """Close the owned HTTP client idempotently."""
         await self._http.aclose()
@@ -428,17 +449,15 @@ class GoogleTokenInfoVerifier:
         await self.aclose()
 
     async def _fetch_tokeninfo(self, token: str) -> dict[str, JSONValue] | InvalidCredentials | VerificationUnavailable:
-        headers = {"Accept": "application/json", "Accept-Encoding": "identity", "Authorization": f"Bearer {token}"}
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         try:
-            async with self._http.stream("POST", self._tokeninfo_endpoint, headers=headers) as response:
-                if response.status_code in {HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED}:
-                    return _INVALID
-                if response.status_code != HTTP_200_OK:
-                    return _unavailable_for_response(response)
-                return await read_bounded_json_object(
-                    response, maximum_bytes=self._http.policy.maximum_response_bytes, maximum_depth=_MAXIMUM_JSON_DEPTH
-                )
-        except (BoundedBodyError, EndpointPinError, httpx2.HTTPError, TypeError, ValueError):
+            outcome = await self._http.exchange("POST", self._tokeninfo_endpoint, headers=headers)
+            if outcome.status_code in {HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED}:
+                return _INVALID
+            if outcome.status_code != HTTP_200_OK:
+                return _unavailable_for_outcome(outcome)
+            return decode_bounded_json_object(outcome, maximum_depth=_MAXIMUM_JSON_DEPTH)
+        except (HTTPTransportError, TypeError, ValueError):
             return _UNAVAILABLE
 
     @staticmethod
@@ -472,85 +491,52 @@ class GoogleTokenInfoVerifier:
 class _OpaqueHTTPClient:
     """Shared bounded, DNS-pinned HTTP client for opaque bearer verification."""
 
-    __slots__ = ("_allow_loopback_http", "_allow_private_hosts", "_client", "_closed", "_resolver", "policy")
+    __slots__ = ("_http",)
 
     def __init__(
         self,
         *,
-        policy: OAuthHTTPPolicy | None,
+        policy: HTTPPolicy | None,
         allow_private_hosts: bool,
         allow_loopback_http: bool,
-        transport: httpx2.AsyncBaseTransport | None,
+        transport: HTTPTransportInput | None,
         resolver: AddressResolver | None,
+        http_backend: HTTPBackend | None,
     ) -> None:
-        if policy is not None and policy.__class__ is not OAuthHTTPPolicy:
-            raise_config("Opaque verifier HTTP policy must be an OAuthHTTPPolicy")
-        if allow_private_hosts.__class__ is not bool:
-            raise_config("Opaque verifier allow_private_hosts must be a boolean")
-        if allow_loopback_http.__class__ is not bool:
-            raise_config("Opaque verifier allow_loopback_http must be a boolean")
-        self.policy = policy or OAuthHTTPPolicy()
-        self._allow_private_hosts = allow_private_hosts
-        self._allow_loopback_http = allow_loopback_http
-        self._resolver = resolver or resolve_addresses
-        self._closed = False
-        self._client = httpx2.AsyncClient(
-            follow_redirects=False,
-            limits=httpx2.Limits(
-                max_connections=self.policy.maximum_connections,
-                max_keepalive_connections=self.policy.maximum_connections,
-            ),
-            timeout=httpx2.Timeout(
-                connect=self.policy.connect_timeout,
-                read=self.policy.read_timeout,
-                write=self.policy.write_timeout,
-                pool=self.policy.pool_timeout,
-            ),
+        self._http = _PinnedHTTPClient(
+            policy=policy,
+            allow_private_hosts=allow_private_hosts,
+            allow_loopback_http=allow_loopback_http,
             transport=transport,
-            trust_env=False,
-            verify=True,
+            resolver=resolver,
+            http_backend=http_backend,
         )
 
     @property
-    def closed(self) -> bool:
-        return self._closed
+    def policy(self) -> HTTPPolicy:
+        return self._http.policy
 
-    @asynccontextmanager
-    async def stream(
-        self,
-        method: str,
-        endpoint: str,
-        *,
-        headers: Mapping[str, str],
-        auth: httpx2.Auth | None = None,
-        data: Mapping[str, str] | None = None,
-    ) -> AsyncGenerator[httpx2.Response, None]:
-        url, host, sni_hostname = await pin_endpoint(
-            endpoint,
-            resolver=self._resolver,
-            allow_private_hosts=self._allow_private_hosts,
-            allow_loopback_http=self._allow_loopback_http,
-        )
-        request_headers = {**{name: value for name, value in headers.items() if name.lower() != "host"}, "Host": host}
-        async with self._client.stream(
-            method, url, headers=request_headers, auth=auth, data=data, extensions={"sni_hostname": sni_hostname}
-        ) as response:
-            yield response
+    @property
+    def closed(self) -> bool:
+        return self._http.closed
+
+    async def exchange(
+        self, method: str, endpoint: str, *, headers: Mapping[str, str], data: Mapping[str, str] | None = None
+    ) -> HTTPOutcome:
+        return await self._http.exchange(method, endpoint, headers=headers, data=data)
 
     async def fetch_userinfo(
         self, endpoint: str, token: str
     ) -> dict[str, JSONValue] | InvalidCredentials | VerificationUnavailable:
-        headers = {"Accept": "application/json", "Accept-Encoding": "identity", "Authorization": f"Bearer {token}"}
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         try:
-            async with self.stream("GET", endpoint, headers=headers) as response:
-                if response.status_code in {HTTP_401_UNAUTHORIZED, HTTP_403_FORBIDDEN}:
-                    return _INVALID
-                if response.status_code != HTTP_200_OK:
-                    return _unavailable_for_response(response)
-                return await read_bounded_json_object(
-                    response, maximum_bytes=self.policy.maximum_response_bytes, maximum_depth=_MAXIMUM_JSON_DEPTH
-                )
-        except (BoundedBodyError, EndpointPinError, httpx2.HTTPError, TypeError, ValueError):
+            outcome = await self._http.exchange("GET", endpoint, headers=headers)
+            if outcome.status_code in {HTTP_401_UNAUTHORIZED, HTTP_403_FORBIDDEN}:
+                return _INVALID
+            if outcome.status_code != HTTP_200_OK:
+                return _unavailable_for_outcome(outcome)
+            return decode_bounded_json_object(outcome, maximum_depth=_MAXIMUM_JSON_DEPTH)
+        except (HTTPTransportError, TypeError, ValueError):
             return _UNAVAILABLE
 
     async def finalize_claims(
@@ -578,16 +564,20 @@ class _OpaqueHTTPClient:
             claims = enriched
         return _authenticated_outcome(claims, now=now)
 
+    def bind_default_transport(self, transport: HTTPTransport) -> None:
+        self._http.bind_default_transport(transport)
+
+    async def aopen(self) -> None:
+        await self._http.aopen()
+
     async def aclose(self) -> None:
-        if not self._closed:
-            self._closed = True
-            await self._client.aclose()
+        await self._http.aclose()
 
 
-def _unavailable_for_response(response: httpx2.Response) -> VerificationUnavailable:
+def _unavailable_for_outcome(outcome: HTTPOutcome) -> VerificationUnavailable:
     retry_after = (
-        parse_retry_after(response.headers)
-        if response.status_code == HTTP_429_TOO_MANY_REQUESTS or response.status_code >= HTTP_500_INTERNAL_SERVER_ERROR
+        parse_retry_after(outcome.headers)
+        if outcome.status_code == HTTP_429_TOO_MANY_REQUESTS or outcome.status_code >= HTTP_500_INTERNAL_SERVER_ERROR
         else None
     )
     return VerificationUnavailable(retry_after=retry_after)
@@ -616,7 +606,7 @@ def _resolve_secret(value: SecretStr | OAuthClientSecretFactory) -> SecretStr | 
         return value if value.__class__ is SecretStr else None
     try:
         resolved = value()
-    except Exception:  # noqa: BLE001 - sanitize secret factory failures into unavailable outcome
+    except Exception:  # noqa: BLE001
         return None
     return resolved if resolved.__class__ is SecretStr else None
 

@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout }}
     env:
       PYTHON_VERSION: ${{ inputs.python-version }}
+      UV_NO_SYNC: "1"
     defaults:
       run:
         shell: bash
@@ -50,7 +51,7 @@ jobs:
         run: uv python install "$PYTHON_VERSION"
 
       - name: Install test dependencies
-        run: uv sync --group tests --all-extras --python "$PYTHON_VERSION"
+        run: uv sync --locked --no-dev --group tests --all-extras --python "$PYTHON_VERSION"
 
       - name: Test
         if: ${{ !inputs.coverage && !inputs.shuffle }}
@@ -71,7 +72,7 @@ jobs:
           uv build --wheel --out-dir /tmp/litestar-security-dist
           uv venv --python "$PYTHON_VERSION" /tmp/litestar-security-wheel
           wheels=(/tmp/litestar-security-dist/*.whl)
-          uv pip install --python /tmp/litestar-security-wheel/bin/python "${wheels[0]}[argon2,mfa,oauth,passkeys]"
+          uv pip install --python /tmp/litestar-security-wheel/bin/python "${wheels[0]}[argon2,httpx,mfa,passkeys]"
           cd /tmp
           /tmp/litestar-security-wheel/bin/python -I - <<'PY'
           from importlib.resources import files
@@ -90,6 +91,7 @@ jobs:
           assert files("litestar_security").joinpath("py.typed").is_file()
           assert "pytest" not in sys.modules
           assert "click" not in sys.modules
+          assert "httpx2" not in sys.modules
           assert "rich" not in sys.modules
           PY
           uv pip install --python /tmp/litestar-security-wheel/bin/python "${wheels[0]}[cli]" "litestar[cli]"

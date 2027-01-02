@@ -34,7 +34,7 @@ jobs:
         env:
           RELEASE_PYTHONS: "3.14"
         run: |
-          uv sync --locked --group build --python 3.14
+          uv sync --locked --no-dev --group build --python 3.14
           uv run --no-sync python tools/check_release.py
 
       - name: Build package

@@ -108,7 +108,9 @@ def aware_utc(value: datetime) -> datetime:
 
 
 def numeric_date(value: JSONValue | None, *, allow_float: bool = False) -> datetime | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float) if allow_float else int):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not allow_float and isinstance(value, float):
         return None
     try:
         return datetime.fromtimestamp(value, tz=timezone.utc)
@@ -124,29 +126,20 @@ def optional_identifier(value: JSONValue | None) -> str | None:
 
 def strict_identifier_value(value: str) -> str:
     identifier: object = value
-    if (
-        not isinstance(identifier, str)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or not is_strict_identifier(identifier)
-    ):
+    if not isinstance(identifier, str) or not is_strict_identifier(identifier):
         raise_value("Access-token identifiers must be non-empty normalized strings")
     return identifier
 
 
 def strict_scope_value(value: str) -> str:
     scope: object = value
-    if (
-        not isinstance(scope, str)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or not is_scope_token(scope)
-    ):
+    if not isinstance(scope, str) or not is_scope_token(scope):
         raise_value("Access-token scope values must be OAuth scope tokens")
     return scope
 
 
 def strict_key_id(value: str) -> str:
     key_id: object = value
-    if (
-        not isinstance(key_id, str)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or not is_strict_identifier(key_id)
-    ):
+    if not isinstance(key_id, str) or not is_strict_identifier(key_id):
         raise_config("Local key id must be a non-empty normalized string")
     return key_id

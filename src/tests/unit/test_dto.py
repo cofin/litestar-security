@@ -66,9 +66,9 @@ def test_narrowed_wire_dto_classes_do_not_share_a_backend_registry() -> None:
     camel = wire_dto(LocalAccount, CAMEL)
 
     if HAS_DTO_CODEGEN_BACKEND:
-        assert snake._dto_backends is not camel._dto_backends  # noqa: SLF001 - the registry is the point of the test
+        assert snake._dto_backends is not camel._dto_backends  # noqa: SLF001
     else:
-        assert snake._transfer_model_infos is not camel._transfer_model_infos  # noqa: SLF001, attr-defined
+        assert snake._transfer_model_infos is not camel._transfer_model_infos  # noqa: SLF001
 
 
 def test_the_configured_nesting_depth_covers_every_generated_schema() -> None:

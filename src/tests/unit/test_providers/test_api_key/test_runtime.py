@@ -17,7 +17,6 @@ from litestar_security.authentication import (
     PresentedCredential,
     VerificationUnavailable,
 )
-from litestar_security.config import BlockingIntegration
 from litestar_security.context import CredentialRestrictions, Principal
 from litestar_security.providers.api_key import (
     APIKeyClaims,
@@ -27,6 +26,7 @@ from litestar_security.providers.api_key import (
     BufferedAPIKeyUsage,
     IssuedAPIKey,
 )
+from litestar_security.workers import BlockingIntegration
 from tests.fixtures.collaborators import MemoryAPIKeyStore, build_api_key_store
 from tests.fixtures.collaborators import RecordingAPIKeyResolver as _Resolver
 from tests.fixtures.collaborators import RecordingAPIKeyUsageSink as _UsageSink
@@ -239,13 +239,13 @@ async def test_blocking_api_key_store_is_normalized_once_per_runtime(monkeypatch
     resolver = _Resolver()
     current_thread = get_ident()
     submissions: list[object] = []
-    run_sync = workers_module.to_thread.run_sync
+    run_in_worker = workers_module.run_in_worker
 
-    async def count_submission(function: object, **kwargs: object) -> object:
+    async def count_submission(function: object, *args: object, **kwargs: object) -> object:
         submissions.append(function)
-        return await run_sync(function, **kwargs)  # type: ignore[arg-type]
+        return await run_in_worker(function, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(workers_module.to_thread, "run_sync", count_submission)
+    monkeypatch.setattr(workers_module, "run_in_worker", count_submission)
 
     _, first_mechanism, first_service = config.build(resolver, clock=lambda: _NOW)
     second_service = config.build(resolver, clock=lambda: _NOW)[2]
@@ -269,13 +269,13 @@ async def test_direct_async_api_key_store_never_submits_worker(monkeypatch: pyte
     config = APIKeyConfig(store=store, pepper=_PEPPER)
     service = config.build(_Resolver(), clock=lambda: _NOW)[2]
     submissions: list[object] = []
-    run_sync = workers_module.to_thread.run_sync
+    run_in_worker = workers_module.run_in_worker
 
-    async def count_submission(function: object, **kwargs: object) -> object:
+    async def count_submission(function: object, *args: object, **kwargs: object) -> object:
         submissions.append(function)
-        return await run_sync(function, **kwargs)  # type: ignore[arg-type]
+        return await run_in_worker(function, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(workers_module.to_thread, "run_sync", count_submission)
+    monkeypatch.setattr(workers_module, "run_in_worker", count_submission)
 
     issued = await service.issue(subject_id="subject-1")
     await service.revoke(issued.key_id)
@@ -310,7 +310,7 @@ async def test_api_key_runtime_rejects_invalid_rotation_clock_and_builder_inputs
     config = APIKeyConfig(store=store, pepper=_PEPPER)
     _, mechanism, _ = config.build(
         resolver,
-        clock=lambda: datetime(2026, 7, 28),  # noqa: DTZ001 - intentional naive rejection fixture
+        clock=lambda: datetime(2026, 7, 28),  # noqa: DTZ001
         entropy=lambda length: b"e" * length,
     )
     issued, record = APIKeyCodec(pepper=_PEPPER, entropy=lambda length: b"e" * length).issue(subject_id="subject-1")
@@ -404,7 +404,7 @@ _KEY_B = "lsk_bGxsbGxsbGxsbGxs_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 )
 def test_api_key_slot_extracts_authorization_bearer_and_validates_coexistence(
     headers: list[tuple[bytes, bytes]],
-    coexists_with_bearer_slot: bool,  # noqa: FBT001 - pytest parametrize fixture
+    coexists_with_bearer_slot: bool,  # noqa: FBT001
     expected: object,
 ) -> None:
     store = build_api_key_store()

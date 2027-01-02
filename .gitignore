@@ -18,7 +18,7 @@ __pycache__/
 .cache/
 .mypy_cache/
 .pytest_cache/
-.pyright/
+.zuban_cache/
 .ruff_cache/
 .tox/
 .nox/

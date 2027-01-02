@@ -40,7 +40,7 @@ _BINDING_ID = "sb_aWlpaWlpaWlpaWlpaWlpaQ"
 
 
 def test_native_session_legacy_v1_decode_does_not_synthesize_password_assurance() -> None:
-    authentication = sessions_module._decode_session_authentication(  # noqa: SLF001 - decode contract regression
+    authentication = sessions_module._decode_session_authentication(  # noqa: SLF001
         {
             "version": 1,
             "session_id": "bm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm4",
@@ -135,44 +135,6 @@ async def test_native_session_remains_authenticated_after_step_up_assurance_expi
     authenticated_connection.scope["auth"] = SecurityContext(session=NullSessionHandle(), evidence=(outcome.evidence,))
     decision = requires_assurance(methods={"totp"}, clock=lambda: current[0]).decide(authenticated_connection)
     assert decision.code == "missing_assurance"
-
-
-async def test_native_session_configured_resolver_uses_one_consistent_read() -> None:
-    store = _NativeSessionStore()
-    calls: list[tuple[str, str, datetime]] = []
-
-    class Resolver:
-        async def resolve_user_auth_session(
-            self, session_id: str, account_id: str, *, now: datetime
-        ) -> accounts_module.ResolvedUserAuthSession[object] | None:
-            calls.append((session_id, account_id, now))
-            session = store.records.get(session_id)
-            account = store.account
-            if session is None or account is None or account.account_id != account_id:
-                return None
-            return accounts_module.ResolvedUserAuthSession(session=session, account=account)
-
-    auth = accounts_module.NativeSessionAuth(
-        accounts=store,
-        binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32),
-        resolver=Resolver(),
-        clock=lambda: _JWT_NOW,
-        entropy=_SessionEntropy(),
-    )
-    browser_session: dict[str, object] = {}
-    connection = _native_session_connection(browser_session)
-    established = await auth.establish(connection, cast("accounts_module.LocalAccountState[object]", store.account))
-    assert isinstance(established, accounts_module.SessionAuthentication)
-    authenticated_connection = _native_session_connection(
-        browser_session, binding_token=_queued_binding_token(connection)
-    )
-    extraction = auth.extract(authenticated_connection)
-    assert isinstance(extraction, PresentedCredential)
-
-    outcome = await auth.authenticate(extraction.value, authenticated_connection)
-
-    assert isinstance(outcome, Authenticated)
-    assert calls == [(established.session_id, "account-1", _JWT_NOW)]
 
 
 async def test_native_session_establish_authenticate_touch_and_rebind_are_fixation_safe(
@@ -600,7 +562,7 @@ async def test_native_session_lists_safe_summaries_and_websocket_lifecycle_is_re
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        ("accounts", object(), "account, epoch"),
+        ("accounts", object(), "AccountStore"),
         ("binding", object(), "SessionBindingConfig"),
         ("clock", None, "hooks"),
         ("entropy", None, "hooks"),
@@ -982,7 +944,7 @@ def test_native_session_contracts_reject_malformed_state(
 def _encoded_session_authentication(
     *, session_id: str = _SESSION_ID, binding_id: str = _BINDING_ID
 ) -> dict[str, object]:
-    return sessions_module.NativeSessionAuth._encode_authentication(  # noqa: SLF001 - build canonical native session payload
+    return sessions_module.NativeSessionAuth._encode_authentication(  # noqa: SLF001
         accounts_module.SessionAuthentication(
             session_id=session_id,
             binding_id=binding_id,
@@ -1113,6 +1075,306 @@ def test_request_transport_binding_resolution_order(
     )
 
     assert sessions_module.request_transport_binding(connection) == expected
+
+
+async def test_native_session_activate_password_rebind_clears_unpreserved_keys() -> None:
+    store = _NativeSessionStore()
+    auth = accounts_module.NativeSessionAuth(
+        accounts=store,
+        binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32, preserve_session_keys=("locale",)),
+        clock=lambda: _JWT_NOW,
+        entropy=_SessionEntropy(),
+    )
+    session: dict[str, object] = {"locale": "en-US", "stale_csrf_or_cart": "stale"}
+    connection = _native_session_connection(session)
+    current = await auth.establish(connection, cast("accounts_module.LocalAccountState[object]", store.account))
+    assert isinstance(current, accounts_module.SessionAuthentication)
+    session["locale"] = "fr-FR"
+    session["stale_csrf_or_cart"] = "pre-rebind"
+
+    plan = auth.prepare_password_rebind(connection, cast("accounts_module.LocalAccountState[object]", store.account))
+    assert isinstance(plan, accounts_module.SessionRebindPlan)
+    replacement = replace(plan.command, security_epoch=2)
+    event = accounts_module.SecurityEvent(
+        event_id="event",
+        occurred_at=_JWT_NOW,
+        operation="local.password.session_rebind",
+        outcome="rebound",
+        account_id="account-1",
+    )
+    assert await store.rebind(plan.prior_session_id, replacement, event=event)
+
+    assert await auth.activate_password_rebind(connection, plan, 2)
+    assert session["locale"] == "fr-FR"
+    assert "stale_csrf_or_cart" not in session
+    payload = cast("dict[str, object]", session["_litestar_security"])
+    assert payload["session_id"] == replacement.session_id
+    assert payload["security_epoch"] == 2
+    assert _queued_binding_token(connection) == plan.binding_token
+
+
+@pytest.mark.parametrize("contract", ["record", "create"])
+@pytest.mark.parametrize(
+    ("external_fields", "valid"),
+    [
+        (
+            {
+                "external_provider": "oidc-main",
+                "external_issuer": "https://issuer.example.com",
+                "external_subject": "sub-123",
+                "external_sid": "sid-456",
+            },
+            True,
+        ),
+        ({"external_provider": "oidc-main", "external_issuer": "https://issuer.example.com"}, True),
+        ({"external_provider": "oidc-main"}, True),
+        ({"external_issuer": "https://issuer.example.com"}, True),
+        ({"external_sid": "sid-456"}, False),
+        ({"external_subject": "sub-123"}, False),
+        ({"external_provider": "oidc-main", "external_sid": "sid-456"}, False),
+        ({"external_issuer": "https://issuer.example.com", "external_sid": "sid-456"}, False),
+        ({"external_provider": "oidc-main", "external_subject": "sub-123"}, False),
+        ({"external_provider": " ", "external_issuer": "https://issuer.example.com", "external_sid": "sid-456"}, False),
+        ({"external_provider": "oidc-main", "external_issuer": "", "external_sid": "sid-456"}, False),
+        (
+            {"external_provider": "oidc-main", "external_issuer": "https://issuer.example.com", "external_sid": " "},
+            False,
+        ),
+        (
+            {
+                "external_provider": "oidc-main",
+                "external_issuer": "https://issuer.example.com",
+                "external_subject": "\t",
+            },
+            False,
+        ),
+    ],
+)
+def test_session_external_oidc_binding_invariants(
+    contract: str, external_fields: dict[str, str], *, valid: bool
+) -> None:
+    kwargs: dict[str, object] = {
+        "session_id": _SESSION_ID,
+        "binding_id": _BINDING_ID,
+        "binding_digest": b"d" * 32,
+        "account_id": "account-1",
+        "security_epoch": 1,
+        "created_at": _ACCOUNT_NOW,
+        "authenticated_at": _ACCOUNT_NOW,
+        "expires_at": _ACCOUNT_NOW + timedelta(hours=1),
+        **external_fields,
+    }
+    if contract == "record":
+        kwargs["last_seen_at"] = _ACCOUNT_NOW
+        factory: type[object] = accounts_module.UserAuthSession
+    else:
+        factory = accounts_module.CreateSessionCommand
+
+    if valid:
+        record = factory(**kwargs)
+        for key, expected in external_fields.items():
+            assert getattr(record, key) == expected
+    else:
+        with pytest.raises(ValueError, match="external"):
+            factory(**kwargs)
+
+
+class _AccountOnlyPort:
+    def __init__(self, base_store: _NativeSessionStore) -> None:
+        self._base_store = base_store
+
+    async def find_for_login(self, normalized_identifier: str) -> accounts_module.LocalAccountState[object] | None:
+        return await self._base_store.find_for_login(normalized_identifier)
+
+    async def get_by_id(self, account_id: str) -> accounts_module.LocalAccountState[object] | None:
+        return await self._base_store.get_by_id(account_id)
+
+    async def current_epoch(self, account_id: str) -> int | None:
+        return await self._base_store.current_epoch(account_id)
+
+    async def create_account(
+        self,
+        command: accounts_module.RegistrationCommand,
+        *,
+        verified: bool,
+        now: datetime,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RegistrationOutcome[object]:
+        return await self._base_store.create_account(command, verified=verified, now=now, event=event)
+
+    async def mark_verified(
+        self, account_id: str, *, now: datetime, event: accounts_module.SecurityEvent
+    ) -> accounts_module.VerificationOutcome:
+        return await self._base_store.mark_verified(account_id, now=now, event=event)
+
+    async def bump_epoch(
+        self, account_id: str, *, expected_epoch: int, event: accounts_module.SecurityEvent
+    ) -> accounts_module.PasswordChangeOutcome:
+        return await self._base_store.bump_epoch(account_id, expected_epoch=expected_epoch, event=event)
+
+
+class _SplitSessionStorePort:
+    def __init__(self, base_store: _NativeSessionStore) -> None:
+        self._base_store = base_store
+        self.resolve_calls: list[tuple[str, str, datetime]] = []
+        self.external_revocations: list[tuple[str, str, str | None, str | None]] = []
+
+    async def create(
+        self, command: accounts_module.CreateSessionCommand, *, event: accounts_module.SecurityEvent
+    ) -> accounts_module.UserAuthSession:
+        del event
+        self._base_store.commands.append(command)
+        record = accounts_module.UserAuthSession(
+            session_id=command.session_id,
+            binding_id=command.binding_id,
+            binding_digest=command.binding_digest,
+            account_id=command.account_id,
+            security_epoch=command.security_epoch,
+            created_at=command.created_at,
+            authenticated_at=command.authenticated_at,
+            last_seen_at=command.created_at,
+            expires_at=command.expires_at,
+            display_metadata=command.display_metadata,
+            external_provider=command.external_provider,
+            external_issuer=command.external_issuer,
+            external_subject=command.external_subject,
+            external_sid=command.external_sid,
+        )
+        self._base_store.records[record.session_id] = record
+        return record
+
+    async def get(self, session_id: str) -> accounts_module.UserAuthSession | None:
+        return await self._base_store.get(session_id)
+
+    async def list_for_account(self, account_id: str) -> list[accounts_module.UserAuthSession]:
+        return await self._base_store.list_for_account(account_id)
+
+    async def touch(self, session_id: str, *, now: datetime) -> accounts_module.UserAuthSession | None:
+        return await self._base_store.touch(session_id, now=now)
+
+    async def revoke_session_for_account(
+        self, account_id: str, session_id: str, *, event: accounts_module.SecurityEvent
+    ) -> bool:
+        return await self._base_store.revoke_session_for_account(account_id, session_id, event=event)
+
+    async def revoke_sessions_for_account(self, account_id: str, *, event: accounts_module.SecurityEvent) -> int:
+        return await self._base_store.revoke_sessions_for_account(account_id, event=event)
+
+    async def revoke_other_sessions(
+        self, account_id: str, session_id: str, *, event: accounts_module.SecurityEvent
+    ) -> int:
+        return await self._base_store.revoke_other_sessions(account_id, session_id, event=event)
+
+    async def rebind(
+        self,
+        prior_session_id: str,
+        command: accounts_module.CreateSessionCommand,
+        *,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.UserAuthSession | None:
+        return await self._base_store.rebind(prior_session_id, command, event=event)
+
+    async def revoke_by_external_sid(
+        self,
+        *,
+        provider: str,
+        issuer: str,
+        subject: str | None = None,
+        external_sid: str | None = None,
+        event: accounts_module.SecurityEvent,
+    ) -> int:
+        del event
+        self.external_revocations.append((provider, issuer, subject, external_sid))
+        return 0
+
+    async def resolve_user_auth_session(
+        self, session_id: str, account_id: str, *, now: datetime
+    ) -> accounts_module.ResolvedUserAuthSession[object] | None:
+        self.resolve_calls.append((session_id, account_id, now))
+        record = self._base_store.records.get(session_id)
+        account = self._base_store.account
+        if record is None or account is None or account.account_id != account_id:
+            return None
+        return accounts_module.ResolvedUserAuthSession(session=record, account=account)
+
+
+async def test_native_session_auth_split_stores_and_oidc_forwarding() -> None:
+    base_store = _NativeSessionStore()
+    account_store = _AccountOnlyPort(base_store)
+    session_store = _SplitSessionStorePort(base_store)
+    assert isinstance(base_store, sessions_module.SessionStore)
+    assert isinstance(session_store, sessions_module.SessionStore)
+
+    with pytest.raises(ImproperlyConfiguredException, match="SessionStore"):
+        accounts_module.NativeSessionAuth(
+            accounts=cast("Any", account_store), binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32)
+        )
+    with pytest.raises(ImproperlyConfiguredException, match="SessionStore"):
+        accounts_module.NativeSessionAuth(
+            accounts=cast("Any", account_store),
+            sessions=cast("Any", object()),
+            binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32),
+        )
+
+    auth = accounts_module.NativeSessionAuth(
+        accounts=cast("Any", account_store),
+        sessions=session_store,
+        binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32),
+        clock=lambda: _JWT_NOW,
+        entropy=_SessionEntropy(),
+    )
+    browser_session: dict[str, object] = {}
+    connection = _native_session_connection(browser_session)
+    established = await auth.establish(
+        connection,
+        cast("accounts_module.LocalAccountState[object]", base_store.account),
+        external_provider="oidc-main",
+        external_issuer="https://issuer.example.com",
+        external_subject="sub-123",
+        external_sid="sid-456",
+    )
+    assert isinstance(established, accounts_module.SessionAuthentication)
+    stored_record = base_store.records[established.session_id]
+    assert stored_record.external_provider == "oidc-main"
+    assert stored_record.external_issuer == "https://issuer.example.com"
+    assert stored_record.external_subject == "sub-123"
+    assert stored_record.external_sid == "sid-456"
+
+    authenticated_connection = _native_session_connection(
+        browser_session, binding_token=_queued_binding_token(connection)
+    )
+    extraction = auth.extract(authenticated_connection)
+    assert isinstance(extraction, PresentedCredential)
+    outcome = await auth.authenticate(extraction.value, authenticated_connection)
+    assert isinstance(outcome, Authenticated)
+
+    bad_connection = _native_session_connection({})
+    assert isinstance(
+        await auth.establish(
+            bad_connection,
+            cast("accounts_module.LocalAccountState[object]", base_store.account),
+            external_sid="sid-without-provider",
+        ),
+        VerificationUnavailable,
+    )
+
+    mismatched_connection = _native_session_connection({})
+    mismatch_auth = accounts_module.NativeSessionAuth(
+        accounts=base_store,
+        binding=accounts_module.SessionBindingConfig(pepper=b"p" * 32),
+        clock=lambda: _JWT_NOW,
+        entropy=_SessionEntropy(),
+    )
+    assert isinstance(
+        await mismatch_auth.establish(
+            mismatched_connection,
+            cast("accounts_module.LocalAccountState[object]", base_store.account),
+            external_provider="oidc-main",
+            external_issuer="https://issuer.example.com",
+            external_sid="sid-dropped-by-store",
+        ),
+        VerificationUnavailable,
+    )
 
 
 def test_request_transport_binding_rotates_with_native_session_rebind_and_separates_domains() -> None:

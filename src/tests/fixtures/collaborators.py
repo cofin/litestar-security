@@ -1,13 +1,13 @@
 """Shared recording test collaborators and valid credential builders.
 
 Defines reusable in-memory stores, transport/DNS/JWKS/JWT recording doubles,
-rate-limit guards, ``NotifyingLocalAccountStore`` delivery capture, and compact
+rate-limit guards, and compact
 JWT / ``TokenPair`` builders shared across unit and integration suites.
 
 ``FIXED_NOW`` restates ``litestar_security.testing._DEFAULT_NOW`` so clock-driven
 and default-constructed test backends agree on the starting instant. Each
 recording collaborator exposes public inspection attributes (``calls``,
-``requests``, ``claims``, ``increments``, ``delivered``) so assertions inspect
+``requests``, ``claims``, ``increments``) so assertions inspect
 observed inputs rather than private state.
 """
 
@@ -16,17 +16,16 @@ import json
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import get_ident
-from typing import Any, cast
+from typing import cast
 
-import httpx2
+import httpx
 
-from litestar_security import testing as kit
 from litestar_security.accounts import RateLimited, RefreshTokenCodec, TokenPair
 from litestar_security.context import Principal
 from litestar_security.providers.api_key import APIKeyClaims, APIKeyState
-from litestar_security.providers.jwks import JWKSFetchOutcome, JWKSFetchTarget
+from litestar_security.providers.jwks import JWKSFetchOutcome, JWKSFetchTarget, JWKSSource
 from litestar_security.providers.jwt import JWTValidationConfig
 from litestar_security.providers.oauth import ProtectedOAuthSecret
 
@@ -34,6 +33,10 @@ FIXED_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 _TOKEN_PEPPER = b"t" * 32
 _DEFAULT_EXPIRES_IN = 300
+_DEFAULT_ISSUER = "https://issuer.example"
+_DEFAULT_JWKS_URI = f"{_DEFAULT_ISSUER}/.well-known/jwks.json"
+_DEFAULT_AUDIENCES = frozenset({"litestar-security"})
+_DEFAULT_REQUIRED_CLAIMS = frozenset({"iss", "sub", "aud", "exp", "iat"})
 
 
 class MemoryAPIKeyStore:
@@ -204,15 +207,15 @@ class RecordingDNSResolver:
         return self.answers[hostname]
 
 
-class RecordingMockTransport(httpx2.MockTransport):
+class RecordingMockTransport(httpx.MockTransport):
     """HTTPX mock transport recording requests and close state."""
 
-    def __init__(self, handler: Callable[[httpx2.Request], httpx2.Response]) -> None:
+    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
         super().__init__(handler)
-        self.requests: list[httpx2.Request] = []
+        self.requests: list[httpx.Request] = []
         self.was_closed = False
 
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Record and dispatch one request."""
         self.requests.append(request)
         return await super().handle_async_request(request)
@@ -223,7 +226,7 @@ class RecordingMockTransport(httpx2.MockTransport):
         await super().aclose()
 
 
-class ChunkedByteStream(httpx2.AsyncByteStream):
+class ChunkedByteStream(httpx.AsyncByteStream):
     """Deterministic async response stream exposing configured chunks."""
 
     def __init__(self, *chunks: bytes) -> None:
@@ -259,16 +262,63 @@ class AsyncRecordingJWTVerifier:
         return self.outcome
 
 
-def build_recording_jwt_verifier(
-    outcome: object,
+def build_jwks_body(*keys: Mapping[str, object]) -> bytes:
+    """Serialize JWK mappings into a compact JWKS JSON document."""
+    return json.dumps({"keys": [dict(key) for key in keys]}, separators=(",", ":")).encode()
+
+
+def build_jwks_response(
+    *keys: Mapping[str, object], status_code: int = 200, headers: Mapping[str, str] | None = None
+) -> JWKSFetchOutcome:
+    """Build a ``JWKSFetchOutcome`` carrying serialized keys and default JSON headers."""
+    resolved_headers: dict[str, str] = {"content-type": "application/json"}
+    if headers is not None:
+        resolved_headers.update(headers)
+    return JWKSFetchOutcome(status_code=status_code, body=build_jwks_body(*keys), headers=resolved_headers)
+
+
+def build_jwks_source(
     *,
-    issuer: str = "https://issuer.example",
-    audiences: frozenset[str] = frozenset({"litestar-security"}),
+    issuer: str = _DEFAULT_ISSUER,
+    jwks_uri: str = _DEFAULT_JWKS_URI,
+    algorithms: frozenset[str] = frozenset({"EdDSA"}),
+) -> JWKSSource:
+    """Build a ``JWKSSource`` pinned to the test issuer, URI, and algorithms."""
+    return JWKSSource(issuer=issuer, jwks_uri=jwks_uri, algorithms=algorithms)
+
+
+def build_jwt_config(
+    algorithm: str,
+    *,
+    issuer: str = _DEFAULT_ISSUER,
+    audiences: frozenset[str] = _DEFAULT_AUDIENCES,
+    access_token_profile: bool = True,
+    subject_required: bool = True,
+    required_claims: frozenset[str] = _DEFAULT_REQUIRED_CLAIMS,
+    maximum_lifetime: timedelta | None = timedelta(hours=1),
+) -> JWTValidationConfig:
+    """Build a ``JWTValidationConfig`` for one algorithm using test defaults."""
+    return JWTValidationConfig(
+        issuer=issuer,
+        audiences=audiences,
+        algorithms=frozenset({algorithm}),
+        required_claims=required_claims,
+        access_token_profile=access_token_profile,
+        subject_required=subject_required,
+        maximum_lifetime=maximum_lifetime,
+    )
+
+
+def encode_jwt_segment(value: bytes) -> str:
+    """Base64url-encode raw bytes without padding for a compact JWT segment."""
+    return urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def build_recording_jwt_verifier(
+    outcome: object, *, issuer: str = _DEFAULT_ISSUER, audiences: frozenset[str] = _DEFAULT_AUDIENCES
 ) -> AsyncRecordingJWTVerifier:
     """Build a recording verifier with a safe fixed validation policy."""
-    return AsyncRecordingJWTVerifier(
-        outcome, JWTValidationConfig(issuer=issuer, audiences=audiences, algorithms=frozenset({"HS256"}))
-    )
+    return AsyncRecordingJWTVerifier(outcome, build_jwt_config("HS256", issuer=issuer, audiences=audiences))
 
 
 def build_compact_jwt(*, claims: Mapping[str, object] | None = None, signature: bytes = b"signature") -> str:
@@ -287,11 +337,7 @@ def build_compact_jwt(*, claims: Mapping[str, object] | None = None, signature: 
         The encoded ``header.payload.signature`` string.
     """
     payload = {"sub": "acct-1"} if claims is None else dict(claims)
-    return ".".join((
-        _segment({"alg": "EdDSA", "typ": "JWT"}),
-        _segment(payload),
-        urlsafe_b64encode(signature).rstrip(b"=").decode("ascii"),
-    ))
+    return ".".join((_segment({"alg": "EdDSA", "typ": "JWT"}), _segment(payload), encode_jwt_segment(signature)))
 
 
 def build_token_pair(
@@ -390,75 +436,5 @@ class DenyingRateLimitGuard:
         return RateLimited(retry_after=self.retry_after)
 
 
-class NotifyingLocalAccountStore(kit.InMemoryLocalAccountStore):
-    """A kit account store that keeps the one-time tokens it was asked to deliver.
-
-    The bundled store discards the delivery command deliberately: a real adapter
-    hands it to an email service rather than storing it. A test driving the
-    generated routes through registration, verification, or recovery needs the
-    token those routes never return, so this subclass records each command it
-    receives and delegates the rest unchanged.
-    """
-
-    __slots__ = ("delivered",)
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Record deliveries alongside the store's own state.
-
-        Args:
-            *args: Positional arguments for the bundled store.
-            **kwargs: Keyword arguments for the bundled store.
-        """
-        super().__init__(*args, **kwargs)
-        self.delivered: list[Any] = []
-
-    async def issue(self, issue: Any, notification: Any, *, event: Any) -> None:
-        """Record one delivery command, then store the issue as the kit does.
-
-        Args:
-            issue: The purpose-token issue to store.
-            notification: The delivery command carrying the one-time token.
-            event: The durable security event committed with the issue.
-        """
-        self.delivered.append(notification)
-        await super().issue(issue, notification, event=event)
-
-    async def register(self, command: Any, password_hash: str, **kwargs: Any) -> Any:
-        """Record the verification delivery registration commits alongside the account.
-
-        Registration is one atomic call rather than an account write followed by
-        an issue, so the delivery command reaches the store only here.
-
-        Args:
-            command: The registration command.
-            password_hash: The hash to store for the new account.
-            **kwargs: The remaining registration inputs, passed through.
-
-        Returns:
-            The registration outcome the kit produced.
-        """
-        verification = kwargs.get("verification")
-        if verification is not None:
-            self.delivered.append(verification.notification)
-        return await super().register(command, password_hash, **kwargs)
-
-    def token_for(self, template: str) -> str:
-        """Return the most recent one-time token issued under one template.
-
-        Args:
-            template: The delivery template, such as ``"verification"``.
-
-        Returns:
-            The token the route delivered but never returned.
-
-        Raises:
-            AssertionError: If no delivery under that template was recorded.
-        """
-        tokens = [command.token for command in self.delivered if command.template == template]
-        assert tokens, f"no {template} token was delivered"
-        return tokens[-1]
-
-
 def _segment(value: Mapping[str, object]) -> str:
-    encoded = json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return urlsafe_b64encode(encoded).rstrip(b"=").decode("ascii")
+    return encode_jwt_segment(json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8"))

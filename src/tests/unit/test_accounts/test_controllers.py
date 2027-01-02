@@ -3,9 +3,10 @@
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, get_type_hints
 
 import pytest
+from litestar import Response
 from litestar.exceptions import (
     ClientException,
     HTTPException,
@@ -131,15 +132,75 @@ def test_build_local_auth_routes_selects_handlers_and_headers(
     handlers = _router_handlers_by_name(router)
     assert set(handlers) == expected_names
     assert set(handlers).isdisjoint(absent_names)
+    _assert_local_auth_handler_metadata(
+        router, handlers, mode=mode, registration=registration, has_mfa_login=has_mfa_login
+    )
+
+
+def _handler_guard_fns(handler: Any) -> tuple[object, ...]:
+    return tuple(getattr(guard, "func", getattr(guard, "fn", guard)) for guard in handler.guards)
+
+
+def _handler_owner(router: Any, handler: Any) -> Any:
+    owner = getattr(handler, "owner", None)
+    if owner is not None:
+        return owner
+    for entry in router.route_handlers:
+        if isinstance(entry, type) and any(
+            getattr(value, "name", None) == handler.name for value in entry.__dict__.values()
+        ):
+            return entry
+    return router
+
+
+def _assert_local_auth_handler_metadata(
+    router: Any,
+    handlers: dict[str, tuple[str, Any]],
+    *,
+    mode: accounts_module.LocalAuthMode,
+    registration: accounts_module.RegistrationMode,
+    has_mfa_login: bool,
+) -> None:
     if mode is accounts_module.LocalAuthMode.TOKENS:
         assert handlers["local.token.password.change"][0] == "/auth/password/change"
+        assert handlers["local.token.password.change"][1].operation_id == "LocalPasswordChange"
+        assert _handler_guard_fns(handlers["local.token.password.change"][1]) == (
+            local_controllers.require_local_bearer,
+        )
     elif mode is accounts_module.LocalAuthMode.HYBRID:
         assert handlers["local.session.password.change"][0] == "/auth/password/change"
         assert handlers["local.token.password.change"][0] == "/auth/token/password/change"
+        assert handlers["local.token.password.change"][1].operation_id == "LocalTokenPasswordChange"
+        assert _handler_guard_fns(handlers["local.token.password.change"][1]) == (
+            local_controllers.require_local_bearer,
+        )
+    if has_mfa_login and mode in {accounts_module.LocalAuthMode.SESSION, accounts_module.LocalAuthMode.HYBRID}:
+        mfa_handler = handlers["local.session.login.mfa"][1]
+        assert mfa_handler.operation_id == "LocalSessionMFALogin"
+        assert mfa_handler.opt.get("csrf_required") is True
+        assert get_type_hints(mfa_handler.fn)["return"] == Response[accounts_module.LocalAccount]
+        assert tuple(_handler_owner(router, mfa_handler).tags) == (local_controllers._SESSIONS_TAG,)  # noqa: SLF001
+    if has_mfa_login and mode in {accounts_module.LocalAuthMode.TOKENS, accounts_module.LocalAuthMode.HYBRID}:
+        mfa_handler = handlers["local.token.login.mfa"][1]
+        assert mfa_handler.operation_id == "LocalTokenMFALogin"
+        assert "csrf_required" not in mfa_handler.opt
+        assert get_type_hints(mfa_handler.fn)["return"] == Response[accounts_module.TokenPair]
+        assert tuple(_handler_owner(router, mfa_handler).tags) == (local_controllers._TOKENS_TAG,)  # noqa: SLF001
     if registration is accounts_module.RegistrationMode.PUBLIC:
-        assert handlers["local.registration"][1].summary == "Register"
+        reg_handler = handlers["local.registration"][1]
+        assert reg_handler.summary == "Register"
+        assert reg_handler.operation_id == "LocalRegister"
+        assert tuple(_handler_owner(router, reg_handler).tags) == (local_controllers._REGISTRATION_TAG,)  # noqa: SLF001
+        assert get_type_hints(reg_handler.fn)["data"] is accounts_module.LocalRegistration
     elif registration is accounts_module.RegistrationMode.INVITE_ONLY:
-        assert handlers["local.registration"][1].summary == "Register with an invitation"
+        reg_handler = handlers["local.registration"][1]
+        assert reg_handler.summary == "Register with an invitation"
+        assert reg_handler.operation_id == "LocalRegister"
+        assert tuple(_handler_owner(router, reg_handler).tags) == (local_controllers._REGISTRATION_TAG,)  # noqa: SLF001
+        assert get_type_hints(reg_handler.fn)["data"] is accounts_module.LocalInvitationRegistration
+    owners = {_handler_owner(router, handler) for _, handler in handlers.values()}
+    controller_names = {handler.fn.__qualname__.split(".")[0] for _, handler in handlers.values()}
+    assert len(controller_names) == len(owners)
 
 
 def test_build_mfa_routes_requires_at_least_one_factor_service() -> None:
@@ -211,7 +272,30 @@ def test_build_mfa_routes_selects_factor_and_transport_handlers(
     assert feature.epochs is epochs
     assert feature.mfa is mfa_stub
     assert feature.passkeys is passkeys_stub
-    assert set(_router_handlers_by_name(router)) == expected_names
+    handlers = _router_handlers_by_name(router)
+    assert set(handlers) == expected_names
+    for name, (route_path, handler) in handlers.items():
+        if not name.startswith("passkey.authentication.") or name.endswith(".options"):
+            continue
+        is_session = ".session." in name
+        expected_return = Response[accounts_module.LocalAccount] if is_session else Response[accounts_module.TokenPair]
+        assert get_type_hints(handler.fn)["return"] == expected_return
+        assert tuple(_handler_owner(router, handler).tags) == (mfa_controllers._PASSKEY_TAG,)  # noqa: SLF001
+        if is_session:
+            assert handler.opt.get("csrf_required") is True
+        else:
+            assert "csrf_required" not in handler.opt
+        expected_path = (
+            "/factors/passkeys/authentication/session/verify"
+            if name == "passkey.authentication.hybrid.session.verify"
+            else "/factors/passkeys/authentication/tokens/verify"
+            if name == "passkey.authentication.hybrid.tokens.verify"
+            else "/factors/passkeys/authentication/verify"
+        )
+        assert route_path == expected_path
+    owners = {_handler_owner(router, handler) for _, handler in handlers.values()}
+    controller_names = {handler.fn.__qualname__.split(".")[0] for _, handler in handlers.values()}
+    assert len(controller_names) == len(owners)
 
 
 @pytest.mark.parametrize(
@@ -232,7 +316,7 @@ def test_build_mfa_routes_selects_factor_and_transport_handlers(
         (accounts_module.LifecycleRejected(), False, ClientException, 400, "The request is invalid.", None),
     ],
 )
-def test_route_error_projects_status_detail_and_retry_hint(  # noqa: PLR0913
+def test_route_error_projects_status_detail_and_retry_hint(
     outcome: object,
     exception_type: type[HTTPException],
     status_code: int,
@@ -316,7 +400,6 @@ def test_passkey_options_response_projects_options_and_unavailable_failure(
     [
         (accounts_module.RevokeLoginMethodStatus.REVOKED, 200, "Login method removed."),
         (accounts_module.RevokeLoginMethodStatus.FINAL_METHOD, 409, "At least one viable login method is required."),
-        (accounts_module.RevokeLoginMethodStatus.NOT_FOUND, 400, "The request is invalid."),
     ],
 )
 def test_passkey_removal_response_projects_status_codes(
@@ -325,6 +408,15 @@ def test_passkey_removal_response_projects_status_codes(
     response = mfa_controllers.removal_response(accounts_module.RevokeLoginMethodOutcome(status=status))
     assert response.status_code == expected_status
     assert response.content == accounts_module.OperationMessage(detail=expected_detail)
+
+
+def test_passkey_removal_response_raises_for_not_found() -> None:
+    with pytest.raises(ClientException) as exc_info:
+        mfa_controllers.removal_response(
+            accounts_module.RevokeLoginMethodOutcome(status=accounts_module.RevokeLoginMethodStatus.NOT_FOUND)
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "The request is invalid."
 
 
 def test_passkey_removal_response_raises_when_service_unavailable() -> None:
@@ -347,6 +439,29 @@ def _router_headers(router: Any) -> dict[str, Any]:
     if isinstance(headers, Mapping):
         return {key: getattr(value, "value", value) for key, value in headers.items()}
     return {header.name: header.value for header in headers}
+
+
+def test_local_auth_controller_is_public_and_exposes_reusable_handlers() -> None:
+    expected_methods = (
+        "login",
+        "logout",
+        "list_sessions",
+        "revoke_session",
+        "token_login",
+        "token_refresh",
+        "token_revoke",
+        "recovery",
+        "reset_password",
+        "verify_resend",
+        "verify_consume",
+        "register",
+    )
+    assert "LocalAuthController" in local_controllers.__all__
+    controller = local_controllers.LocalAuthController
+    for method_name in expected_methods:
+        attr = getattr(controller, method_name, None)
+        assert attr is not None
+        assert callable(attr) or callable(getattr(attr, "fn", None))
 
 
 def _assert_generated_router_invariants(router: Any, *, path: str) -> None:

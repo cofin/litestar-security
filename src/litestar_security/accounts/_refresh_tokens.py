@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security._internal import exact_str
+from litestar_security._tokens import OpaqueTokenCodec, OpaqueTokenGenerationError
 from litestar_security.accounts._internal import (
     DIGEST_BYTES,
     LOOKUP_BYTES,
@@ -27,7 +28,6 @@ from litestar_security.accounts._internal import (
     aware_utc_time,
     decode_random,
     decode_random_unbounded,
-    encode_random,
     strict_context_text,
     valid_compact_jwt,
     valid_identifier,
@@ -49,10 +49,12 @@ __all__ = (
     "TokenPair",
 )
 
-REFRESH_TOKEN_PREFIX = "rt_"  # noqa: S105 - public token namespace, not a credential
+REFRESH_TOKEN_PREFIX = "rt_"  # noqa: S105
 REFRESH_FAMILY_PREFIX = "rf_"
 _REFRESH_TOKEN_DOMAIN = b"refresh-token\x00"
 _REFRESH_IDEMPOTENCY_DOMAIN = b"refresh-idempotency\x00"
+_ID_SEPARATOR = "_"
+_FIELD_SEPARATOR = "."
 _MINIMUM_IDEMPOTENCY_CHARACTERS = 22
 _MAXIMUM_IDEMPOTENCY_CHARACTERS = 128
 _MINIMUM_ACCESS_TOKEN_SECONDS = 30
@@ -134,9 +136,10 @@ class RefreshTokenCodec:
 
     pepper: bytes = field(repr=False)
     entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
+    _codec: OpaqueTokenCodec = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate pepper and entropy configuration."""
+        """Validate pepper and entropy configuration and initialize the opaque codec."""
         entropy_value: object = self.entropy
         if self.pepper.__class__ is not bytes or len(self.pepper) < MINIMUM_PEPPER_BYTES:
             msg = "Refresh token pepper must contain at least 32 bytes"
@@ -144,6 +147,21 @@ class RefreshTokenCodec:
         if not callable(entropy_value):
             msg = "Refresh token entropy source must be callable"
             raise ImproperlyConfiguredException(detail=msg)
+        object.__setattr__(
+            self,
+            "_codec",
+            OpaqueTokenCodec(
+                prefix="rt",
+                domain=_REFRESH_TOKEN_DOMAIN,
+                pepper=self.pepper,
+                id_bytes=LOOKUP_BYTES,
+                secret_bytes=SECRET_BYTES,
+                id_separator=_ID_SEPARATOR,
+                secret_separator=_FIELD_SEPARATOR,
+                include_prefix_in_id=True,
+                entropy=self.entropy,
+            ),
+        )
 
     def issue(self) -> RefreshTokenIssue:
         """Create one lookup/secret pair and its storage-safe digest.
@@ -152,19 +170,12 @@ class RefreshTokenCodec:
             The reveal-once token alongside the digest to store. The secret half
             is never recoverable from what is stored.
         """
-        lookup = self.entropy(LOOKUP_BYTES)
-        secret = self.entropy(SECRET_BYTES)
-        if (
-            lookup.__class__ is not bytes
-            or len(lookup) != LOOKUP_BYTES
-            or secret.__class__ is not bytes
-            or len(secret) != SECRET_BYTES
-        ):
+        try:
+            issued = self._codec.issue()
+        except OpaqueTokenGenerationError:
             msg = "Refresh token entropy source returned invalid material"
-            raise RuntimeError(msg)
-        token_id = f"{REFRESH_TOKEN_PREFIX}{encode_random(lookup)}"
-        refresh_token = f"{token_id}.{encode_random(secret)}"
-        return RefreshTokenIssue(refresh_token=refresh_token, token_id=token_id, digest=self._digest(token_id, secret))
+            raise RuntimeError(msg) from None
+        return RefreshTokenIssue(refresh_token=issued.value, token_id=issued.token_id, digest=issued.digest)
 
     def verify(self, refresh_token: str) -> RefreshTokenProof | InvalidCredentials:
         """Parse one canonical token while keeping malformed work in the HMAC class.
@@ -176,14 +187,10 @@ class RefreshTokenCodec:
             The parsed lookup and digest, or ``InvalidCredentials``. Every
             rejection costs the same work.
         """
-        parsed = _parse_refresh_token(refresh_token)
-        token_id, secret = (
-            parsed
-            if parsed is not None
-            else (f"{REFRESH_TOKEN_PREFIX}{encode_random(bytes(LOOKUP_BYTES))}", bytes(SECRET_BYTES))
-        )
-        digest = self._digest(token_id, secret)
-        return RefreshTokenProof(token_id=token_id, digest=digest) if parsed is not None else InvalidCredentials()
+        parsed = self._codec.parse(refresh_token)
+        if parsed is None:
+            return InvalidCredentials()
+        return RefreshTokenProof(token_id=parsed.token_id, digest=parsed.digest)
 
     def digest_idempotency_key(self, token_id: str, value: str) -> bytes | InvalidCredentials:
         """Hash one canonical key carrying at least 128 bits of caller entropy.
@@ -211,9 +218,6 @@ class RefreshTokenCodec:
             self.pepper, _REFRESH_IDEMPOTENCY_DOMAIN + token_id.encode("ascii") + b"\x00" + decoded, sha256
         )
 
-    def _digest(self, token_id: str, secret: bytes) -> bytes:
-        return hmac_digest(self.pepper, _REFRESH_TOKEN_DOMAIN + token_id.encode("ascii") + b"\x00" + secret, sha256)
-
 
 class TokenPair(WireStruct, frozen=True):
     """Secret-safe token response recovered from a sealed rotation receipt."""
@@ -224,7 +228,7 @@ class TokenPair(WireStruct, frozen=True):
     access_token: str
     refresh_token: str
     expires_in: int
-    token_type: Literal["Bearer"] = "Bearer"  # noqa: S105 - the public RFC 6749 token type, not a credential
+    token_type: Literal["Bearer"] = "Bearer"  # noqa: S105
 
     def __repr__(self) -> str:
         """Redact both issued credentials."""
@@ -272,12 +276,7 @@ class RefreshFamilyContext:
             or not valid_security_epoch(self.security_epoch)
             or token_expires_at > family_expires_at
             or any(not valid_refresh_scope(scope) for scope in self.scopes)
-            or (
-                self.evidence is not None
-                and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime store boundary
-                    self.evidence, AuthenticationEvidence
-                )
-            )
+            or (self.evidence is not None and not isinstance(self.evidence, AuthenticationEvidence))
         ):
             msg = "Refresh family context is invalid"
             raise ValueError(msg)

@@ -7,6 +7,8 @@ from functools import partial
 import pytest
 
 import litestar_security.accounts as accounts_module
+import litestar_security.accounts._records as records_module
+from litestar_security._internal import FrozenDict
 
 _ACCOUNT_NOW = datetime(2026, 7, 27, tzinfo=timezone.utc)
 _SESSION_ID = "c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M"
@@ -23,32 +25,35 @@ _CONTRADICTORY_ACCOUNT: accounts_module.LocalAccountState[object] = accounts_mod
     security_epoch=1,
 )
 
-_BASE_LOCAL_CAPABILITIES = {
-    "compare_and_replace_password",
-    "consume_and_reset",
-    "consume_and_verify",
+_ACCOUNT_STORE_METHODS = {
+    "bump_epoch",
+    "create_account",
     "current_epoch",
     "find_for_login",
     "get_by_id",
-    "get_password_state",
-    "issue",
-    "issue_absent",
-    "list_methods",
-    "register_login_method",
-    "replace_password_and_bump_epoch",
-    "revoke_login_method",
+    "mark_verified",
 }
-_SESSION_CAPABILITIES = {
+_CREDENTIAL_STORE_METHODS = {
+    "compare_and_update",
+    "create",
+    "get",
+    "get_by_id",
+    "get_by_lookup",
+    "list_for_account",
+    "remove",
+}
+_SESSION_STORE_METHODS = {
     "create",
     "get",
     "list_for_account",
     "rebind",
+    "revoke_by_external_sid",
     "revoke_other_sessions",
     "revoke_session_for_account",
     "revoke_sessions_for_account",
     "touch",
 }
-_REFRESH_CAPABILITIES = {
+_REFRESH_STORE_METHODS = {
     "create_family",
     "prepare_rotation",
     "revoke_family",
@@ -57,6 +62,7 @@ _REFRESH_CAPABILITIES = {
     "revoke_token_for_account",
     "rotate",
 }
+_INVITATION_STORE_METHODS = {"consume", "release"}
 
 
 def _structural_capabilities(*method_names: str) -> object:
@@ -69,19 +75,11 @@ def _structural_capabilities(*method_names: str) -> object:
 @pytest.mark.parametrize(
     ("protocol", "methods"),
     [
-        (accounts_module.AccountLookup, {"find_for_login", "get_by_id"}),
-        (accounts_module.LocalAccountCapabilities, _BASE_LOCAL_CAPABILITIES),
-        (
-            accounts_module.PasswordCredentialStore,
-            {"get_password_state", "compare_and_replace_password", "replace_password_and_bump_epoch"},
-        ),
-        (accounts_module.LoginMethodStore, {"list_methods", "register_login_method", "revoke_login_method"}),
-        (accounts_module.RegistrationStore, {"register"}),
-        (accounts_module.VerificationTokenStore, {"issue", "issue_absent", "consume_and_verify"}),
-        (accounts_module.RecoveryTokenStore, {"issue", "issue_absent", "consume_and_reset"}),
-        (accounts_module.SecurityEpochStore, {"current_epoch"}),
-        (accounts_module.SessionRegistry, _SESSION_CAPABILITIES),
-        (accounts_module.RefreshTokenFamilyStore, _REFRESH_CAPABILITIES),
+        (accounts_module.AccountStore, _ACCOUNT_STORE_METHODS),
+        (accounts_module.CredentialStore, _CREDENTIAL_STORE_METHODS),
+        (accounts_module.SessionStore, _SESSION_STORE_METHODS),
+        (accounts_module.RefreshStore, _REFRESH_STORE_METHODS),
+        (accounts_module.InvitationStore, _INVITATION_STORE_METHODS),
     ],
 )
 def test_account_capabilities_are_runtime_structural(protocol: type[object], methods: set[str]) -> None:
@@ -317,6 +315,131 @@ def test_password_reauthentication_proof_requires_aware_timestamps(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         accounts_module.PasswordReauthenticationProof("account-1", 1, authenticated_at, expires_at)
+
+
+def test_credential_kind_sets_are_exact() -> None:
+    assert frozenset({"password", "passkey", "oauth"}) == records_module.VIABLE_LOGIN_KINDS
+    assert frozenset({"totp", "passkey"}) == records_module.SECOND_FACTOR_KINDS
+
+
+@pytest.mark.parametrize("kind", ["password", "totp", "recovery_set", "passkey", "oauth"])
+def test_credential_state_freezes_data_redacts_repr_and_normalizes_timestamps(
+    kind: records_module.CredentialKind,
+) -> None:
+    plus_two = timezone(timedelta(hours=2))
+    created = datetime(2026, 7, 27, 12, 0, tzinfo=plus_two)
+    updated = datetime(2026, 7, 27, 13, 0, tzinfo=plus_two)
+    raw_data: dict[str, object] = {"payload": "test-token-placeholder", "nested": 1}
+
+    state = records_module.CredentialState(
+        credential_id="cred-1",
+        account_id="account-1",
+        kind=kind,
+        data=raw_data,
+        version=2,
+        created_at=created,
+        updated_at=updated,
+        lookup_key="lookup-1",
+        display_name="Primary",
+    )
+    raw_data["payload"] = "mutated"
+
+    assert isinstance(state.data, FrozenDict)
+    assert state.data == {"payload": "test-token-placeholder", "nested": 1}
+    assert "test-token-placeholder" not in repr(state)
+    assert state.created_at == created.astimezone(timezone.utc)
+    assert state.created_at.tzinfo is timezone.utc
+    assert state.updated_at is not None
+    assert state.updated_at == updated.astimezone(timezone.utc)
+    assert state.updated_at.tzinfo is timezone.utc
+    with pytest.raises(TypeError, match="immutable"):
+        state.data["extra"] = "blocked"
+
+
+def test_credential_state_defaults_to_version_zero_and_utc_created_at() -> None:
+    state = records_module.CredentialState(
+        credential_id="cred-default", account_id="account-1", kind="password", data={"hash": "test-token-placeholder"}
+    )
+
+    assert state.version == 0
+    assert state.created_at.tzinfo is timezone.utc
+    assert state.updated_at is None
+    assert state.lookup_key is None
+    assert state.display_name is None
+
+
+class _StrSubclass(str):
+    __slots__ = ()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"credential_id": ""}, "identifiers"),
+        ({"credential_id": "   "}, "identifiers"),
+        ({"account_id": ""}, "identifiers"),
+        ({"account_id": "   "}, "identifiers"),
+        ({"kind": "api_key"}, "credential kind"),
+        ({"kind": ""}, "credential kind"),
+        ({"kind": _StrSubclass("password")}, "credential kind"),
+        ({"version": -1}, "version"),
+        ({"version": True}, "version"),
+        ({"version": "0"}, "version"),
+        ({"created_at": _ACCOUNT_NOW.replace(tzinfo=None)}, "timezone-aware"),
+        ({"created_at": object()}, "timezone-aware"),
+        ({"updated_at": _ACCOUNT_NOW.replace(tzinfo=None)}, "timezone-aware"),
+        ({"updated_at": object()}, "timezone-aware"),
+        ({"lookup_key": ""}, "lookup_key"),
+        ({"lookup_key": "   "}, "lookup_key"),
+        ({"display_name": ""}, "display_name"),
+        ({"display_name": "   "}, "display_name"),
+    ],
+    ids=[
+        "empty-credential-id",
+        "blank-credential-id",
+        "empty-account-id",
+        "blank-account-id",
+        "unknown-kind",
+        "empty-kind",
+        "str-subclass-kind",
+        "negative-version",
+        "bool-version",
+        "str-version",
+        "naive-created-at",
+        "non-datetime-created-at",
+        "naive-updated-at",
+        "non-datetime-updated-at",
+        "empty-lookup-key",
+        "blank-lookup-key",
+        "empty-display-name",
+        "blank-display-name",
+    ],
+)
+def test_credential_state_rejects_invalid_fields(overrides: dict[str, object], match: str) -> None:
+    kwargs: dict[str, object] = {
+        "credential_id": "cred-1",
+        "account_id": "account-1",
+        "kind": "password",
+        "data": {"hash": "test-token-placeholder"},
+        "version": 0,
+        "created_at": _ACCOUNT_NOW,
+    }
+    kwargs.update(overrides)
+
+    with pytest.raises(ValueError, match=match):
+        records_module.CredentialState(**kwargs)  # type: ignore[arg-type]
+
+
+def test_credential_state_rejects_non_mapping_data() -> None:
+    with pytest.raises(TypeError, match="mapping"):
+        records_module.CredentialState(
+            credential_id="cred-1",
+            account_id="account-1",
+            kind="password",
+            data=[("k", "v")],  # type: ignore[arg-type]
+            version=0,
+            created_at=_ACCOUNT_NOW,
+        )
 
 
 def _rendered_secret_safe_records() -> str:

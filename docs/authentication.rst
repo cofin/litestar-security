@@ -40,26 +40,52 @@ native ``opt`` mapping:
    class AccountController(Controller):
        opt = {"auth": required("session")}
 
-Prefer the typed base classes when a controller's default policy is known at
-class-definition time:
+On Litestar 3, attach typed per-layer policy with
+``plugin_configs=[RouteSecurity(...)]`` on ``Litestar``, ``Router``,
+``Controller``, or route decorators:
 
 .. code-block:: python
 
-   from typing import ClassVar
-
-   from litestar_security import AuthenticationPolicy, SecureController, required
+   from litestar_security import RouteSecurity
 
 
-   class AccountController(SecureController):
-       auth: ClassVar[AuthenticationPolicy] = required("session")
+   class AccountController(Controller):
+       plugin_configs = [RouteSecurity.required("session")]
 
-``PublicController`` is ``SecureController`` defaulting to ``public()``.
-Both compile into the same ``opt["auth"]`` key, and the nearest native owner
-still wins, including a handler-level ``auth=`` override.
+``RouteSecurity`` provides four class-method constructors:
+
+* ``RouteSecurity.public(issue_csrf_cookie=False, ...)`` for anonymous routes;
+* ``RouteSecurity.exempt(...)`` for routes excluded from authentication
+  (sets ``exclude_from_auth=True``);
+* ``RouteSecurity.required(*mechanisms, ...)`` for authenticated routes; and
+* ``RouteSecurity.optional(*mechanisms, policy=None, ...)`` for routes that
+  accept both anonymous and authenticated callers.
+
+Its fields are ``auth``, ``exclude_from_auth`` (there is no ``exempt=`` field),
+``require``, ``replace_require``, ``csrf_required``, ``headers``, and
+``rate_limits``. When layers merge:
+
+* The closest layer declaring ``auth`` or ``exclude_from_auth`` wins.
+* ``require`` appends outer predicates by default. Set ``replace_require=True``
+  to drop inherited predicates. ``RouteSecurity.public()``,
+  ``RouteSecurity.exempt()``, and ``exclude()`` drop outer ``require``
+  predicates unless the inner layer declares its own ``require``.
+* The closest non-``None`` ``headers`` or ``rate_limits`` wins. Pass ``False``
+  to disable inherited app or router rules.
+* ``rate_limits`` are enforced at runtime by the security middleware against
+  ``SecurityConfig.store`` (a Litestar ``Store`` or ``BaseSecurityStore``,
+  defaulting to ``DEFAULT_STORE_NAME`` = ``"litestar_security"``).
+* ``csrf_required=True`` is valid only on HTTP route handlers, not on apps,
+  routers, or controllers.
+
+For applications supporting both Litestar 2.25+ and Litestar 3, keep
+``opt={"auth": ...}`` and ``auth=`` on decorators. Startup validation rejects
+mixing ``opt`` and ``RouteSecurity`` policy keys on the same ownership layer.
 
 Custom controller class attributes are not propagated by Litestar; put
-``auth`` in ``opt``. With configured mechanisms and no inherited policy, the
-plugin uses implicit ``required()``; without mechanisms it uses ``public()``.
+``auth`` in ``opt`` or attach ``RouteSecurity`` in ``plugin_configs``. With
+configured mechanisms and no inherited policy, the plugin uses implicit
+``required()``; without mechanisms it uses ``public()``.
 
 The ``auth`` policy also compiles for WebSocket and raw ASGI handlers.
 ``csrf_required=True`` is HTTP-only and is reserved for exceptional public
@@ -95,6 +121,21 @@ unprefixed authentication-policy helpers, which compose mechanism names.
 The ``principal`` and ``security_context`` dependencies remain typed on public
 and protected routes. ``current_user`` is the explicit narrowing dependency
 that rejects anonymous and userless service principals.
+
+Custom mechanisms
+-----------------
+
+Use ``header_mechanism`` and ``cookie_mechanism`` to build custom header or
+cookie mechanisms without writing separate slot extractors. Both helpers wrap
+an authenticator that implements ``CredentialSlot``, so the registry extracts
+and registers the slot automatically. ``header_mechanism`` sets
+``header_credential=True`` for explicit-header CSRF exemptions, and
+``cookie_mechanism`` sets ``session_capable=True`` so session-style CSRF
+protection applies.
+
+Any custom mechanism whose authenticator implements ``CredentialSlot`` (a
+callable ``extract`` method and matching ``slot`` name) registers its slot
+automatically when passed in ``SecurityConfig(mechanisms=[...])``.
 
 CSRF for cookie-session SPAs
 ----------------------------
@@ -150,8 +191,8 @@ Everything else follows the framework, including the parts that surprise people.
 excluded route beneath a guarded owner is still denied exactly as it would be
 without this plugin.
 
-Routes another plugin registered — static assets, a queue dashboard, a debug
-toolbar — carry no ``auth`` of their own and so compile to implicit
+Routes another plugin registered (static assets, a queue dashboard, a debug
+toolbar) carry no ``auth`` of their own and so compile to implicit
 ``required()``. Exclude them by path with ``SecurityConfig(exclude=[...])``; see
 :doc:`composition`.
 

@@ -9,15 +9,19 @@ from litestar.config.csrf import CSRFConfig
 from litestar.di import NamedDependency
 from litestar.openapi import OpenAPIConfig
 
+import litestar_security
 from examples.support import (
     build_api_tenant_config,
     build_iap_config,
     build_local_auth,
     build_oauth_config,
     build_websocket_config,
+    example_backend,
+    example_secret_keyring,
     example_session_config,
 )
 from litestar_security import SecurityConfig, SecurityContext, SecurityPlugin, any_of, public, required, requires_role
+from litestar_security.accounts import LocalAuthMode
 
 __all__ = ("EXAMPLE_MODES", "create_app")
 
@@ -91,7 +95,10 @@ def create_app() -> Litestar:
         message = f"Unknown LITESTAR_SECURITY_EXAMPLE {mode!r}; choose one of: {choices}"
         raise ValueError(message)
     config = _build_security_config(mode)
-    uses_session = config.local_auth is not None and config.local_auth.session_auth is not None
+    uses_session = config.local_auth is not None and config.local_auth.mode in {
+        LocalAuthMode.SESSION,
+        LocalAuthMode.HYBRID,
+    }
     session_config = example_session_config() if uses_session else None
     route_handlers: list[Any] = [example_home, csrf_seed] if session_config is not None else [example_home]
     if mode == "websocket":
@@ -102,27 +109,62 @@ def create_app() -> Litestar:
         route_handlers=route_handlers,
         csrf_config=CSRFConfig(secret=token_hex()) if session_config is not None else None,
         middleware=[session_config.middleware] if session_config is not None else None,
-        openapi_config=OpenAPIConfig(title=f"Litestar Security: {mode}", version="0.1.0"),
+        openapi_config=OpenAPIConfig(title=f"Litestar Security: {mode}", version=litestar_security.__version__),
         opt={"auth": public()},
         plugins=[SecurityPlugin[object](config)],
     )
 
 
 def _build_security_config(mode: str) -> SecurityConfig[object]:
-    config = SecurityConfig[object]()
-    if mode != "no-session":
-        if mode.startswith("local-"):
-            config.local_auth = build_local_auth(mode)
-        elif mode == "google-iap":
-            config.iap = build_iap_config()
-        elif mode in {"google-oauth", "github-oauth", "keycloak"}:
-            config.local_auth = build_local_auth("local-session")
-            config.oauth = build_oauth_config(mode)
-        elif mode == "api-tenant-service":
-            config.api_key, config.service_token = build_api_tenant_config()
-        elif mode == "websocket":
-            config.local_auth = build_local_auth("local-hybrid")
-            config.websocket = build_websocket_config()
-        elif mode == "custom-admin":
-            config.local_auth = build_local_auth("local-session")
+    if mode == "no-session":
+        return SecurityConfig[object]()
+    backend = example_backend()
+    secret = example_secret_keyring()
+    if mode.startswith("local-"):
+        uses_session = mode in {"local-session", "local-hybrid"}
+        uses_tokens = mode in {"local-token", "local-hybrid"}
+        config = SecurityConfig[object](
+            secret=secret,
+            store=backend.store,
+            accounts=backend.accounts,
+            credentials=backend.credentials,
+            sessions=backend.sessions if uses_session else None,
+            refresh_tokens=backend.refresh_tokens if uses_tokens else None,
+            local_auth=build_local_auth(mode, backend=backend, secret=secret),
+        )
+    elif mode == "google-iap":
+        config = SecurityConfig[object](iap=build_iap_config())
+    elif mode in {"google-oauth", "github-oauth", "keycloak"}:
+        config = SecurityConfig[object](
+            secret=secret,
+            store=backend.store,
+            accounts=backend.accounts,
+            credentials=backend.credentials,
+            sessions=backend.sessions,
+            local_auth=build_local_auth("local-session", backend=backend, secret=secret),
+            oauth=build_oauth_config(mode),
+        )
+    elif mode == "api-tenant-service":
+        api_key, bearer = build_api_tenant_config(backend=backend)
+        config = SecurityConfig[object](api_key=api_key, bearer=bearer)
+    elif mode == "websocket":
+        config = SecurityConfig[object](
+            secret=secret,
+            store=backend.store,
+            accounts=backend.accounts,
+            credentials=backend.credentials,
+            sessions=backend.sessions,
+            refresh_tokens=backend.refresh_tokens,
+            local_auth=build_local_auth("local-hybrid", backend=backend, secret=secret),
+            websocket=build_websocket_config(),
+        )
+    else:
+        config = SecurityConfig[object](
+            secret=secret,
+            store=backend.store,
+            accounts=backend.accounts,
+            credentials=backend.credentials,
+            sessions=backend.sessions,
+            local_auth=build_local_auth("local-session", backend=backend, secret=secret),
+        )
     return config

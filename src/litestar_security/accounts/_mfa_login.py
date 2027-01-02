@@ -1,5 +1,6 @@
 """Contracts and service for password logins that require a second factor."""
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -7,11 +8,14 @@ from hashlib import sha256
 from hmac import compare_digest
 from hmac import new as new_hmac
 from secrets import token_bytes
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, cast
 
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
-from litestar_security._internal import exact_bytes, exact_type
+from litestar_security._internal import exact_bytes, exact_int, exact_str, exact_type
+from litestar_security._store import _SecurityStore, coerce_store
+from litestar_security._validation import loads_bounded_json_object
 from litestar_security.accounts._internal import (
     MINIMUM_PEPPER_BYTES,
     aware_utc_time,
@@ -21,7 +25,7 @@ from litestar_security.accounts._internal import (
     valid_security_epoch,
 )
 from litestar_security.accounts._mfa import MFAService
-from litestar_security.accounts._stores import LoginMethodStore
+from litestar_security.accounts._stores import CredentialStore
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
 from litestar_security.typing import ensure_pyotp
@@ -29,7 +33,7 @@ from litestar_security.typing import ensure_pyotp
 if TYPE_CHECKING:
     from litestar_security.accounts._records import LocalAccountState
 
-__all__ = ("MFA_LOGIN_METHODS", "MFALoginChallenge", "MFALoginChallengeStore", "MFALoginService", "MFARequired")
+__all__ = ("MFA_LOGIN_METHODS", "MFALoginChallenge", "MFALoginService", "MFARequired")
 
 
 MFA_LOGIN_METHODS: frozenset[str] = frozenset({"totp", "recovery-code"})
@@ -38,6 +42,8 @@ MFA_LOGIN_METHODS: frozenset[str] = frozenset({"totp", "recovery-code"})
 _DEFAULT_MFA_LOGIN_TTL = timedelta(minutes=5)
 _MAXIMUM_MFA_LOGIN_TTL = timedelta(minutes=10)
 _MFA_LOGIN_TOKEN_BYTES = 32
+_MFA_LOGIN_NAMESPACE = "mfa_login"
+_MAX_EPHEMERAL_JSON_BYTES = 16_384
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,63 +90,68 @@ class MFALoginChallenge:
         object.__setattr__(self, "expires_at", expires_at)
 
 
-@runtime_checkable
-class MFALoginChallengeStore(Protocol):
-    """Persist and atomically consume digest-only MFA login challenges."""
-
-    async def put(self, challenge: MFALoginChallenge) -> None:
-        """Persist one pending challenge."""
-        ...  # pragma: no cover
-
-    async def consume(
-        self, challenge_digest: bytes, *, account_id: str, security_epoch: int, now: datetime
-    ) -> MFALoginChallenge | None:
-        """Atomically burn and return one exact, unexpired challenge binding.
-
-        Implementations must remove and return exactly one record in one transaction
-        only when its account and security epoch match. A found digest is consumed
-        before validating those predicates, including expiry, so every failed reveal
-        attempt burns the challenge.
-        """
-        ...  # pragma: no cover
+def _decode_mfa_login_challenge(raw: bytes, *, challenge_digest: bytes) -> MFALoginChallenge:
+    document = loads_bounded_json_object(raw, maximum_bytes=_MAX_EPHEMERAL_JSON_BYTES)
+    account_id = document.get("account_id")
+    security_epoch = document.get("security_epoch")
+    client_key = document.get("client_key")
+    issued_raw = document.get("issued_at")
+    expires_raw = document.get("expires_at")
+    if (
+        not exact_str(account_id)
+        or not exact_int(security_epoch)
+        or (client_key is not None and not exact_str(client_key))
+        or not exact_str(issued_raw)
+        or not exact_str(expires_raw)
+    ):
+        msg = "MFA login challenge payload is invalid"
+        raise ValueError(msg)
+    return MFALoginChallenge(
+        challenge_digest=challenge_digest,
+        account_id=account_id,
+        security_epoch=security_epoch,
+        client_key=client_key,
+        issued_at=aware_utc_time(datetime.fromisoformat(issued_raw)),
+        expires_at=aware_utc_time(datetime.fromisoformat(expires_raw)),
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class MFALoginService:
     """Issue and consume opaque, account-bound MFA login challenges."""
 
-    store: MFALoginChallengeStore = field(repr=False)
+    store: Store | _SecurityStore = field(repr=False)
     mfa: MFAService = field(repr=False)
     pepper: bytes = field(repr=False)
+    credentials: CredentialStore | None = field(default=None, repr=False, compare=False)
     methods: frozenset[str] = MFA_LOGIN_METHODS
     ttl: timedelta = _DEFAULT_MFA_LOGIN_TTL
     clock: Callable[[], datetime] = field(default=utc_now, repr=False, compare=False)
     entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
-    login_methods: LoginMethodStore | None = field(default=None, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Require an atomic store and bounded, explicit cryptographic inputs."""
+        """Require a Litestar store and bounded, explicit cryptographic inputs."""
         ensure_pyotp()
-        store = cast("object", self.store)
         mfa = cast("object", self.mfa)
         pepper = cast("object", self.pepper)
         methods = cast("object", self.methods)
         ttl = cast("object", self.ttl)
         clock = cast("object", self.clock)
         entropy = cast("object", self.entropy)
-        if not isinstance(store, MFALoginChallengeStore):
-            message = "MFA login service store must implement MFALoginChallengeStore"
+        if not callable(clock) or not callable(entropy):
+            message = "MFA login clock and entropy must be callable"
             raise ImproperlyConfiguredException(detail=message)
+        object.__setattr__(self, "_store", coerce_store(self.store, clock=self.clock, label="MFA login service store"))
         if not isinstance(mfa, MFAService):
             message = "MFA login service MFA capability must be an MFAService"
             raise ImproperlyConfiguredException(detail=message)
-        login_methods = cast("object", self.login_methods)
-        if login_methods is None:
-            login_methods = cast("object", self.mfa.login_methods)
-            if login_methods is not None:
-                object.__setattr__(self, "login_methods", login_methods)
-        if login_methods is not None and not isinstance(login_methods, LoginMethodStore):
-            message = "MFA login methods must implement LoginMethodStore"
+        credentials = cast("object", self.credentials)
+        if credentials is None:
+            credentials = cast("object", self.mfa.credentials)
+            object.__setattr__(self, "credentials", credentials)
+        if not isinstance(credentials, CredentialStore):
+            message = "MFA login credentials must implement CredentialStore"
             raise ImproperlyConfiguredException(detail=message)
         if not exact_bytes(pepper) or len(pepper) < MINIMUM_PEPPER_BYTES:
             message = "MFA login challenge pepper must be at least 32 exact bytes"
@@ -150,9 +161,6 @@ class MFALoginService:
             raise ImproperlyConfiguredException(detail=message)
         if not exact_type(ttl, timedelta) or not timedelta() < ttl <= _MAXIMUM_MFA_LOGIN_TTL:
             message = "MFA login challenge lifetime must be positive and at most ten minutes"
-            raise ImproperlyConfiguredException(detail=message)
-        if not callable(clock) or not callable(entropy):
-            message = "MFA login clock and entropy must be callable"
             raise ImproperlyConfiguredException(detail=message)
 
     async def issue(
@@ -177,17 +185,31 @@ class MFALoginService:
             token = encode_random(raw_value)
             expires_at = now + self.ttl
             totp_method_ids = await self._totp_method_ids(account.account_id) if "totp" in self.methods else ()
-            await self.store.put(
-                MFALoginChallenge(
-                    challenge_digest=self._challenge_digest(self.pepper, token),
-                    account_id=account.account_id,
-                    security_epoch=account.security_epoch,
-                    client_key=client_key,
-                    issued_at=now,
-                    expires_at=expires_at,
-                )
+            challenge = MFALoginChallenge(
+                challenge_digest=self._challenge_digest(self.pepper, token),
+                account_id=account.account_id,
+                security_epoch=account.security_epoch,
+                client_key=client_key,
+                issued_at=now,
+                expires_at=expires_at,
             )
-        except Exception:  # noqa: BLE001 - sanitize clock, entropy, and store failures
+            payload = json.dumps(
+                {
+                    "account_id": challenge.account_id,
+                    "security_epoch": challenge.security_epoch,
+                    "client_key": challenge.client_key,
+                    "issued_at": challenge.issued_at.isoformat(),
+                    "expires_at": challenge.expires_at.isoformat(),
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            written = await self._store.put(
+                _MFA_LOGIN_NAMESPACE, challenge.challenge_digest.hex(), payload, ttl=self.ttl, overwrite=False
+            )
+            if not written:
+                return VerificationUnavailable()
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return MFARequired(
             challenge=token,
@@ -200,7 +222,7 @@ class MFALoginService:
     async def consume(
         self, challenge: str, *, account_id: str, security_epoch: int, client_key: str | None
     ) -> MFALoginChallenge | InvalidCredentials | VerificationUnavailable:
-        """Atomically burn one challenge before checking its client binding."""
+        """Atomically burn one challenge before checking its expiry and bindings."""
         if (
             not self._strict_ascii_context(challenge)
             or not strict_context_text(account_id)
@@ -209,16 +231,17 @@ class MFALoginService:
             return InvalidCredentials()
         try:
             now = aware_utc_time(self.clock())
-            record = await self.store.consume(
-                self._challenge_digest(self.pepper, challenge),
-                account_id=account_id,
-                security_epoch=security_epoch,
-                now=now,
-            )
-        except Exception:  # noqa: BLE001 - sanitize clock and store failures
+            challenge_digest = self._challenge_digest(self.pepper, challenge)
+            raw = await self._store.pop(_MFA_LOGIN_NAMESPACE, challenge_digest.hex())
+            if raw is None:
+                return InvalidCredentials()
+            record = _decode_mfa_login_challenge(raw, challenge_digest=challenge_digest)
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if (
-            record is None
+            record.expires_at <= now
+            or record.account_id != account_id
+            or record.security_epoch != security_epoch
             or not self._valid_client_key(client_key)
             or not self._client_keys_match(record.client_key, client_key)
         ):
@@ -236,7 +259,7 @@ class MFALoginService:
                 return await self._verify_totp(record.account_id, method_id, code)
             if method == "recovery-code":
                 return await self.mfa.consume_recovery_code(record.account_id, code)
-        except Exception:  # noqa: BLE001 - sanitize MFA port failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return InvalidCredentials()
 
@@ -252,11 +275,9 @@ class MFALoginService:
 
     async def _totp_method_ids(self, account_id: str) -> tuple[str, ...]:
         """Return the account's active TOTP method identifiers in stable order."""
-        login_methods = self.login_methods
-        if login_methods is None:
-            return ()
-        enrolled = await login_methods.list_methods(account_id)
-        return tuple(sorted(method.method_id for method in enrolled if method.kind == "totp"))
+        credentials = cast("CredentialStore", self.credentials)
+        enrolled = await credentials.list_for_account(account_id, kind="totp")
+        return tuple(sorted(record.credential_id for record in enrolled))
 
     @staticmethod
     def _challenge_digest(pepper: bytes, challenge: str) -> bytes:

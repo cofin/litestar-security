@@ -1,49 +1,39 @@
 """Sign in with Apple OAuth provider, ES256 client-secret signer, native exchange, and webhook verifier."""
 
-import json
 from base64 import urlsafe_b64encode
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
 from inspect import iscoroutinefunction
 from typing import ClassVar, cast
 
-import httpx2
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from jwt.exceptions import PyJWTError
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict, exact_bool, exact_bytes, exact_int, exact_str, is_aware_datetime
+from litestar_security._internal import FrozenDict
+from litestar_security._validation import (
+    exact_bool,
+    exact_bytes,
+    exact_int,
+    exact_str,
+    is_aware_datetime,
+    loads_bounded_json_object,
+    positive_timedelta,
+)
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
-from litestar_security.config import WorkerLimits
-from litestar_security.providers._internal import (
-    AddressResolver,
-    JSONValue,
-    raise_config,
-    reject_non_finite,
-    unique_object,
-    validate_depth,
-)
+from litestar_security.providers._http import HTTPBackend, HTTPTransport, HTTPTransportInput, _bind_default_transport
+from litestar_security.providers._internal import AddressResolver, JSONValue, raise_config, validate_depth
 from litestar_security.providers.jwks import JWKSProvider, JWKSSource
-from litestar_security.providers.jwt import (
-    JWTClaims,
-    JWTValidationConfig,
-    JWTVerifier,
-    VerificationKey,
-    parse_unverified_jwt_route,
-)
+from litestar_security.providers.jwks._verification import verify_jwks_jws
+from litestar_security.providers.jwt import JWTClaims, JWTValidationConfig, JWTVerifier
 from litestar_security.providers.jwt._claims import normalize_audiences, normalize_claims
-from litestar_security.providers.jwt._internal import is_strict_identifier
-from litestar_security.providers.jwt._keys import prepared_verification_key
-from litestar_security.providers.jwt._verification import verify_signature
-from litestar_security.providers.jwt._workers import run_worker
+from litestar_security.providers.jwt._internal import freeze_json, is_strict_identifier
 from litestar_security.providers.oauth._provider import (
     OAuthClientAuth,
     OAuthClientSecretFactory,
@@ -54,7 +44,11 @@ from litestar_security.providers.oauth._provider import (
     OAuthResponseMode,
     ProviderIdentity,
     ProviderTokenSet,
+    parse_authentication_methods,
+    parse_authentication_time,
     raise_provider,
+    validate_authorized_party,
+    validate_nonce,
 )
 from litestar_security.providers.oauth._transactions import (
     OAuthTransaction,
@@ -63,7 +57,7 @@ from litestar_security.providers.oauth._transactions import (
     aware_utc,
 )
 from litestar_security.schema import WireStruct
-from litestar_security.workers import NoOpSecurityMetrics
+from litestar_security.workers import WorkerLimits
 
 __all__ = (
     "APPLE_AUTHORIZATION_ENDPOINT",
@@ -91,7 +85,7 @@ __all__ = (
 
 APPLE_ISSUER = "https://appleid.apple.com"
 APPLE_AUTHORIZATION_ENDPOINT = "https://appleid.apple.com/auth/authorize"
-APPLE_TOKEN_ENDPOINT = "https://appleid.apple.com/auth/token"  # noqa: S105 - public OAuth endpoint URL
+APPLE_TOKEN_ENDPOINT = "https://appleid.apple.com/auth/token"  # noqa: S105
 APPLE_REVOCATION_ENDPOINT = "https://appleid.apple.com/auth/revoke"
 APPLE_JWKS_URI = "https://appleid.apple.com/auth/keys"
 APPLE_PRIVATE_RELAY_DOMAIN = "privaterelay.appleid.com"
@@ -100,7 +94,9 @@ APPLE_DEFAULT_SCOPES: frozenset[str] = frozenset({"name", "email"})
 _APPLE_ALLOWED_SCOPES = frozenset({"openid", "name", "email"})
 _APPLE_FORM_POST_SCOPES = frozenset({"name", "email"})
 _APPLE_SIGNING_ALGORITHM = "RS256"
-_APPLE_CLIENT_SECRET_ALGORITHM = "ES256"  # noqa: S105 - standard JWS algorithm name
+_APPLE_SIGNING_ALGORITHMS = frozenset({_APPLE_SIGNING_ALGORITHM})
+_APPLE_TOKEN_TYPES = frozenset({"jwt"})
+_APPLE_CLIENT_SECRET_ALGORITHM = "ES256"  # noqa: S105
 _MAXIMUM_CLIENT_SECRET_LIFETIME = timedelta(days=180)
 _DEFAULT_CLIENT_SECRET_LIFETIME = timedelta(minutes=5)
 _DEFAULT_ID_TOKEN_LIFETIME = timedelta(hours=24)
@@ -117,7 +113,6 @@ _MAXIMUM_TIMESTAMP = 253_402_300_799
 _MILLISECOND_TIMESTAMP_FLOOR = 1_000_000_000_000
 _MAXIMUM_MILLISECOND_TIMESTAMP = _MAXIMUM_TIMESTAMP * 1_000
 _REAL_USER_STATUSES = frozenset({0, 1, 2})
-_FORBIDDEN_JOSE_HEADERS = frozenset({"b64", "crit", "jku", "jwk", "x5c", "x5t", "x5t#S256", "x5u"})
 _ASCII_CONTROL_LIMIT = 32
 _ASCII_DELETE = 127
 _INVALID = InvalidCredentials()
@@ -172,10 +167,11 @@ class AppleClientSecretSigner:
             or not _strict_identifier_text(self.client_id)
         ):
             raise_config("Apple client secret signer requires non-blank team_id, key_id, and client_id")
-        if (
-            not isinstance(self.lifetime, timedelta)  # pyright: ignore[reportUnnecessaryIsInstance] - runtime boundary check
-            or not timedelta(seconds=1) <= self.lifetime <= _MAXIMUM_CLIENT_SECRET_LIFETIME
-        ):
+        if positive_timedelta(
+            self.lifetime,
+            maximum=_MAXIMUM_CLIENT_SECRET_LIFETIME,
+            message="Apple client secret lifetime must be between 1 second and 180 days",
+        ) < timedelta(seconds=1):
             raise_config("Apple client secret lifetime must be between 1 second and 180 days")
         if not callable(self.clock):
             raise_config("Apple client secret signer clock must be callable")
@@ -379,22 +375,19 @@ class AppleNativeUser(WireStruct, frozen=True, kw_only=True):
 class AppleNativeExchange(WireStruct, frozen=True, kw_only=True):
     """Native ``ASAuthorizationAppleIDProvider`` credential exchange payload."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({
+        "identity_token",
+        "authorization_code",
+        "nonce",
+        "raw_nonce",
+        "user",
+    })
+
     identity_token: str
     authorization_code: str | None = None
     nonce: str | None = None
     raw_nonce: str | None = None
     user: AppleNativeUser | None = None
-
-    def __repr__(self) -> str:
-        """Redact identity token, authorization code, and nonce material."""
-        code_repr = "None" if self.authorization_code is None else "<redacted>"
-        nonce_repr = "None" if self.nonce is None else "<redacted>"
-        raw_nonce_repr = "None" if self.raw_nonce is None else "<redacted>"
-        user_repr = "None" if self.user is None else "<present>"
-        return (
-            f"{type(self).__name__}(identity_token=<redacted>, authorization_code={code_repr}, "
-            f"nonce={nonce_repr}, raw_nonce={raw_nonce_repr}, user={user_repr})"
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,12 +424,9 @@ class AppleServerNotificationPayload(WireStruct, frozen=True, kw_only=True, forb
     """Signed webhook envelope posted by Apple Server-to-Server notifications."""
 
     __wire_casing__: ClassVar[bool] = False
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"payload"})
 
     payload: str
-
-    def __repr__(self) -> str:
-        """Redact the signed notification JWS."""
-        return f"{type(self).__name__}(payload=<redacted>)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,7 +463,9 @@ class AppleServerNotification:
             message = "Apple server notification is invalid"
             raise ValueError(message)
         object.__setattr__(self, "audiences", frozenset(self.audiences))
-        object.__setattr__(self, "raw_event", _freeze_mapping(self.raw_event))
+        object.__setattr__(
+            self, "raw_event", cast("Mapping[str, object]", freeze_json(cast("JSONValue", dict(self.raw_event))))
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,15 +488,13 @@ class AppleServerNotificationVerifier:
             raise_config("Apple notification verifier requires a JWKSProvider")
         if not _strict_identifier_text(self.issuer) or not _strict_identifier_text(self.jwks_uri):
             raise_config("Apple notification verifier requires valid issuer and jwks_uri")
-        if not isinstance(self.clock_skew, timedelta) or self.clock_skew < timedelta(0):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime boundary check
+        if not isinstance(self.clock_skew, timedelta) or self.clock_skew < timedelta(0):
             raise_config("Apple notification verifier clock_skew must not be negative")
-        if self.maximum_age is not None and (
-            not isinstance(self.maximum_age, timedelta) or self.maximum_age <= timedelta(0)  # pyright: ignore[reportUnnecessaryIsInstance] - runtime boundary check
-        ):
-            raise_config("Apple notification verifier maximum_age must be positive")
+        if self.maximum_age is not None:
+            positive_timedelta(self.maximum_age, message="Apple notification verifier maximum_age must be positive")
         if not isinstance(cast("object", self.worker_limits), WorkerLimits):
             raise_config("Apple notification verifier worker_limits must be WorkerLimits")
-        if self.maximum_token_bytes.__class__ is not int or self.maximum_token_bytes <= 0:
+        if not exact_int(self.maximum_token_bytes) or self.maximum_token_bytes <= 0:
             raise_config("Apple notification verifier maximum_token_bytes must be positive")
         object.__setattr__(self, "audiences", audiences)
 
@@ -528,20 +518,24 @@ class AppleServerNotificationVerifier:
         verification_time = _optional_aware_now(now)
         if verification_time is None:
             return _INVALID
-        verified = await _verify_apple_jws(
+        verified = await verify_jwks_jws(
             raw_token,
-            jwks=self.jwks,
             issuer=self.issuer,
+            jwks=self.jwks,
             jwks_uri=self.jwks_uri,
+            algorithms=_APPLE_SIGNING_ALGORITHMS,
+            token_types=_APPLE_TOKEN_TYPES,
+            allow_missing_token_type=True,
             worker_limits=self.worker_limits,
             now=verification_time,
             maximum_token_bytes=self.maximum_token_bytes,
         )
         if isinstance(verified, (InvalidCredentials, VerificationUnavailable)):
             return verified
-        return self._parse_notification_claims(verified, now=verification_time)
+        _, claims_payload = verified
+        return self._parse_notification_claims(claims_payload, now=verification_time)
 
-    def _parse_notification_claims(  # noqa: PLR0911 - explicit fail-closed returns per claim check
+    def _parse_notification_claims(  # noqa: PLR0911
         self, payload: Mapping[str, JSONValue], *, now: datetime
     ) -> AppleServerNotification | InvalidCredentials:
         issuer = payload.get("iss")
@@ -579,28 +573,23 @@ class AppleServerNotificationVerifier:
 
     @staticmethod
     def _parse_events_claim(value: object) -> Mapping[str, object] | None:
-        loaded: object
         if isinstance(value, str):
-            if not value.strip() or len(value.encode("utf-8")) > _MAXIMUM_EVENT_JSON_BYTES:
-                return None
             try:
-                loaded = json.loads(value, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
-            except (RecursionError, ValueError):
+                return loads_bounded_json_object(
+                    value, maximum_bytes=_MAXIMUM_EVENT_JSON_BYTES, maximum_depth=_MAXIMUM_EVENT_JSON_DEPTH
+                )
+            except ValueError:
                 return None
-        elif isinstance(value, Mapping):
-            loaded = cast("Mapping[str, object]", value)
-        else:
-            return None
-        if not isinstance(loaded, Mapping):
-            return None
-        try:
-            validate_depth(cast("JSONValue", loaded), maximum=_MAXIMUM_EVENT_JSON_DEPTH)
-        except ValueError:
-            return None
-        return cast("Mapping[str, object]", loaded)
+        if isinstance(value, Mapping):
+            try:
+                validate_depth(cast("JSONValue", value), maximum=_MAXIMUM_EVENT_JSON_DEPTH)
+            except ValueError:
+                return None
+            return cast("Mapping[str, object]", value)
+        return None
 
     @staticmethod
-    def _build_notification(  # noqa: PLR0913 - verified top-level claims stay explicit
+    def _build_notification(
         event: Mapping[str, object],
         *,
         token_id: str,
@@ -664,7 +653,7 @@ class AppleOAuthProvider:
         "oauth",
     )
 
-    def __init__(  # noqa: PLR0913 - explicit trust, native audience, and HTTP transport seams
+    def __init__(
         self,
         *,
         client_id: str,
@@ -680,8 +669,9 @@ class AppleOAuthProvider:
         maximum_id_token_lifetime: timedelta | None = _DEFAULT_ID_TOKEN_LIFETIME,
         worker_limits: WorkerLimits | None = None,
         policy: OAuthHTTPPolicy | None = None,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        transport: HTTPTransportInput | None = None,
         resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
     ) -> None:
         """Create a Sign in with Apple provider.
 
@@ -707,8 +697,9 @@ class AppleOAuthProvider:
                 Apple ID tokens. Defaults to 24 hours.
             worker_limits: Bounded crypto-worker budget when using ``jwks``.
             policy: Bounded outbound HTTP policy for Apple's token and revocation endpoints.
-            transport: Optional application or test ``httpx2`` transport.
+            transport: Optional application or test HTTP transport.
             resolver: Optional asynchronous DNS resolver for outbound endpoint pinning.
+            http_backend: Optional HTTP client backend selector.
 
         Raises:
             ImproperlyConfiguredException: If trust anchors, client secrets, scopes,
@@ -775,6 +766,7 @@ class AppleOAuthProvider:
                 policy=policy,
                 transport=transport,
                 resolver=resolver,
+                http_backend=http_backend,
             )
             if client_secret is not None
             else None
@@ -864,13 +856,13 @@ class AppleOAuthProvider:
         claims = await self._verify_id_token(
             tokens.id_token.get_secret_value(), audiences=frozenset({self._client_id}), now=verification_time
         )
-        self._validate_authorized_party(
+        validate_authorized_party(
             claims.raw.get("azp"), audiences=claims.audiences, accepted=frozenset({self._client_id})
         )
-        self._validate_nonce(claims.raw.get("nonce"), transaction.nonce.get_secret_value())
+        validate_nonce(claims.raw.get("nonce"), transaction.nonce)
         return self._build_identity(claims, user=parsed_user)
 
-    async def verify_identity_token(  # noqa: PLR0913 - native verification parameters remain explicit
+    async def verify_identity_token(
         self,
         identity_token: SecretStr | str,
         *,
@@ -910,7 +902,7 @@ class AppleOAuthProvider:
         )
         return outcome.identity
 
-    async def exchange_native(  # noqa: PLR0913 - native exchange parameters remain explicit
+    async def exchange_native(
         self,
         *,
         identity_token: SecretStr | str,
@@ -955,11 +947,11 @@ class AppleOAuthProvider:
         if len(matched_audiences) != 1:
             raise_provider()
         matched_audience = next(iter(matched_audiences))
-        self._validate_authorized_party(
+        validate_authorized_party(
             claims.raw.get("azp"), audiences=claims.audiences, accepted=frozenset({matched_audience})
         )
         if expected_nonce is not None:
-            self._validate_nonce(claims.raw.get("nonce"), expected_nonce)
+            validate_nonce(claims.raw.get("nonce"), expected_nonce)
 
         tokens: ProviderTokenSet | None = None
         if authorization_code is not None:
@@ -1009,6 +1001,12 @@ class AppleOAuthProvider:
         """
         await self._require_oauth().revoke(token, token_type_hint=token_type_hint)
 
+    def _bind_default_transport(self, transport: HTTPTransport) -> None:
+        if self.oauth is not None:
+            self.oauth._bind_default_transport(transport)  # noqa: SLF001
+        if self._jwks is not None:
+            _bind_default_transport(self._jwks, transport)
+
     async def aclose(self) -> None:
         """Close the owned Apple HTTP client when configured."""
         if self.oauth is not None:
@@ -1028,18 +1026,22 @@ class AppleOAuthProvider:
             if claims.issuer != APPLE_ISSUER or claims.subject is None or not claims.audiences.intersection(audiences):
                 raise_provider()
             return claims
-        verified = await _verify_apple_jws(
+        verified = await verify_jwks_jws(
             token,
-            jwks=cast("JWKSProvider", self._jwks),
             issuer=APPLE_ISSUER,
+            jwks=cast("JWKSProvider", self._jwks),
             jwks_uri=APPLE_JWKS_URI,
+            algorithms=_APPLE_SIGNING_ALGORITHMS,
+            token_types=_APPLE_TOKEN_TYPES,
+            allow_missing_token_type=True,
             worker_limits=self._worker_limits,
             now=now,
             maximum_token_bytes=_MAXIMUM_TOKEN_BYTES,
         )
         if isinstance(verified, (InvalidCredentials, VerificationUnavailable)):
             raise_provider()
-        claims_outcome = normalize_claims(verified, self._validation_config, now=now, audiences=audiences)
+        _, payload = verified
+        claims_outcome = normalize_claims(payload, self._validation_config, now=now, audiences=audiences)
         if isinstance(claims_outcome, InvalidCredentials) or claims_outcome.subject is None:
             raise_provider()
         return claims_outcome
@@ -1065,8 +1067,8 @@ class AppleOAuthProvider:
         ):
             raise_provider()
         acr = _optional_strict_text(raw.get("acr"))
-        amr = _authentication_methods(raw.get("amr"))
-        authenticated_at = _authentication_time(raw.get("auth_time"))
+        amr = parse_authentication_methods(raw.get("amr"))
+        authenticated_at = parse_authentication_time(raw.get("auth_time"))
 
         normalized_claims: dict[str, object] = dict(raw)
         normalized_claims["email_verified"] = email_verified
@@ -1113,7 +1115,7 @@ class AppleOAuthProvider:
         if isinstance(self._client_secret, AppleClientSecretSigner):
             try:
                 return self._client_secret.mint(client_id=audience, now=now)
-            except Exception:  # noqa: BLE001 - sanitize signer failures at the provider boundary
+            except Exception:  # noqa: BLE001
                 raise OAuthProviderError from None
         if audience == self._client_id and self._client_secret is not None:
             return self._resolve_one_secret(self._client_secret, audience=audience, now=now)
@@ -1133,7 +1135,7 @@ class AppleOAuthProvider:
                 return resolved
         except OAuthProviderError:
             raise
-        except Exception:  # noqa: BLE001 - sanitize client secret factory failures
+        except Exception:  # noqa: BLE001
             raise OAuthProviderError from None
         return source
 
@@ -1169,22 +1171,6 @@ class AppleOAuthProvider:
         return None
 
     @staticmethod
-    def _validate_authorized_party(value: object, *, audiences: frozenset[str], accepted: frozenset[str]) -> None:
-        if len(audiences) > 1 and (not isinstance(value, str) or value not in accepted):
-            raise_provider()
-        if value is not None and (not isinstance(value, str) or value not in accepted):
-            raise_provider()
-
-    @staticmethod
-    def _validate_nonce(value: object, expected: str) -> None:
-        if not _strict_identifier_text(value):
-            raise_provider()
-        actual_digest = sha256(cast("str", value).encode("utf-8")).digest()
-        expected_digest = sha256(expected.encode("utf-8")).digest()
-        if not compare_digest(actual_digest, expected_digest):
-            raise_provider()
-
-    @staticmethod
     def _validate_code_hash(value: object, code: str) -> None:
         if value is None:
             return
@@ -1214,7 +1200,7 @@ class AppleOAuthProvider:
             raise_config("Apple OAuth verifier configuration is inconsistent")
 
     @staticmethod
-    def _validate_trust_and_client_config(  # noqa: PLR0913 - explicit startup configuration inputs
+    def _validate_trust_and_client_config(
         *,
         client_id: str,
         client_secret: SecretStr | OAuthClientSecretFactory | AppleClientSecretSigner | None,
@@ -1260,7 +1246,7 @@ class AppleOAuthProvider:
         client_id: str,
     ) -> Mapping[str, SecretStr | OAuthClientSecretFactory | AppleClientSecretSigner]:
         if native_client_secrets is None:
-            return FrozenDict({})
+            return FrozenDict[str, SecretStr | OAuthClientSecretFactory | AppleClientSecretSigner]()
         if not isinstance(cast("object", native_client_secrets), Mapping):
             raise_config("Apple native_client_secrets must be a mapping")
         allowed = native_client_ids | {client_id}
@@ -1274,70 +1260,12 @@ class AppleOAuthProvider:
         return FrozenDict(normalized)
 
 
-async def _verify_apple_jws(  # noqa: PLR0913 - explicit JWKS and worker verification boundary
-    token: str,
-    *,
-    jwks: JWKSProvider,
-    issuer: str,
-    jwks_uri: str,
-    worker_limits: WorkerLimits,
-    now: datetime,
-    maximum_token_bytes: int,
-) -> Mapping[str, JSONValue] | InvalidCredentials | VerificationUnavailable:
-    route = parse_unverified_jwt_route(token, maximum_token_bytes=maximum_token_bytes)
-    if isinstance(route, InvalidCredentials):
-        return route
-    key_id = _validate_apple_header(route.header)
-    if isinstance(key_id, InvalidCredentials):
-        return key_id
-    selection = cast("object", await jwks.select_key(issuer, jwks_uri, key_id, _APPLE_SIGNING_ALGORITHM, now=now))
-    if not isinstance(selection, VerificationKey):
-        return (
-            selection
-            if isinstance(selection, (InvalidCredentials, VerificationUnavailable))
-            else VerificationUnavailable()
-        )
-    verify = partial(verify_signature, token, prepared_verification_key(selection), _APPLE_SIGNING_ALGORITHM)
-    try:
-        await run_worker(
-            verify,
-            limiter=worker_limits.crypto_limiter,
-            worker_timeout=worker_limits.timeout,
-            metrics=NoOpSecurityMetrics(),
-            operation_metric="security.jwt.verify_duration",
-        )
-    except (PyJWTError, TypeError, ValueError):
-        return _INVALID
-    except Exception:  # noqa: BLE001 - unexpected crypto worker failure fails closed as unavailable
-        return VerificationUnavailable()
-    return route.payload
-
-
 def _load_apple_user_document(payload: str | Mapping[str, object]) -> Mapping[str, object]:
     raw_payload = cast("object", payload)
     if exact_str(raw_payload):
-        if not raw_payload.strip():
-            message = "Apple user payload must not be blank"
-            raise ValueError(message)
-        if len(raw_payload.encode("utf-8")) > _MAXIMUM_USER_JSON_BYTES:
-            message = "Apple user payload exceeds maximum size"
-            raise ValueError(message)
-        try:
-            loaded = cast(
-                "JSONValue", json.loads(raw_payload, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
-            )
-        except (RecursionError, ValueError) as exc:
-            message = "Apple user payload is not valid JSON"
-            raise ValueError(message) from exc
-        if loaded.__class__ is not dict:
-            message = "Apple user payload must be a JSON object"
-            raise ValueError(message)
-        try:
-            validate_depth(loaded, maximum=_MAXIMUM_USER_JSON_DEPTH)
-        except ValueError as exc:
-            message = "Apple user payload exceeds maximum nesting depth"
-            raise ValueError(message) from exc
-        return cast("Mapping[str, object]", loaded)
+        return loads_bounded_json_object(
+            raw_payload, maximum_bytes=_MAXIMUM_USER_JSON_BYTES, maximum_depth=_MAXIMUM_USER_JSON_DEPTH
+        )
     if isinstance(raw_payload, Mapping):
         try:
             validate_depth(cast("JSONValue", raw_payload), maximum=_MAXIMUM_USER_JSON_DEPTH)
@@ -1347,21 +1275,6 @@ def _load_apple_user_document(payload: str | Mapping[str, object]) -> Mapping[st
         return cast("Mapping[str, object]", raw_payload)
     message = "Apple user payload must be a JSON string or mapping"
     raise ValueError(message)
-
-
-def _validate_apple_header(header: Mapping[str, JSONValue]) -> str | InvalidCredentials:
-    if header.get("alg") != _APPLE_SIGNING_ALGORITHM:
-        return _INVALID
-    if _FORBIDDEN_JOSE_HEADERS.intersection(header):
-        return _INVALID
-    if "typ" in header:
-        token_type = header["typ"]
-        if not isinstance(token_type, str) or token_type.lower() != "jwt":
-            return _INVALID
-    key_id = header.get("kid")
-    if not isinstance(key_id, str) or not is_strict_identifier(key_id):
-        return _INVALID
-    return key_id
 
 
 def _normalize_audiences_config(value: frozenset[str] | str, *, subject: str) -> frozenset[str]:
@@ -1513,39 +1426,3 @@ def _optional_strict_text(value: object) -> str | None:
     if not _strict_identifier_text(value):
         raise_provider()
     return cast("str", value)
-
-
-def _authentication_methods(value: object) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if not isinstance(value, (list, tuple)):
-        raise_provider()
-    methods = cast("list[object] | tuple[object, ...]", value)
-    if any(not _strict_identifier_text(method) for method in methods) or len(methods) != len(
-        set(cast("list[str] | tuple[str, ...]", methods))
-    ):
-        raise_provider()
-    return tuple(cast("list[str] | tuple[str, ...]", methods))
-
-
-def _authentication_time(value: object) -> datetime | None:
-    if value is None:
-        return None
-    parsed = _parse_unix_seconds(value)
-    if parsed is None:
-        raise_provider()
-    return parsed
-
-
-def _freeze_mapping(value: Mapping[str, object]) -> Mapping[str, object]:
-    return FrozenDict({key: _freeze_value(item) for key, item in value.items()})
-
-
-def _freeze_value(value: object) -> object:
-    if isinstance(value, Mapping):
-        mapping = cast("Mapping[str, object]", value)
-        return FrozenDict({key: _freeze_value(item) for key, item in mapping.items()})
-    if isinstance(value, (list, tuple)):
-        items = cast("list[object] | tuple[object, ...]", value)
-        return tuple(_freeze_value(item) for item in items)
-    return value

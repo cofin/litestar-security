@@ -8,8 +8,10 @@ left over:
 R4  Runtime source carries no per-call awaitability branch. Expressible in ruff,
     but ``banned-api`` has no per-key ``per-file-ignores``, so the single
     exemption below would un-ban every other entry for that file.
-R5  ``import litestar_security`` loads neither the test kit nor its exports.
-    A runtime property of the import graph; no linter can observe it.
+R5  ``import litestar_security`` plus walking public subpackages and
+    instantiating ``SecurityPlugin(SecurityConfig())`` loads neither the test
+    kit nor its exports, nor optional CLI/HTTPX2 dependencies, nor ``_v2`` on
+    Litestar 3. A runtime property of the import graph; no linter can observe it.
 
 Run by ``make import-boundaries``, which ``make lint`` depends on. ``--self-test``
 proves both checks fail on a deliberate violation. ``AWAITABILITY_EXEMPTIONS`` maps
@@ -29,14 +31,29 @@ PACKAGE_ROOT = Path(__file__).parents[1] / "src" / "litestar_security"
 AWAITABILITY_EXEMPTIONS: dict[str, str] = {}
 
 R5_SCRIPT = (
-    "import sys; import litestar_security; "
-    "assert 'litestar_security.testing' not in sys.modules; "
-    "assert not hasattr(litestar_security, 'InMemorySecurityBackend'); "
-    "assert 'click' not in sys.modules; "
-    "assert 'rich' not in sys.modules; "
-    "assert 'rich_click' not in sys.modules; "
-    "import litestar_security._compat as _compat; "
-    "assert _compat.HAS_OWNERSHIP_LAYERS or 'litestar_security._v2' not in sys.modules"
+    "import importlib\n"
+    "import pkgutil\n"
+    "import sys\n"
+    "import litestar_security\n"
+    "for _module in pkgutil.walk_packages(litestar_security.__path__, 'litestar_security.'):\n"
+    "    _parts = _module.name.split('.')\n"
+    "    if (\n"
+    "        _module.name == 'litestar_security.testing'\n"
+    "        or _module.name.startswith('litestar_security.testing.')\n"
+    "        or any(_part.startswith('_') for _part in _parts)\n"
+    "    ):\n"
+    "        continue\n"
+    "    importlib.import_module(_module.name)\n"
+    "if hasattr(litestar_security, 'SecurityPlugin') and hasattr(litestar_security, 'SecurityConfig'):\n"
+    "    litestar_security.SecurityPlugin(litestar_security.SecurityConfig())\n"
+    "assert 'litestar_security.testing' not in sys.modules\n"
+    "assert not hasattr(litestar_security, 'InMemorySecurityBackend')\n"
+    "assert 'click' not in sys.modules\n"
+    "assert 'rich' not in sys.modules\n"
+    "assert 'rich_click' not in sys.modules\n"
+    "assert 'httpx2' not in sys.modules\n"
+    "import litestar_security._compat as _compat\n"
+    "assert _compat.HAS_OWNERSHIP_LAYERS or 'litestar_security._v2' not in sys.modules\n"
 )
 
 
@@ -113,7 +130,7 @@ def eager_import_failure(prelude: str = "") -> str:
     Returns:
         The child's diagnostic output, or an empty string when R5 holds.
     """
-    result = subprocess.run(  # noqa: S603 - fixed interpreter, repository-owned script
+    result = subprocess.run(  # noqa: S603
         [sys.executable, "-I", "-c", prelude + R5_SCRIPT], check=False, capture_output=True, text=True
     )
     return "" if result.returncode == 0 else (result.stderr or "R5 check failed without output")
@@ -164,8 +181,28 @@ def _self_test_r4(workspace: Path) -> list[str]:
     return failures
 
 
+_STUB_PLUGIN_INIT = (
+    "class SecurityConfig:\n"
+    "    pass\n\n\n"
+    "class SecurityPlugin:\n"
+    "    def __init__(self, config):\n"
+    "        self.config = config\n\n\n"
+    "__all__ = ('SecurityConfig', 'SecurityPlugin')\n"
+)
+
+
+def _run_r5_stub(workspace: Path, name: str, files: Mapping[str, str], description: str) -> str | None:
+    """Write one R5 violation stub and report a failure if R5 misses it."""
+    stub_root = workspace / name
+    for relative_path, body in files.items():
+        _write(stub_root / relative_path, body)
+    failure = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_root)!r}); ")
+    print(f"  R5 catches {description}: {bool(failure)}")
+    return None if failure else f"R5 passed against {name}"
+
+
 def _self_test_r5(workspace: Path) -> list[str]:
-    """Prove R5 fails against stubs that eagerly import testing, CLI, or v2 modules.
+    """Prove R5 fails against stubs that eagerly import testing, CLI, httpx2, or v2 modules.
 
     Args:
         workspace: Temporary directory to build the stub packages in.
@@ -173,39 +210,70 @@ def _self_test_r5(workspace: Path) -> list[str]:
     Returns:
         One message per deliberate violation that went undetected.
     """
-    failures: list[str] = []
-
-    stub_testing = workspace / "stub_testing"
-    _write(stub_testing / "litestar_security" / "testing.py", "InMemorySecurityBackend = object\n")
-    _write(stub_testing / "litestar_security" / "_compat.py", "HAS_OWNERSHIP_LAYERS = True\n")
-    _write(
-        stub_testing / "litestar_security" / "__init__.py",
-        "from litestar_security.testing import InMemorySecurityBackend\n\n__all__ = ('InMemorySecurityBackend',)\n",
+    testing_init = "from litestar_security.testing import InMemorySecurityBackend\n\n" + _STUB_PLUGIN_INIT.replace(
+        "('SecurityConfig', 'SecurityPlugin')", "('InMemorySecurityBackend', 'SecurityConfig', 'SecurityPlugin')"
     )
-    failure_testing = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_testing)!r}); ")
-    print(f"  R5 catches an eager test-kit import: {bool(failure_testing)}")
-    if not failure_testing:
-        failures.append("R5 passed against a stub that eagerly imports its testing surface")
-
-    stub_cli = workspace / "stub_cli"
-    _write(stub_cli / "click.py", "Group = object\n")
-    _write(stub_cli / "litestar_security" / "_compat.py", "HAS_OWNERSHIP_LAYERS = True\n")
-    _write(stub_cli / "litestar_security" / "__init__.py", "import click\n\n__all__ = ()\n")
-    failure_cli = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_cli)!r}); ")
-    print(f"  R5 catches an eager click import: {bool(failure_cli)}")
-    if not failure_cli:
-        failures.append("R5 passed against a stub that eagerly imports click")
-
-    stub_v2 = workspace / "stub_v2"
-    _write(stub_v2 / "litestar_security" / "_compat.py", "HAS_OWNERSHIP_LAYERS = False\n")
-    _write(stub_v2 / "litestar_security" / "_v2.py", "SENTINEL = True\n")
-    _write(stub_v2 / "litestar_security" / "__init__.py", "import litestar_security._v2\n\n__all__ = ()\n")
-    failure_v2 = eager_import_failure(f"import sys; sys.path.insert(0, {str(stub_v2)!r}); ")
-    print(f"  R5 catches an eager _v2 import on v3: {bool(failure_v2)}")
-    if not failure_v2:
-        failures.append("R5 passed against a stub that eagerly imports _v2 when HAS_OWNERSHIP_LAYERS is False")
-
-    return failures
+    cases: tuple[tuple[str, dict[str, str], str], ...] = (
+        (
+            "stub_testing",
+            {
+                "litestar_security/testing.py": "InMemorySecurityBackend = object\n",
+                "litestar_security/_compat.py": "HAS_OWNERSHIP_LAYERS = True\n",
+                "litestar_security/__init__.py": testing_init,
+            },
+            "an eager test-kit import",
+        ),
+        (
+            "stub_cli",
+            {
+                "click.py": "Group = object\n",
+                "litestar_security/_compat.py": "HAS_OWNERSHIP_LAYERS = True\n",
+                "litestar_security/__init__.py": "import click\n\n" + _STUB_PLUGIN_INIT,
+            },
+            "an eager click import",
+        ),
+        (
+            "stub_httpx2",
+            {
+                "httpx2.py": "Client = object\n",
+                "litestar_security/_compat.py": "HAS_OWNERSHIP_LAYERS = True\n",
+                "litestar_security/__init__.py": "import httpx2\n\n" + _STUB_PLUGIN_INIT,
+            },
+            "an eager httpx2 import",
+        ),
+        (
+            "stub_v2",
+            {
+                "litestar_security/_compat.py": "HAS_OWNERSHIP_LAYERS = False\n",
+                "litestar_security/_v2.py": "SENTINEL = True\n",
+                "litestar_security/__init__.py": "import litestar_security._v2\n\n" + _STUB_PLUGIN_INIT,
+            },
+            "an eager _v2 import on v3",
+        ),
+        (
+            "stub_subpkg_testing",
+            {
+                "litestar_security/testing.py": "InMemorySecurityBackend = object\n",
+                "litestar_security/_compat.py": "HAS_OWNERSHIP_LAYERS = True\n",
+                "litestar_security/__init__.py": _STUB_PLUGIN_INIT,
+                "litestar_security/subpkg/__init__.py": "import litestar_security.testing\n",
+            },
+            "a subpackage eager test-kit import",
+        ),
+        (
+            "stub_subpkg_v2",
+            {
+                "litestar_security/_compat.py": "HAS_OWNERSHIP_LAYERS = False\n",
+                "litestar_security/_v2.py": "SENTINEL = True\n",
+                "litestar_security/__init__.py": _STUB_PLUGIN_INIT,
+                "litestar_security/subpkg/__init__.py": "import litestar_security._v2\n",
+            },
+            "a subpackage eager _v2 import on v3",
+        ),
+    )
+    return [
+        failure for name, files, description in cases if (failure := _run_r5_stub(workspace, name, files, description))
+    ]
 
 
 def self_test() -> int:
@@ -222,7 +290,7 @@ def self_test() -> int:
         for failure in failures:
             sys.stderr.write(f" - {failure}\n")
         return 1
-    print("Self-test passed: 5 deliberate violations caught.")
+    print("Self-test passed: 8 deliberate violations caught.")
     return 0
 
 

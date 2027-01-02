@@ -1,21 +1,27 @@
 """Project-owned WebAuthn challenge, credential, and service boundary."""
 
+import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from functools import partial
 from hashlib import sha256
+from hmac import compare_digest
 from math import isfinite
 from secrets import token_bytes
 from typing import Protocol, TypeVar, cast, runtime_checkable
 from urllib.parse import urlsplit
 
-from anyio import CapacityLimiter, fail_after, to_thread
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
+from litestar_security._internal import encode_base64url, exact_int
+from litestar_security._store import _SecurityStore, coerce_store
+from litestar_security._validation import loads_bounded_json_object
 from litestar_security.accounts._internal import (
     aware_utc_time,
+    decode_random_unbounded,
     encode_random,
     new_event_id,
     strict_context_text,
@@ -31,35 +37,18 @@ from litestar_security.accounts._operations import (
     PASSKEY_REMOVE,
 )
 from litestar_security.accounts._records import (
-    LoginMethod,
+    CredentialState,
     NoOpSecurityEventSink,
     RevokeLoginMethodOutcome,
     SecurityEvent,
     SecurityEventSink,
     emit_security_event,
 )
-from litestar_security.accounts._stores import LoginMethodStore
+from litestar_security.accounts._stores import CredentialStore
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
-from litestar_security.typing import (
-    AttestationConveyancePreference,
-    AttestationFormat,
-    AuthenticatorSelectionCriteria,
-    COSEAlgorithmIdentifier,
-    CredentialDeviceType,
-    ResidentKeyRequirement,
-    UserVerificationRequirement,
-    ensure_webauthn,
-    generate_authentication_options,
-    generate_registration_options,
-    options_to_json,
-    parse_attestation_object,
-    parse_authentication_credential_json,
-    parse_client_data_json,
-    parse_registration_credential_json,
-    verify_authentication_response,
-    verify_registration_response,
-)
+from litestar_security.typing import ensure_webauthn
+from litestar_security.workers import WorkerLimiter, run_in_worker
 
 __all__ = (
     "AttestationTrustMapper",
@@ -69,13 +58,11 @@ __all__ = (
     "PasskeyCredential",
     "PasskeyMetadata",
     "PasskeyService",
-    "PasskeyStore",
     "PyWebAuthnVerifier",
     "RegistrationVerification",
     "UserVerification",
     "VerifiedPasskeyAuthentication",
     "WebAuthnChallenge",
-    "WebAuthnChallengeStore",
     "WebAuthnOptions",
     "WebAuthnVerificationError",
     "WebAuthnVerifier",
@@ -86,11 +73,10 @@ _MAXIMUM_CHALLENGE_TTL = timedelta(minutes=10)
 _DEFAULT_CHALLENGE_TTL = timedelta(minutes=5)
 _DEFAULT_ALGORITHMS = (-8, -7, -257)
 _SUPPORTED_ALGORITHMS = frozenset(_DEFAULT_ALGORITHMS)
-_APPLICATION_ROOT_VERIFYING_FORMATS: frozenset[object] = frozenset({
-    AttestationFormat.FIDO_U2F,
-    AttestationFormat.PACKED,
-    AttestationFormat.TPM,
-})
+_WEBAUTHN_NAMESPACE = "webauthn"
+_PASSKEY_LOOKUP_PREFIX = "passkey:"
+_MAX_CHALLENGE_JSON_BYTES = 8_192
+_APPLICATION_ROOT_VERIFYING_FORMATS: frozenset[str] = frozenset({"fido-u2f", "packed", "tpm"})
 WorkerT = TypeVar("WorkerT")
 
 
@@ -297,119 +283,6 @@ class PasskeyMetadata:
 
 
 @runtime_checkable
-class WebAuthnChallengeStore(Protocol):
-    """Persist digest-only one-time WebAuthn challenges."""
-
-    async def put(self, challenge: WebAuthnChallenge) -> None:
-        """Store a challenge.
-
-        Args:
-            challenge: The digest-only bound challenge.
-        """
-        ...  # pragma: no cover
-
-    async def consume(
-        self, challenge_digest: bytes, *, binding_digest: bytes, purpose: str, now: datetime
-    ) -> WebAuthnChallenge | None:
-        """Atomically consume one exact unexpired challenge.
-
-        Args:
-            challenge_digest: Digest of the browser-returned challenge.
-            binding_digest: Digest of the current transport binding.
-            purpose: Expected ceremony type.
-            now: Expiry comparison time.
-
-        Returns:
-            The consumed record only for one exact winning call.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class PasskeyStore(Protocol):
-    """Persist credentials and assertion state through atomic operations."""
-
-    async def add_credential(
-        self, credential: PasskeyCredential, *, login_method: LoginMethod, event: SecurityEvent
-    ) -> bool:
-        """Atomically add a credential, viable login method, and durable event.
-
-        Args:
-            credential: The fully verified credential.
-            login_method: The matching method for the shared viability inventory.
-            event: The durable creation event to commit with both records.
-
-        Returns:
-            ``True`` when inserted, ``False`` on any ownership conflict.
-        """
-        ...  # pragma: no cover
-
-    async def get_credential(self, credential_id: bytes) -> PasskeyCredential | None:
-        """Load one credential by its opaque identifier.
-
-        Args:
-            credential_id: The browser-returned identifier.
-
-        Returns:
-            The credential, or ``None``.
-        """
-        ...  # pragma: no cover
-
-    async def record_assertion(  # noqa: PLR0913 - atomic port carries every compared assertion field
-        self,
-        credential_id: bytes,
-        *,
-        expected_version: int,
-        sign_count: int,
-        backup_eligible: bool,
-        backup_state: bool,
-        clone_risk: bool,
-        now: datetime,
-    ) -> PasskeyAssertionStatus:
-        """Atomically persist a verified assertion against an optimistic version.
-
-        Args:
-            credential_id: The asserted credential.
-            expected_version: The exact version loaded before verification.
-            sign_count: The verified new signature counter.
-            backup_eligible: The immutable BE flag.
-            backup_state: The current BS flag.
-            clone_risk: Whether counter behavior is suspicious.
-            now: The commit timestamp.
-
-        Returns:
-            Structured recording status.
-        """
-        ...  # pragma: no cover
-
-    async def list_credentials(self, account_id: str) -> tuple[PasskeyCredential, ...]:
-        """List credentials owned by one account.
-
-        Args:
-            account_id: The owning account.
-
-        Returns:
-            Immutable credential records for projection to safe summaries.
-        """
-        ...  # pragma: no cover
-
-    async def rename_credential(
-        self, account_id: str, credential_id: bytes, display_name: str
-    ) -> PasskeyCredential | None:
-        """Atomically rename one credential only for its owner.
-
-        Args:
-            account_id: The expected owner.
-            credential_id: The credential to rename.
-            display_name: The replacement safe metadata.
-
-        Returns:
-            The updated credential, or ``None``.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
 class WebAuthnVerifier(Protocol):
     """Synchronous cryptographic adapter used outside guards and request policy."""
 
@@ -523,6 +396,15 @@ class PyWebAuthnVerifier:
 
     def registration_options(self, **kwargs: object) -> str:
         """Build registration options with project-validated arguments."""
+        from webauthn import generate_registration_options, options_to_json  # noqa: PLC0415
+        from webauthn.helpers.cose import COSEAlgorithmIdentifier  # noqa: PLC0415
+        from webauthn.helpers.structs import (  # noqa: PLC0415
+            AttestationConveyancePreference,
+            AuthenticatorSelectionCriteria,
+            ResidentKeyRequirement,
+            UserVerificationRequirement,
+        )
+
         try:
             options = generate_registration_options(
                 rp_id=cast("str", kwargs["rp_id"]),
@@ -550,6 +432,9 @@ class PyWebAuthnVerifier:
 
     def authentication_options(self, **kwargs: object) -> str:
         """Build authentication options with project-validated arguments."""
+        from webauthn import generate_authentication_options, options_to_json  # noqa: PLC0415
+        from webauthn.helpers.structs import UserVerificationRequirement  # noqa: PLC0415
+
         try:
             options = generate_authentication_options(
                 rp_id=cast("str", kwargs["rp_id"]),
@@ -563,6 +448,8 @@ class PyWebAuthnVerifier:
 
     def registration_challenge(self, response: str) -> bytes:
         """Extract registration client data through the pinned parser."""
+        from webauthn.helpers import parse_client_data_json, parse_registration_credential_json  # noqa: PLC0415
+
         try:
             parsed = parse_registration_credential_json(response)
             return parse_client_data_json(bytes(parsed.response.client_data_json)).challenge
@@ -571,6 +458,8 @@ class PyWebAuthnVerifier:
 
     def authentication_challenge(self, response: str) -> bytes:
         """Extract authentication client data through the pinned parser."""
+        from webauthn.helpers import parse_authentication_credential_json, parse_client_data_json  # noqa: PLC0415
+
         try:
             parsed = parse_authentication_credential_json(response)
             return parse_client_data_json(bytes(parsed.response.client_data_json)).challenge
@@ -579,6 +468,8 @@ class PyWebAuthnVerifier:
 
     def credential_id(self, response: str) -> bytes:
         """Extract the raw assertion credential identifier."""
+        from webauthn.helpers import parse_authentication_credential_json  # noqa: PLC0415
+
         try:
             return bytes(parse_authentication_credential_json(response).raw_id)
         except Exception as exc:
@@ -586,6 +477,11 @@ class PyWebAuthnVerifier:
 
     def verify_registration(self, **kwargs: object) -> RegistrationVerification:
         """Verify registration and project the dependency result."""
+        from webauthn import verify_registration_response  # noqa: PLC0415
+        from webauthn.helpers import parse_attestation_object, parse_registration_credential_json  # noqa: PLC0415
+        from webauthn.helpers.cose import COSEAlgorithmIdentifier  # noqa: PLC0415
+        from webauthn.helpers.structs import AttestationFormat, CredentialDeviceType  # noqa: PLC0415
+
         try:
             credential = parse_registration_credential_json(cast("str", kwargs["response"]))
             attestation = parse_attestation_object(bytes(credential.response.attestation_object))
@@ -619,7 +515,7 @@ class PyWebAuthnVerifier:
             aaguid=verified.aaguid,
             attestation_format=verified.fmt.value,
             attestation_chain_verified=(
-                verified.fmt in _APPLICATION_ROOT_VERIFYING_FORMATS
+                verified.fmt.value in _APPLICATION_ROOT_VERIFYING_FORMATS
                 and bool(root_certificates.get(verified.fmt))
                 and bool(attestation.att_stmt.x5c)
             ),
@@ -627,6 +523,9 @@ class PyWebAuthnVerifier:
 
     def verify_authentication(self, **kwargs: object) -> AuthenticationVerification:
         """Verify assertion and project the dependency result."""
+        from webauthn import verify_authentication_response  # noqa: PLC0415
+        from webauthn.helpers.structs import CredentialDeviceType  # noqa: PLC0415
+
         try:
             verified = verify_authentication_response(
                 credential=cast("str", kwargs["response"]),
@@ -652,8 +551,8 @@ class PyWebAuthnVerifier:
 class PasskeyService:
     """Run bound one-time WebAuthn registration and authentication ceremonies."""
 
-    store: PasskeyStore
-    challenge_store: WebAuthnChallengeStore
+    credentials: CredentialStore
+    store: Store | _SecurityStore
     rp_id: str
     rp_name: str
     origins: tuple[str, ...]
@@ -665,38 +564,37 @@ class PasskeyService:
     challenge_entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
     clone_risk_policy: CloneRiskPolicy = CloneRiskPolicy.REJECT
     allow_insecure_localhost: bool = False
-    worker_limiter: CapacityLimiter = field(default_factory=lambda: CapacityLimiter(32), repr=False, compare=False)
+    worker_limiter: WorkerLimiter = field(default_factory=lambda: WorkerLimiter(32), repr=False, compare=False)
     worker_timeout: float = 10.0
     attestation_trust: AttestationTrustMapper | None = field(default=None, repr=False, compare=False)
-    login_methods: LoginMethodStore | None = field(default=None, repr=False, compare=False)
     events: SecurityEventSink = field(default_factory=NoOpSecurityEventSink, repr=False, compare=False)
     event_ids: Callable[[], str] = field(default=new_event_id, repr=False, compare=False)
     discoverable_authentication: bool = True
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate structural capabilities and exact relying-party configuration."""
-        store = cast("object", self.store)
-        challenge_store = cast("object", self.challenge_store)
+        credentials = cast("object", self.credentials)
         verifier = cast("object", self.verifier)
         worker_limiter = cast("object", self.worker_limiter)
         attestation_trust = cast("object", self.attestation_trust)
-        login_methods = cast("object", self.login_methods)
         self.origins = tuple(self.origins)
         self.algorithms = tuple(self.algorithms)
-        if not isinstance(store, PasskeyStore) or not isinstance(challenge_store, WebAuthnChallengeStore):
-            message = "Passkey service requires PasskeyStore and WebAuthnChallengeStore"
+        if not isinstance(credentials, CredentialStore):
+            message = "Passkey service credentials must implement CredentialStore"
             raise ImproperlyConfiguredException(detail=message)
+        if not callable(cast("object", self.clock)):
+            message = "Passkey service clock must be callable"
+            raise ImproperlyConfiguredException(detail=message)
+        self._store = coerce_store(self.store, clock=self.clock, label="Passkey service store")
         if not isinstance(verifier, WebAuthnVerifier):
             message = "Passkey service verifier must implement WebAuthnVerifier"
             raise ImproperlyConfiguredException(detail=message)
-        if not isinstance(worker_limiter, CapacityLimiter):
-            message = "Passkey service worker limiter must be an AnyIO CapacityLimiter"
+        if not isinstance(worker_limiter, WorkerLimiter):
+            message = "Passkey service worker limiter must be a WorkerLimiter"
             raise ImproperlyConfiguredException(detail=message)
         if attestation_trust is not None and not isinstance(attestation_trust, AttestationTrustMapper):
             message = "Passkey attestation trust must implement AttestationTrustMapper"
-            raise ImproperlyConfiguredException(detail=message)
-        if login_methods is not None and not isinstance(login_methods, LoginMethodStore):
-            message = "Passkey login methods must implement LoginMethodStore"
             raise ImproperlyConfiguredException(detail=message)
         if (
             not strict_context_text(self.rp_id)
@@ -767,19 +665,14 @@ class PasskeyService:
             ),
         )
 
-    async def verify_registration(  # noqa: PLR0911 - each ceremony rejection has one explicit safe outcome
+    async def verify_registration(  # noqa: PLR0911
         self, account_id: str, *, binding: bytes, response: str
     ) -> PasskeyCredential | InvalidCredentials | VerificationUnavailable:
         """Consume, verify, and atomically register one credential."""
         try:
             challenge = await self._run_worker(self.verifier.registration_challenge, response)
             now = aware_utc_time(self.clock())
-            record = await self.challenge_store.consume(
-                sha256(challenge).digest(),
-                binding_digest=self._binding_digest(binding),
-                purpose="registration",
-                now=now,
-            )
+            record = await self._consume_challenge(challenge, binding=binding, purpose="registration", now=now)
             if record is None or record.account_id != account_id:
                 return InvalidCredentials()
             mapper = self.attestation_trust
@@ -826,22 +719,39 @@ class PasskeyService:
                 created_at=now,
                 hardware_backed=hardware_backed,
             )
-            method_id = self._passkey_method_id(credential.credential_id)
-            if not await self.store.add_credential(
-                credential,
-                login_method=LoginMethod(method_id=method_id, kind="passkey", created_at=now),
-                event=SecurityEvent(
-                    event_id=self.event_ids(),
-                    occurred_at=now,
-                    operation=PASSKEY_REGISTER_VERIFY,
-                    outcome=OUTCOME_CREATED,
-                    account_id=account_id,
-                ),
-            ):
+            cred_id_b64 = encode_base64url(credential.credential_id)
+            credential_record = CredentialState(
+                credential_id=cred_id_b64,
+                account_id=account_id,
+                kind="passkey",
+                lookup_key=f"{_PASSKEY_LOOKUP_PREFIX}{cred_id_b64}",
+                data={
+                    "public_key": encode_base64url(credential.public_key),
+                    "sign_count": credential.sign_count,
+                    "backup_eligible": credential.backup_eligible,
+                    "backup_state": credential.backup_state,
+                    "user_verified": credential.user_verified,
+                    "aaguid": credential.aaguid,
+                    "attestation_format": credential.attestation_format,
+                    "suspect": False,
+                    "hardware_backed": credential.hardware_backed,
+                    "last_used_at": None,
+                },
+                version=0,
+                created_at=now,
+            )
+            event = SecurityEvent(
+                event_id=self.event_ids(),
+                occurred_at=now,
+                operation=PASSKEY_REGISTER_VERIFY,
+                outcome=OUTCOME_CREATED,
+                account_id=account_id,
+            )
+            if not await self.credentials.create(credential_record, event=event):
                 return InvalidCredentials()
         except WebAuthnVerificationError:
             return InvalidCredentials()
-        except Exception:  # noqa: BLE001 - sanitize application stores and dependency failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         await emit_security_event(
             self.events,
@@ -855,7 +765,7 @@ class PasskeyService:
         )
         return credential
 
-    async def authenticate(  # noqa: PLR0911 - each protocol or persistence rejection has a distinct safe outcome
+    async def authenticate(  # noqa: PLR0911
         self, account_id: str | None = None, *, binding: bytes, response: str
     ) -> VerifiedPasskeyAuthentication | InvalidCredentials | VerificationUnavailable:
         """Consume, verify, and atomically record one assertion, returning the resolved account and evidence.
@@ -867,15 +777,14 @@ class PasskeyService:
             challenge = await self._run_worker(self.verifier.authentication_challenge, response)
             credential_id = await self._run_worker(self.verifier.credential_id, response)
             now = aware_utc_time(self.clock())
-            record = await self.challenge_store.consume(
-                sha256(challenge).digest(),
-                binding_digest=self._binding_digest(binding),
-                purpose="authentication",
-                now=now,
-            )
-            credential = await self.store.get_credential(credential_id)
+            record = await self._consume_challenge(challenge, binding=binding, purpose="authentication", now=now)
+            if record is None:
+                return InvalidCredentials()
+            cred_id_b64 = encode_base64url(credential_id)
+            rec = await self.credentials.get_by_lookup("passkey", f"{_PASSKEY_LOOKUP_PREFIX}{cred_id_b64}")
+            credential = self._decode_credential(rec) if rec is not None else None
             resolved_account_id = self._resolve_authentication_account(account_id, record, credential)
-            if resolved_account_id is None or record is None or credential is None:
+            if resolved_account_id is None or rec is None or credential is None:
                 return InvalidCredentials()
             verified = await self._run_worker(
                 partial(
@@ -896,45 +805,22 @@ class PasskeyService:
             ):
                 return InvalidCredentials()
             clone_risk = credential.sign_count > 0 and verified.sign_count <= credential.sign_count
-            result = await self.store.record_assertion(
-                credential.credential_id,
-                expected_version=credential.version,
-                sign_count=max(credential.sign_count, verified.sign_count),
-                backup_eligible=verified.backup_eligible,
+            if not await self._record_assertion_update(
+                rec,
+                credential,
+                sign_count=verified.sign_count,
                 backup_state=verified.backup_state,
                 clone_risk=clone_risk,
                 now=now,
-            )
-            if result is PasskeyAssertionStatus.CONFLICT:
+            ):
                 return InvalidCredentials()
         except WebAuthnVerificationError:
             return InvalidCredentials()
-        except Exception:  # noqa: BLE001 - sanitize application stores and dependency failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
-        if result is PasskeyAssertionStatus.CLONE_RISK:
-            await emit_security_event(
-                self.events,
-                SecurityEvent(
-                    event_id=self.event_ids(),
-                    occurred_at=now,
-                    operation=PASSKEY_ASSERT,
-                    outcome=OUTCOME_CLONE_RISK,
-                    account_id=resolved_account_id,
-                ),
-            )
-            if self.clone_risk_policy is CloneRiskPolicy.REJECT:
-                return InvalidCredentials()
-        else:
-            await emit_security_event(
-                self.events,
-                SecurityEvent(
-                    event_id=self.event_ids(),
-                    occurred_at=now,
-                    operation=PASSKEY_ASSERT,
-                    outcome=OUTCOME_VERIFIED,
-                    account_id=resolved_account_id,
-                ),
-            )
+        await self._emit_assertion_event(resolved_account_id, now=now, clone_risk=clone_risk)
+        if clone_risk and self.clone_risk_policy is CloneRiskPolicy.REJECT:
+            return InvalidCredentials()
         traits = {"phishing-resistant"}
         if verified.user_verified and record.user_verification is UserVerification.REQUIRED:
             traits.add("user-verified")
@@ -967,13 +853,13 @@ class PasskeyService:
     async def list_credentials(self, account_id: str) -> tuple[PasskeyMetadata, ...] | VerificationUnavailable:
         """List safe credential metadata for one owner."""
         try:
-            credentials = await self.store.list_credentials(account_id)
+            records = await self.credentials.list_for_account(account_id, kind="passkey")
             return tuple(
-                self._credential_summary(credential)
-                for credential in credentials
-                if credential.account_id == account_id
+                self._credential_summary(self._decode_credential(rec))
+                for rec in records
+                if rec.account_id == account_id and rec.kind == "passkey"
             )
-        except Exception:  # noqa: BLE001 - sanitize application store failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
 
     async def rename_credential(
@@ -983,21 +869,28 @@ class PasskeyService:
         if not strict_context_text(display_name):
             return None
         try:
-            credential = await self.store.rename_credential(account_id, credential_id, display_name.strip())
-        except Exception:  # noqa: BLE001 - sanitize application store failures
+            cred_id_b64 = encode_base64url(credential_id)
+            rec = await self.credentials.get(account_id, "passkey", cred_id_b64)
+            if rec is None or rec.account_id != account_id:
+                return None
+            updated = replace(
+                rec, display_name=display_name.strip(), version=rec.version + 1, updated_at=aware_utc_time(self.clock())
+            )
+            if not await self.credentials.compare_and_update(
+                account_id, "passkey", cred_id_b64, expected_version=rec.version, updated=updated
+            ):
+                return None
+            return self._credential_summary(self._decode_credential(updated))
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
-        return self._credential_summary(credential) if credential is not None else None
 
     async def remove_credential(
         self, account_id: str, credential_id: bytes
     ) -> RevokeLoginMethodOutcome | VerificationUnavailable:
         """Remove one credential through the shared final-method-safe operation."""
-        login_methods = self.login_methods
-        if login_methods is None:
-            return VerificationUnavailable()
         try:
             now = aware_utc_time(self.clock())
-            method_id = self._passkey_method_id(credential_id)
+            cred_id_b64 = encode_base64url(credential_id)
             event = SecurityEvent(
                 event_id=self.event_ids(),
                 occurred_at=now,
@@ -1005,40 +898,183 @@ class PasskeyService:
                 outcome=OUTCOME_REVOKED,
                 account_id=account_id,
             )
-            return await login_methods.revoke_login_method(account_id, method_id, require_remaining=True, event=event)
-        except Exception:  # noqa: BLE001 - sanitize application login-method store failures
+            return await self.credentials.remove(
+                account_id, "passkey", cred_id_b64, require_remaining=True, event=event
+            )
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
 
+    async def _record_assertion_update(
+        self,
+        rec: CredentialState,
+        credential: PasskeyCredential,
+        *,
+        sign_count: int,
+        backup_state: bool,
+        clone_risk: bool,
+        now: datetime,
+    ) -> bool:
+        updated_data = dict(rec.data)
+        updated_data["sign_count"] = max(credential.sign_count, sign_count)
+        updated_data["backup_state"] = backup_state
+        updated_data["suspect"] = credential.suspect or clone_risk
+        updated_data["last_used_at"] = now.isoformat()
+        updated = replace(rec, data=updated_data, version=rec.version + 1, updated_at=now)
+        return await self.credentials.compare_and_update(
+            credential.account_id, "passkey", rec.credential_id, expected_version=rec.version, updated=updated
+        )
+
+    async def _emit_assertion_event(self, account_id: str, *, now: datetime, clone_risk: bool) -> None:
+        await emit_security_event(
+            self.events,
+            SecurityEvent(
+                event_id=self.event_ids(),
+                occurred_at=now,
+                operation=PASSKEY_ASSERT,
+                outcome=OUTCOME_CLONE_RISK if clone_risk else OUTCOME_VERIFIED,
+                account_id=account_id,
+            ),
+        )
+
     async def _run_worker(self, function: Callable[..., WorkerT], *args: object) -> WorkerT:
-        with fail_after(self.worker_timeout):
-            return await to_thread.run_sync(function, *args, abandon_on_cancel=True, limiter=self.worker_limiter)
+        return await run_in_worker(
+            function, *args, limiter=self.worker_limiter, timeout=self.worker_timeout, abandon_on_cancel=True
+        )
 
     async def _begin(
         self, *, account_id: str | None, binding: bytes, purpose: str, options: Callable[[bytes], str]
     ) -> WebAuthnOptions | VerificationUnavailable:
         try:
             now = aware_utc_time(self.clock())
+            binding_digest = self._binding_digest(binding)
             challenge = self.challenge_entropy(_CHALLENGE_BYTES)
             challenge_value = cast("object", challenge)
             if not isinstance(challenge_value, bytes) or len(challenge_value) < _CHALLENGE_BYTES:
                 return VerificationUnavailable()
             expires_at = now + self.challenge_ttl
             json_options = await self._run_worker(options, challenge)
-            record = WebAuthnChallenge(
-                challenge_digest=sha256(challenge).digest(),
-                binding_digest=self._binding_digest(binding),
-                purpose=purpose,
-                account_id=account_id,
-                rp_id=self.rp_id,
-                origins=self.origins,
-                user_verification=self.user_verification,
-                algorithms=self.algorithms,
-                expires_at=expires_at,
+            challenge_digest = sha256(challenge).digest()
+            payload = json.dumps(
+                {
+                    "binding_digest": binding_digest.hex(),
+                    "purpose": purpose,
+                    "account_id": account_id,
+                    "rp_id": self.rp_id,
+                    "origins": list(self.origins),
+                    "user_verification": self.user_verification.value,
+                    "algorithms": list(self.algorithms),
+                    "expires_at": expires_at.isoformat(),
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            written = await self._store.put(
+                _WEBAUTHN_NAMESPACE, challenge_digest.hex(), payload, ttl=self.challenge_ttl, overwrite=False
             )
-            await self.challenge_store.put(record)
-        except Exception:  # noqa: BLE001 - sanitize application store, entropy, and dependency failures
+            if written is not True:
+                return VerificationUnavailable()
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return WebAuthnOptions(challenge=encode_random(challenge), json=json_options, expires_at=expires_at)
+
+    async def _consume_challenge(
+        self, challenge: bytes, *, binding: bytes, purpose: str, now: datetime
+    ) -> WebAuthnChallenge | None:
+        """Atomically pop a WebAuthn challenge before verifying binding, purpose, RP ID, and expiry."""
+        challenge_digest = sha256(challenge).digest()
+        raw = await self._store.pop(_WEBAUTHN_NAMESPACE, challenge_digest.hex())
+        if raw is None:
+            return None
+        record = self._decode_challenge(raw, challenge_digest=challenge_digest)
+        if record is None:
+            return None
+        expected_binding = self._binding_digest(binding)
+        if (
+            record.expires_at <= now
+            or record.purpose != purpose
+            or record.rp_id != self.rp_id
+            or not compare_digest(record.binding_digest, expected_binding)
+        ):
+            return None
+        return record
+
+    @staticmethod
+    def _decode_challenge(raw: bytes, *, challenge_digest: bytes) -> WebAuthnChallenge | None:
+        try:
+            document = loads_bounded_json_object(raw, maximum_bytes=_MAX_CHALLENGE_JSON_BYTES)
+            binding_hex = document.get("binding_digest")
+            purpose = document.get("purpose")
+            account_id = document.get("account_id")
+            rp_id = document.get("rp_id")
+            origins_raw = document.get("origins")
+            user_verification_raw = document.get("user_verification")
+            algorithms_raw = document.get("algorithms")
+            expires_at_raw = document.get("expires_at")
+            if (
+                not isinstance(binding_hex, str)
+                or not isinstance(purpose, str)
+                or (account_id is not None and not isinstance(account_id, str))
+                or not isinstance(rp_id, str)
+                or not isinstance(origins_raw, list)
+                or not isinstance(user_verification_raw, str)
+                or not isinstance(algorithms_raw, list)
+                or not isinstance(expires_at_raw, str)
+            ):
+                return None
+            origin_items = cast("list[object]", origins_raw)
+            algorithm_items = cast("list[object]", algorithms_raw)
+            if not all(isinstance(origin, str) for origin in origin_items) or not all(
+                exact_int(algorithm) for algorithm in algorithm_items
+            ):
+                return None
+            return WebAuthnChallenge(
+                challenge_digest=challenge_digest,
+                binding_digest=bytes.fromhex(binding_hex),
+                purpose=purpose,
+                account_id=account_id,
+                rp_id=rp_id,
+                origins=tuple(cast("list[str]", origin_items)),
+                user_verification=UserVerification(user_verification_raw),
+                algorithms=tuple(cast("list[int]", algorithm_items)),
+                expires_at=aware_utc_time(datetime.fromisoformat(expires_at_raw)),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _decode_credential(record: CredentialState) -> PasskeyCredential:
+        if record.kind != "passkey":
+            raise ValueError
+        data = record.data
+        public_key_raw = data.get("public_key")
+        aaguid_raw = data.get("aaguid")
+        attestation_format_raw = data.get("attestation_format")
+        last_used_raw = data.get("last_used_at")
+        if (
+            not isinstance(public_key_raw, str)
+            or not isinstance(aaguid_raw, str)
+            or not isinstance(attestation_format_raw, str)
+            or (last_used_raw is not None and not isinstance(last_used_raw, str))
+        ):
+            raise ValueError
+        last_used_at = aware_utc_time(datetime.fromisoformat(last_used_raw)) if last_used_raw is not None else None
+        return PasskeyCredential(
+            credential_id=decode_random_unbounded(record.credential_id),
+            account_id=record.account_id,
+            public_key=decode_random_unbounded(public_key_raw),
+            sign_count=cast("int", data.get("sign_count")),
+            backup_eligible=cast("bool", data.get("backup_eligible")),
+            backup_state=cast("bool", data.get("backup_state")),
+            user_verified=cast("bool", data.get("user_verified")),
+            aaguid=aaguid_raw,
+            attestation_format=attestation_format_raw,
+            created_at=record.created_at,
+            version=record.version,
+            display_name=record.display_name,
+            suspect=cast("bool", data.get("suspect", False)),
+            last_used_at=last_used_at,
+            hardware_backed=cast("bool", data.get("hardware_backed", False)),
+        )
 
     def _resolve_authentication_account(
         self, account_id: str | None, record: WebAuthnChallenge | None, credential: PasskeyCredential | None
@@ -1071,10 +1107,6 @@ class PasskeyService:
             created_at=credential.created_at,
             last_used_at=credential.last_used_at,
         )
-
-    @staticmethod
-    def _passkey_method_id(credential_id: bytes) -> str:
-        return f"pk_{encode_random(credential_id)}"
 
     @classmethod
     def _valid_attestation_roots(cls, value: object) -> bool:

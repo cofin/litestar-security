@@ -24,13 +24,13 @@ from litestar_security.authentication import (
     PresentedCredential,
     VerificationUnavailable,
 )
-from litestar_security.config import WorkerLimits
 from litestar_security.context import AuthenticationEvidence
-from litestar_security.providers._internal import DynamicVerifierCache, JSONValue
+from litestar_security.providers._internal import JSONValue
 from litestar_security.providers.jwks import JWKSProvider
 from litestar_security.providers.jwks._verification import verify_jwks_jwt
-from litestar_security.providers.jwt import JWTClaims, JWTValidationConfig, PyJWTVerifier
+from litestar_security.providers.jwt import JWTClaims, JWTValidationConfig
 from litestar_security.providers.jwt._internal import is_strict_identifier
+from litestar_security.workers import WorkerLimits
 
 __all__ = (
     "GoogleIAPAudienceResolver",
@@ -408,9 +408,6 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
     slot: str
     claim_names: tuple[str, ...]
     participates_by_default: bool = True
-    _verifiers: DynamicVerifierCache[PyJWTVerifier] = field(
-        default_factory=DynamicVerifierCache[PyJWTVerifier], init=False, repr=False, compare=False
-    )
 
     async def authenticate(
         self, credential: str, connection: ASGIConnection[Any, Any, Any, Any]
@@ -420,7 +417,7 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
         if callable(audience_resolver):
             try:
                 resolved_audience: object = audience_resolver(connection)
-            except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+            except Exception:  # noqa: BLE001
                 return VerificationUnavailable()
             audiences = _strict_audiences(resolved_audience)
             if audiences is None:
@@ -430,7 +427,6 @@ class _GoogleIAPAuthenticator(Generic[UserT]):
             config=self.validation,
             jwks=self.config.jwks,
             jwks_uri=_IAP_JWKS_URI,
-            verifiers=self._verifiers,
             mechanism_name=self.name,
             slot_name=self.slot,
             worker_limits=self.config.worker_limits,

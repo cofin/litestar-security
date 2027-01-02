@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.memory import MemoryStore
 
 from litestar_security.websocket import WebSocketCloseCodes, WebSocketSecurityConfig
 
@@ -164,3 +165,10 @@ def test_websocket_refresh_interval_accepts_an_explicit_refresher() -> None:
     config = WebSocketSecurityConfig(refresh_interval=timedelta(seconds=1), snapshot_refresher=refresher)
 
     assert config.snapshot_refresher is refresher
+
+
+def test_websocket_config_accepts_litestar_connect_token_store() -> None:
+    store = MemoryStore()
+    config = WebSocketSecurityConfig(connect_token_store=store)
+
+    assert config.connect_token_store is store

@@ -158,7 +158,7 @@ class RefreshReceiptSealer:
             encode_random(ciphertext),
         )).encode("ascii")
 
-    def unseal(  # noqa: PLR0911 - each malformed receipt boundary fails closed explicitly
+    def unseal(  # noqa: PLR0911
         self, sealed_receipt: bytes, context: RefreshReceiptContext, *, now: datetime
     ) -> TokenPair | InvalidCredentials:
         """Recover one response only while its bound receipt and key remain valid.

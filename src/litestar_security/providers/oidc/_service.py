@@ -11,11 +11,11 @@ from litestar_security.authentication import (
     AuthenticationOutcome,
     CredentialSlot,
     IdentityResolution,
+    IdentityResolver,
     InvalidCredentials,
 )
-from litestar_security.config import WorkerLimits
 from litestar_security.context import AuthenticationEvidence, CredentialRestrictions, Principal
-from litestar_security.providers._internal import DynamicVerifierCache, raise_config
+from litestar_security.providers._internal import raise_config
 from litestar_security.providers.jwks import JWKSProvider
 from litestar_security.providers.jwks._verification import verify_jwks_jwt
 from litestar_security.providers.jwt import (
@@ -25,8 +25,9 @@ from litestar_security.providers.jwt import (
     JSONValue,
     JWTClaims,
     JWTValidationConfig,
-    PyJWTVerifier,
 )
+from litestar_security.providers.jwt._internal import strict_identifier
+from litestar_security.workers import WorkerLimits
 
 __all__ = ("ServiceTokenConfig",)
 
@@ -47,6 +48,7 @@ class ServiceTokenConfig:
     actor_id_claim: str = "sub"
     clock_skew: timedelta = timedelta(seconds=30)
     worker_limits: WorkerLimits = field(default_factory=WorkerLimits, repr=False, compare=False)
+    name: str = "service-jwt"
     _validation: JWTValidationConfig = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -55,11 +57,13 @@ class ServiceTokenConfig:
         if (
             not isinstance(jwks, JWKSProvider)
             or not isinstance(cast("object", self.worker_limits), WorkerLimits)
+            or not isinstance(cast("object", self.name), str)
             or not self.jwks_uri.startswith("https://")
             or not self._claim_name(self.scopes_claim)
             or not self._claim_name(self.actor_id_claim)
         ):
             raise_config("Service token configuration is invalid")
+        name = strict_identifier(self.name)
         validation = JWTValidationConfig(
             issuer=self.issuer,
             audiences=self.audiences,
@@ -69,7 +73,23 @@ class ServiceTokenConfig:
             subject_required=True,
             clock_skew=self.clock_skew,
         )
+        object.__setattr__(self, "name", name)
         object.__setattr__(self, "_validation", validation)
+
+    def build_slot_and_resolver(self) -> tuple[BearerTokenSlot, IdentityResolver[JWTClaims, object]]:
+        """Build one logical JWT bearer slot and its userless service resolver.
+
+        Returns:
+            The named bearer slot paired with its service identity resolver.
+        """
+        return (
+            BearerTokenSlot(
+                name=self.name,
+                selector=BearerSlotSelector(issuers=frozenset({self.issuer}), audiences=self.audiences),
+                verifier=_ServiceJWTVerifier(owner=self, config=self._validation),
+            ),
+            _ServiceIdentityResolver(actor_id_claim=self.actor_id_claim),
+        )
 
     def build(
         self, *, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
@@ -82,15 +102,8 @@ class ServiceTokenConfig:
         Returns:
             The physical bearer slot and service authentication mechanism.
         """
-        verifier = _ServiceJWTVerifier(owner=self, config=self._validation)
-        logical_slot = BearerTokenSlot(
-            name="service-jwt",
-            selector=BearerSlotSelector(issuers=frozenset({self.issuer}), audiences=self.audiences),
-            verifier=verifier,
-        )
-        return CompositeBearerConfig(mechanism_name="service-jwt", slots=(logical_slot,)).build(
-            _ServiceIdentityResolver(actor_id_claim=self.actor_id_claim), clock=clock
-        )
+        logical_slot, resolver = self.build_slot_and_resolver()
+        return CompositeBearerConfig(mechanism_name=self.name, slots=(logical_slot,)).build(resolver, clock=clock)
 
     @staticmethod
     def _claim_name(value: object) -> bool:
@@ -105,9 +118,6 @@ class ServiceTokenConfig:
 class _ServiceJWTVerifier:
     owner: ServiceTokenConfig
     config: JWTValidationConfig
-    _verifiers: DynamicVerifierCache[PyJWTVerifier] = field(
-        default_factory=DynamicVerifierCache[PyJWTVerifier], init=False, repr=False, compare=False
-    )
 
     async def verify(self, token: str, *, now: datetime) -> AuthenticationOutcome[JWTClaims]:
         outcome = await verify_jwks_jwt(
@@ -115,7 +125,6 @@ class _ServiceJWTVerifier:
             config=self.config,
             jwks=self.owner.jwks,
             jwks_uri=self.owner.jwks_uri,
-            verifiers=self._verifiers,
             mechanism_name="service-jwt",
             slot_name="authorization.bearer",
             worker_limits=self.owner.worker_limits,
@@ -149,11 +158,12 @@ class _ServiceJWTVerifier:
     def _scopes(value: JSONValue | None) -> frozenset[str] | None:
         if isinstance(value, str):
             return frozenset(value.split())
-        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raw: object = value
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
             return None
-        if any(not isinstance(item, str) or not item for item in value):
+        if any(not isinstance(item, str) or not item for item in raw):
             return None
-        return frozenset(cast("Sequence[str]", value))
+        return frozenset(cast("Sequence[str]", raw))
 
     @staticmethod
     def _optional_text(value: JSONValue | None) -> str | bool | None:

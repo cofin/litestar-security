@@ -2,21 +2,25 @@
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
 from unicodedata import normalize
 
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
+from litestar_security._internal import aware_utc
+from litestar_security._store import _SecurityStore, coerce_store
 from litestar_security.accounts._internal import (
     ASCII_CONTROL_LIMIT,
     aware_utc_time,
     new_event_id,
+    strict_text,
     utc_now,
     valid_compact_jwt,
     valid_security_epoch,
 )
 from litestar_security.accounts._records import LocalAccountState
-from litestar_security.accounts._stores import AccountLookup, SecurityEpochStore, SecurityEpochValidator
+from litestar_security.accounts._stores import AccountStore, SecurityEpochValidator
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationOutcome,
@@ -37,22 +41,13 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
 
-__all__ = ("AccessTokenRevocationStore", "LocalAccessToken", "LocalAccessTokenIssuer", "LocalBearerIdentityResolver")
+__all__ = ("LocalAccessToken", "LocalAccessTokenIssuer", "LocalBearerIdentityResolver", "revoke_access_token")
 
 UserT = TypeVar("UserT")
 DEFAULT_ACCESS_TOKEN_LIFETIME = timedelta(minutes=10)
 DEFAULT_LOCAL_CLIENT_ID = "local"
 _MINIMUM_ACCESS_TOKEN_LIFETIME = timedelta(seconds=30)
 _MAXIMUM_ACCESS_TOKEN_LIFETIME = timedelta(hours=1)
-
-
-@runtime_checkable
-class AccessTokenRevocationStore(Protocol):
-    """Application lookup for revocations of individual local access tokens."""
-
-    async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
-        """Report whether the validated token identifier is revoked for the subject."""
-        ...  # pragma: no cover
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,16 +130,12 @@ class LocalAccessTokenIssuer(Generic[UserT]):
             signing or an epoch read failed.
         """
         account_value: object = account
-        if (
-            not isinstance(account_value, LocalAccountState)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            or not account_value.active
-            or not account_value.verified
-        ):
+        if not isinstance(account_value, LocalAccountState) or not account_value.active or not account_value.verified:
             return InvalidCredentials()
         try:
             issued_at = aware_utc_time(self.clock() if now is None else now)
             token_id = self.token_ids()
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         try:
             claims = build_access_token_claims(
@@ -167,7 +158,7 @@ class LocalAccessTokenIssuer(Generic[UserT]):
         try:
             token = await self.signer.sign(claims, now=issued_at)
             return LocalAccessToken(access_token=token, expires_in=int(self.lifetime.total_seconds()))
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
 
 
@@ -225,25 +216,75 @@ class LocalAccessVerifier:
             return None
 
 
+async def revoke_access_token(
+    store: Store | _SecurityStore, *, jti: str, subject: str, expires_at: datetime, now: datetime | None = None
+) -> bool:
+    """Record a revoked access-token identifier in ``revoked_jti`` until expiry.
+
+    Args:
+        store: Litestar ``Store`` or internal security store backing the
+            ``revoked_jti`` namespace.
+        jti: Unique token identifier carried by the access token.
+        subject: Account identifier bound to the access token.
+        expires_at: Timezone-aware expiration timestamp of the access token.
+        now: Optional timezone-aware current instant override.
+
+    Returns:
+        ``True`` if the revocation entry was written, or ``False`` if the token
+        was already expired at ``now``.
+
+    Raises:
+        ImproperlyConfiguredException: If ``store`` is not a Litestar ``Store``.
+        ValueError: If ``jti``, ``subject``, ``expires_at``, or ``now`` is invalid.
+    """
+    if not strict_text(jti):
+        msg = "Access-token jti must be non-empty text"
+        raise ValueError(msg)
+    if not strict_text(subject):
+        msg = "Access-token subject must be non-empty text"
+        raise ValueError(msg)
+    expiry = aware_utc(expires_at, message="Access-token expires_at must be a timezone-aware datetime")
+    current = aware_utc(utc_now() if now is None else now, message="Access-token now must be a timezone-aware datetime")
+    security_store = coerce_store(store, clock=lambda: current, label="Access-token revocation store")
+    remaining = expiry - current
+    if remaining <= timedelta(0):
+        return False
+    await security_store.put("revoked_jti", jti, subject.encode("utf-8"), ttl=remaining, overwrite=True)
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class LocalBearerIdentityResolver(Generic[UserT]):
     """Resolve verified local JWT claims through exact account and epoch state."""
 
-    accounts: AccountLookup[UserT] = field(repr=False)
-    revocation: AccessTokenRevocationStore | None = field(default=None, repr=False, compare=False)
-    _epochs: SecurityEpochValidator = field(init=False, repr=False, compare=False)
+    accounts: AccountStore[UserT] = field(repr=False)
+    revocation: Store | _SecurityStore | None = field(default=None, repr=False, compare=False)
+    clock: "Callable[[], datetime]" = field(default=utc_now, repr=False, compare=False)
+    _epochs: SecurityEpochValidator[UserT] = field(init=False, repr=False, compare=False)
+    _revocation_store: _SecurityStore | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Require account and authoritative security-epoch lookup capabilities."""
+        """Require account store, optional revocation store, and callable clock."""
         accounts_value: object = object.__getattribute__(self, "accounts")
-        if not isinstance(accounts_value, AccountLookup) or not isinstance(accounts_value, SecurityEpochStore):
-            msg = "Local bearer resolver accounts must implement AccountLookup and SecurityEpochStore"
+        if not isinstance(accounts_value, AccountStore):
+            msg = "Local bearer resolver accounts must implement AccountStore"
             raise ImproperlyConfiguredException(detail=msg)
-        revocation: object = object.__getattribute__(self, "revocation")
-        if revocation is not None and not isinstance(revocation, AccessTokenRevocationStore):
-            msg = "Local access-token revocation must implement AccessTokenRevocationStore"
+        clock_value: object = object.__getattribute__(self, "clock")
+        if not callable(clock_value):
+            msg = "Local bearer resolver clock must be callable"
             raise ImproperlyConfiguredException(detail=msg)
-        object.__setattr__(self, "_epochs", SecurityEpochValidator(store=cast("SecurityEpochStore", accounts_value)))
+        revocation = object.__getattribute__(self, "revocation")
+        revocation_store = (
+            None
+            if revocation is None
+            else coerce_store(
+                cast("Store | _SecurityStore", revocation),
+                clock=cast("Callable[[], datetime]", clock_value),
+                label="Local access-token revocation store",
+            )
+        )
+        object.__setattr__(self, "_epochs", SecurityEpochValidator(store=cast("AccountStore[UserT]", accounts_value)))
+        object.__setattr__(self, "_revocation_store", revocation_store)
 
     async def resolve(self, claims: JWTClaims) -> Principal[UserT] | InvalidCredentials | VerificationUnavailable:
         """Return a principal only for an active account at the exact current epoch.
@@ -260,7 +301,7 @@ class LocalBearerIdentityResolver(Generic[UserT]):
             return InvalidCredentials()
         try:
             account = await self.accounts.get_by_id(claims.subject)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if (
             account is None
@@ -273,25 +314,22 @@ class LocalBearerIdentityResolver(Generic[UserT]):
         epoch_result = await self._epochs.validate(claims.subject, cast("int", epoch))
         if epoch_result is not None:
             return epoch_result
-        revocation_result = await self._check_revocation(claims, subject=claims.subject)
+        revocation_result = await self._check_revocation(claims)
         if revocation_result is not None:
             return revocation_result
         return Principal(id=account.account_id, display_name=account.display_name, user=account.user)
 
-    async def _check_revocation(
-        self, claims: JWTClaims, *, subject: str
-    ) -> InvalidCredentials | VerificationUnavailable | None:
-        if self.revocation is None:
+    async def _check_revocation(self, claims: JWTClaims) -> InvalidCredentials | VerificationUnavailable | None:
+        revocation_store = self._revocation_store
+        if revocation_store is None:
             return None
         if claims.token_id is None:
             return InvalidCredentials()
         try:
-            revoked = await self.revocation.is_access_token_revoked(claims.token_id, subject=subject)
-        except Exception:  # noqa: BLE001 - port failures become one sanitized outcome
+            raw = await revocation_store.get("revoked_jti", claims.token_id)
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
-        if revoked is False:
-            return None
-        return InvalidCredentials() if revoked is True else VerificationUnavailable()
+        return InvalidCredentials() if raw is not None else None
 
 
 def validate_access_token_lifetime(value: object) -> None:

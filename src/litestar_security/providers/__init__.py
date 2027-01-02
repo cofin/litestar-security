@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from litestar_security._typing import OAUTH_PROVIDER_EXPORTS, import_optional_attribute
+from litestar_security.providers._http import HTTPOutcome, HTTPPolicy, HTTPTransport, HTTPTransportError
 from litestar_security.providers.api_key import (
     APIKeyClaims,
     APIKeyCodec,
@@ -39,10 +39,7 @@ from litestar_security.providers.jwks import (
     JWKSProvider,
     JWKSSnapshot,
     JWKSSource,
-    NoOpSecurityMetrics,
-    SecurityMetrics,
     SyncJWKSFetcher,
-    WorkerLimits,
     normalize_fetcher,
 )
 from litestar_security.providers.jwt import (
@@ -69,7 +66,6 @@ from litestar_security.providers.jwt import (
     VerifiedCapability,
     build_access_token_claims,
     build_local_jwks_handler,
-    extend_composite_bearer,
     normalize_opaque_verifier,
     normalize_signer,
     normalize_verifier,
@@ -96,7 +92,6 @@ if TYPE_CHECKING:
         GitHubOAuthProvider,
         GoogleTokenInfoVerifier,
         OAuthAccountService,
-        OAuthAccountStore,
         OAuthCallbackOutcome,
         OAuthConfig,
         OAuthConfirmation,
@@ -174,6 +169,10 @@ __all__ = (
     "GoogleIAPRequestAudience",
     "GoogleIAPWorkforceIdentity",
     "GoogleTokenInfoVerifier",
+    "HTTPOutcome",
+    "HTTPPolicy",
+    "HTTPTransport",
+    "HTTPTransportError",
     "HttpxJWKSFetcher",
     "InMemoryJWKSCache",
     "IssuedAPIKey",
@@ -193,9 +192,7 @@ __all__ = (
     "KeycloakClaims",
     "LocalJWKSConfig",
     "LocalKeyRing",
-    "NoOpSecurityMetrics",
     "OAuthAccountService",
-    "OAuthAccountStore",
     "OAuthCallbackOutcome",
     "OAuthConfig",
     "OAuthConfirmation",
@@ -220,7 +217,6 @@ __all__ = (
     "OpaqueTokenValidationConfig",
     "OpaqueTokenVerifier",
     "ProtectedResourceConfig",
-    "SecurityMetrics",
     "ServiceTokenConfig",
     "SigningKey",
     "SyncJWKSFetcher",
@@ -231,13 +227,11 @@ __all__ = (
     "VerificationKey",
     "VerificationKeySet",
     "VerifiedCapability",
-    "WorkerLimits",
     "apple_jwks_source",
     "build_access_token_claims",
     "build_local_jwks_handler",
     "discover_google_oidc_provider",
     "discover_oidc_provider",
-    "extend_composite_bearer",
     "google_oidc_provider",
     "is_private_relay_email",
     "keycloak_oidc_provider",
@@ -250,7 +244,45 @@ __all__ = (
     "parse_apple_user",
 )
 
-_OAUTH_EXPORTS = OAUTH_PROVIDER_EXPORTS
+_OAUTH_EXPORTS: frozenset[str] = frozenset({
+    "GOOGLE_ISSUER",
+    "GOOGLE_TOKENINFO_ENDPOINT",
+    "GOOGLE_USERINFO_ENDPOINT",
+    "AESGCMOAuthTransactionProtector",
+    "AppleClientSecretSigner",
+    "AppleNativeExchange",
+    "AppleNativeExchangeOutcome",
+    "AppleNativeUser",
+    "AppleOAuthProvider",
+    "AppleServerNotification",
+    "AppleServerNotificationEventType",
+    "AppleServerNotificationPayload",
+    "AppleServerNotificationVerifier",
+    "AppleUserName",
+    "AppleUserProfile",
+    "CachedOpaqueTokenVerifier",
+    "GitHubOAuthProvider",
+    "GoogleTokenInfoVerifier",
+    "OAuthAccountService",
+    "OAuthCallbackOutcome",
+    "OAuthConfig",
+    "OAuthConfirmation",
+    "OAuthFormPostCallback",
+    "OAuthIntrospectionVerifier",
+    "OAuthLifecycle",
+    "OAuthLoginOutcome",
+    "OAuthProvider",
+    "OAuthReauthenticationOutcome",
+    "OAuthReauthenticationProvider",
+    "OAuthRevalidationOutcome",
+    "OAuthTransactionProtectorKey",
+    "OIDCReauthenticationPolicy",
+    "OpaqueTokenCachePolicy",
+    "ProtectedResourceConfig",
+    "apple_jwks_source",
+    "is_private_relay_email",
+    "parse_apple_user",
+})
 _OIDC_EXPORTS = frozenset({
     "DiscoveryPolicy",
     "KeycloakClaims",
@@ -269,12 +301,10 @@ _OIDC_EXPORTS = frozenset({
 })
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401 - module lazy-export hook is dynamically typed
+def __getattr__(name: str) -> Any:
     """Resolve OAuth exports without loading their provider tree eagerly."""
     if name in _OAUTH_EXPORTS:
-        return import_optional_attribute(
-            "litestar_security.providers.oauth", name, extras="oauth", dependencies=frozenset()
-        )
+        return getattr(import_module("litestar_security.providers.oauth"), name)
     if name in _OIDC_EXPORTS:
         return getattr(import_module("litestar_security.providers.oidc"), name)
     message = f"module {__name__!r} has no attribute {name!r}"

@@ -2,29 +2,36 @@
 
 import asyncio
 import json
-import math
-from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from hashlib import sha256
+from hmac import compare_digest
 from inspect import iscoroutinefunction
 from typing import Literal, NoReturn, Protocol, TypeAlias, cast, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode
 
-import httpx2
-from typing_extensions import Self
+from litestar.status_codes import HTTP_403_FORBIDDEN, HTTP_429_TOO_MANY_REQUESTS
 
 from litestar_security._internal import FrozenDict, exact_bool, exact_str, is_aware_datetime, strict_text
+from litestar_security._typing import Self
+from litestar_security._validation import exact_int, strict_trimmed_text
+from litestar_security.providers._http import (
+    HTTPBackend,
+    HTTPOutcome,
+    HTTPPolicy,
+    HTTPTransport,
+    HTTPTransportError,
+    HTTPTransportInput,
+    _PinnedHTTPClient,
+    basic_auth_header,
+)
 from litestar_security.providers._internal import (
     AddressResolver,
-    EndpointPinError,
-    oauth_basic_auth,
     parse_retry_after,
-    pin_endpoint,
     raise_config,
     reject_non_finite,
-    resolve_addresses,
     unique_object,
     validate_depth,
     validate_https_endpoint,
@@ -34,6 +41,7 @@ from litestar_security.providers.oauth._transactions import OAuthTransaction, OA
 __all__ = (
     "GitHubOAuthProvider",
     "InvalidProviderGrantError",
+    "OAuth2Provider",
     "OAuthClientAuth",
     "OAuthClientSecretFactory",
     "OAuthEndpointConfig",
@@ -50,17 +58,11 @@ __all__ = (
 
 OAuthResponseMode: TypeAlias = Literal["query", "form_post"]
 OAuthClientSecretFactory: TypeAlias = Callable[[], SecretStr]
+OAuthHTTPPolicy = HTTPPolicy
 
 
-_DEFAULT_CONNECT_TIMEOUT = 2.0
-_DEFAULT_READ_TIMEOUT = 5.0
-_DEFAULT_WRITE_TIMEOUT = 5.0
-_DEFAULT_POOL_TIMEOUT = 2.0
-_DEFAULT_CONNECTIONS = 20
-_DEFAULT_RESPONSE_BYTES = 65_536
-_MAXIMUM_CONNECTIONS = 1_000
-_MAXIMUM_RESPONSE_BYTES = 1_048_576
 _MAXIMUM_EXPIRES_SECONDS = 315_360_000
+_MAXIMUM_UNIX_TIMESTAMP = 253_402_300_799
 _SCOPE_SEPARATORS = frozenset({" ", ","})
 _RESPONSE_MODES = frozenset({"query", "form_post"})
 _MAXIMUM_JSON_DEPTH = 16
@@ -68,10 +70,10 @@ _SCOPE_ASCII_MINIMUM = 0x21
 _SCOPE_ASCII_MAXIMUM = 0x7E
 _HTTP_OK = 200
 _HTTP_NO_CONTENT = 204
-_BEARER_TOKEN_TYPE = "Bearer"  # noqa: S105 - standardized OAuth token type, not a credential
+_BEARER_TOKEN_TYPE = "Bearer"  # noqa: S105
 _GITHUB_ISSUER = "https://github.com"
 _GITHUB_API = "https://api.github.com"
-_GITHUB_TOKEN_ENDPOINT = "https://github.com/login/oauth/access_token"  # noqa: S105 - endpoint, not a credential
+_GITHUB_TOKEN_ENDPOINT = "https://github.com/login/oauth/access_token"  # noqa: S105
 _GITHUB_ACCEPT = "application/vnd.github+json"
 _GITHUB_API_VERSION = "2022-11-28"
 _GITHUB_REQUIRED_SCOPES = frozenset({"read:user", "user:email"})
@@ -92,39 +94,9 @@ _RESERVED_AUTHORIZATION_PARAMETERS = frozenset({
 class OAuthClientAuth(str, Enum):
     """Supported OAuth token-endpoint client authentication methods."""
 
-    CLIENT_SECRET_BASIC = "client_secret_basic"  # noqa: S105 - standardized OAuth auth method identifier
-    CLIENT_SECRET_POST = "client_secret_post"  # noqa: S105 - standardized OAuth auth method identifier
+    CLIENT_SECRET_BASIC = "client_secret_basic"  # noqa: S105
+    CLIENT_SECRET_POST = "client_secret_post"  # noqa: S105
     NONE = "none"
-
-
-@dataclass(frozen=True, slots=True)
-class OAuthHTTPPolicy:
-    """Bounded HTTP resource policy shared by one provider client."""
-
-    connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
-    read_timeout: float = _DEFAULT_READ_TIMEOUT
-    write_timeout: float = _DEFAULT_WRITE_TIMEOUT
-    pool_timeout: float = _DEFAULT_POOL_TIMEOUT
-    maximum_connections: int = _DEFAULT_CONNECTIONS
-    maximum_response_bytes: int = _DEFAULT_RESPONSE_BYTES
-
-    def __post_init__(self) -> None:
-        """Require finite timeouts and bounded integer resources."""
-        if (
-            not self._positive_finite(self.connect_timeout)
-            or not self._positive_finite(self.read_timeout)
-            or not self._positive_finite(self.write_timeout)
-            or not self._positive_finite(self.pool_timeout)
-            or self.maximum_connections.__class__ is not int
-            or not 1 <= self.maximum_connections <= _MAXIMUM_CONNECTIONS
-            or self.maximum_response_bytes.__class__ is not int
-            or not 1 <= self.maximum_response_bytes <= _MAXIMUM_RESPONSE_BYTES
-        ):
-            raise_config("OAuth HTTP resource limits must be positive and bounded")
-
-    @staticmethod
-    def _positive_finite(value: object) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,7 +288,10 @@ class ProviderIdentity:
 class OAuthProvider(Protocol):
     """Interactive OAuth provider lifecycle implemented by configured providers."""
 
-    name: str
+    @property
+    def name(self) -> str:
+        """Return the stable provider slug."""
+        ...  # pragma: no cover
 
     def build_authorization_url(self, start: OAuthTransactionStart) -> str:
         """Build the provider URL from one ephemeral transaction start.
@@ -417,15 +392,16 @@ class InvalidProviderGrantError(OAuthProviderError):
 class OAuthProviderClient:
     """Lifecycle-owned fixed-endpoint OAuth HTTP client."""
 
-    __slots__ = ("_client", "_closed", "_resolver", "config", "policy")
+    __slots__ = ("_http", "config", "policy")
 
     def __init__(
         self,
         config: OAuthEndpointConfig,
         *,
-        policy: OAuthHTTPPolicy | None = None,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        policy: HTTPPolicy | None = None,
+        transport: HTTPTransportInput | None = None,
         resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
     ) -> None:
         """Create one bounded async client.
 
@@ -434,31 +410,13 @@ class OAuthProviderClient:
             policy: Explicit resource limits.
             transport: Optional test or application transport.
             resolver: Optional asynchronous endpoint address resolver.
+            http_backend: Optional HTTP client backend selector.
         """
         if config.__class__ is not OAuthEndpointConfig:
             raise_config("OAuth endpoint configuration is invalid")
-        if policy is not None and policy.__class__ is not OAuthHTTPPolicy:
-            raise_config("OAuth HTTP policy is invalid")
         self.config = config
-        self.policy = policy or OAuthHTTPPolicy()
-        self._resolver = resolver or resolve_addresses
-        self._closed = False
-        self._client = httpx2.AsyncClient(
-            follow_redirects=False,
-            limits=httpx2.Limits(
-                max_connections=self.policy.maximum_connections,
-                max_keepalive_connections=self.policy.maximum_connections,
-            ),
-            timeout=httpx2.Timeout(
-                connect=self.policy.connect_timeout,
-                read=self.policy.read_timeout,
-                write=self.policy.write_timeout,
-                pool=self.policy.pool_timeout,
-            ),
-            transport=transport,
-            trust_env=False,
-            verify=True,
-        )
+        self._http = _PinnedHTTPClient(policy=policy, transport=transport, resolver=resolver, http_backend=http_backend)
+        self.policy = self._http.policy
 
     @property
     def name(self) -> str:
@@ -468,7 +426,7 @@ class OAuthProviderClient:
     @property
     def closed(self) -> bool:
         """Return whether the owned HTTP client has closed."""
-        return self._closed
+        return self._http.closed
 
     def build_authorization_url(self, start: OAuthTransactionStart) -> str:
         """Build an Authorization Code plus S256 URL.
@@ -621,57 +579,48 @@ class OAuthProviderClient:
         if token_type_hint is not None:
             data["token_type_hint"] = token_type_hint
         try:
-            auth, request_data = self._client_auth(data)
-            async with self.stream_pinned(
+            auth_headers, request_data = self._client_auth(data)
+            outcome = await self.exchange_pinned(
                 "POST",
                 self.config.revocation_endpoint,
-                headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-                auth=auth,
+                headers={"Accept": "application/json", **auth_headers},
                 data=request_data,
-            ) as response:
-                if response.status_code != _HTTP_OK:
-                    raise_provider()
-                await _read_bounded(response, self.policy.maximum_response_bytes)
+            )
+            if outcome.status_code != _HTTP_OK:
+                raise_provider()
         except OAuthProviderError:
             raise
-        except Exception:  # noqa: BLE001 - sanitize transport and provider response failures
+        except Exception:  # noqa: BLE001
             raise OAuthProviderError from None
 
-    @asynccontextmanager
-    async def stream_pinned(  # noqa: PLR0913 - explicit request options keep the pinned-SSRF boundary clear
+    async def exchange_pinned(
         self,
         method: str,
         endpoint: str,
         *,
         headers: Mapping[str, str] | None = None,
-        auth: httpx2.Auth | None = None,
         data: Mapping[str, str] | None = None,
         json_body: object | None = None,
-    ) -> AsyncGenerator[httpx2.Response, None]:
-        """Stream one outbound request to a DNS-pinned public endpoint."""
+    ) -> HTTPOutcome:
+        """Execute one bounded request against a DNS-pinned public endpoint."""
         self._require_open()
-        url, host, sni_hostname = await self._pinned_endpoint(endpoint)
-        request_headers = (
-            {"Host": host}
-            if headers is None
-            else {**{name: value for name, value in headers.items() if name.lower() != "host"}, "Host": host}
-        )
-        async with self._client.stream(
-            method,
-            url,
-            headers=request_headers,
-            auth=auth,
-            data=data,
-            json=json_body,
-            extensions={"sni_hostname": sni_hostname},
-        ) as response:
-            yield response
+        try:
+            return await self._http.exchange(method, endpoint, headers=headers, data=data, json_body=json_body)
+        except HTTPTransportError as exc:
+            if exc.reason == "closed":
+                raise OAuthProviderError(closed=True) from None
+            raise OAuthProviderError from None
+
+    def _bind_default_transport(self, transport: HTTPTransport) -> None:
+        self._http.bind_default_transport(transport)
+
+    async def aopen(self) -> None:
+        """Re-open the owned client after ``aclose()``."""
+        await self._http.aopen()
 
     async def aclose(self) -> None:
         """Close the owned client idempotently."""
-        if not self._closed:
-            self._closed = True
-            await self._client.aclose()
+        await self._http.aclose()
 
     async def __aenter__(self) -> Self:
         """Enter the owned-client context."""
@@ -682,7 +631,7 @@ class OAuthProviderClient:
         """Close the owned client on context exit."""
         await self.aclose()
 
-    async def _token_request(  # noqa: PLR0913 - explicit per-request overrides support native client exchanges
+    async def _token_request(
         self,
         data: dict[str, str],
         *,
@@ -693,44 +642,42 @@ class OAuthProviderClient:
         client_secret: SecretStr | None = None,
     ) -> ProviderTokenSet:
         try:
-            auth, request_data = self._client_auth(data, client_id=client_id, client_secret=client_secret)
-            async with self.stream_pinned(
+            auth_headers, request_data = self._client_auth(data, client_id=client_id, client_secret=client_secret)
+            outcome = await self.exchange_pinned(
                 "POST",
                 self.config.token_endpoint,
-                headers={
-                    "Accept": "application/json, application/x-www-form-urlencoded",
-                    "Accept-Encoding": "identity",
-                },
-                auth=auth,
+                headers={"Accept": "application/json, application/x-www-form-urlencoded", **auth_headers},
                 data=request_data,
-            ) as response:
-                body = await _read_bounded(response, self.policy.maximum_response_bytes)
-                if response.status_code != _HTTP_OK:
-                    if self._is_invalid_grant_response(response.headers.get("content-type", ""), body):
-                        raise InvalidProviderGrantError  # noqa: TRY301 - preserve provider reauthorization classification
-                    raise_provider()
-                document = self._parse_token_document(response.headers.get("content-type", ""), body)
+            )
+            if outcome.status_code != _HTTP_OK:
+                if self._is_invalid_grant_response(outcome.headers.get("content-type", ""), outcome.body):
+                    raise InvalidProviderGrantError  # noqa: TRY301
+                raise_provider()
+            document = self._parse_token_document(outcome.headers.get("content-type", ""), outcome.body)
             return self._token_set(
                 document, fallback_scopes=fallback_scopes, fallback_refresh_token=fallback_refresh_token, now=now
             )
         except OAuthProviderError:
             raise
-        except Exception:  # noqa: BLE001 - sanitize transport, parsing, and provider response failures
+        except Exception:  # noqa: BLE001
             raise OAuthProviderError from None
 
     def _client_auth(
         self, data: dict[str, str], *, client_id: str | None = None, client_secret: SecretStr | None = None
-    ) -> tuple[httpx2.Auth | None, dict[str, str]]:
+    ) -> tuple[dict[str, str], dict[str, str]]:
         request_data = dict(data)
         effective_client_id = self.config.client_id if client_id is None else client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_BASIC:
             secret = self._resolve_client_secret(client_secret)
-            return oauth_basic_auth(effective_client_id, secret.get_secret_value()), request_data
+            return (
+                {"Authorization": basic_auth_header(effective_client_id, secret.get_secret_value(), form_encode=True)},
+                request_data,
+            )
         request_data["client_id"] = effective_client_id
         if self.config.client_auth is OAuthClientAuth.CLIENT_SECRET_POST:
             secret = self._resolve_client_secret(client_secret)
             request_data["client_secret"] = secret.get_secret_value()
-        return None, request_data
+        return {}, request_data
 
     def _resolve_client_secret(self, override: SecretStr | None = None) -> SecretStr:
         if override is not None:
@@ -743,14 +690,8 @@ class OAuthProviderClient:
             return resolved
         return cast("SecretStr", configured)
 
-    async def _pinned_endpoint(self, endpoint: str) -> tuple[httpx2.URL, str, str]:
-        try:
-            return await pin_endpoint(endpoint, resolver=self._resolver)
-        except EndpointPinError:
-            raise_provider()
-
     def _require_open(self) -> None:
-        if self._closed:
+        if self._http.closed:
             raise OAuthProviderError(closed=True)
 
     @staticmethod
@@ -777,7 +718,7 @@ class OAuthProviderClient:
     def _is_invalid_grant_response(cls, content_type: str, body: bytes) -> bool:
         try:
             document = cls._parse_token_document(content_type, body)
-        except Exception:  # noqa: BLE001 - malformed provider errors remain one sanitized failure
+        except Exception:  # noqa: BLE001
             return False
         return document.get("error") == "invalid_grant"
 
@@ -848,20 +789,164 @@ class OAuthProviderClient:
         return frozenset(parts)
 
 
-class GitHubOAuthProvider:
+class OAuth2Provider:
+    """Base class for interactive OAuth 2.0 providers sharing standard token flows.
+
+    Subclasses typically override only :meth:`fetch_identity` to resolve a
+    :class:`ProviderIdentity` from the validated access token.
+    """
+
+    __slots__ = ("expected_issuer", "oauth")
+
+    def __init__(
+        self,
+        config: OAuthEndpointConfig,
+        *,
+        expected_issuer: str | None = None,
+        policy: OAuthHTTPPolicy | None = None,
+        transport: HTTPTransportInput | None = None,
+        resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
+    ) -> None:
+        """Initialize an OAuth 2.0 provider over one fixed-endpoint HTTP client.
+
+        Args:
+            config: Normalized static provider configuration.
+            expected_issuer: Optional fixed issuer required on consumed transactions.
+            policy: Bounded shared HTTP policy.
+            transport: Optional application or test transport.
+            resolver: Optional asynchronous endpoint address resolver.
+            http_backend: Optional HTTP client backend selector.
+        """
+        if expected_issuer is not None and not strict_text(expected_issuer):
+            raise_config("OAuth expected issuer must not be blank")
+        self.oauth = OAuthProviderClient(
+            config, policy=policy, transport=transport, resolver=resolver, http_backend=http_backend
+        )
+        self.expected_issuer = expected_issuer
+
+    @property
+    def name(self) -> str:
+        """Return the configured provider name."""
+        return self.oauth.name
+
+    def build_authorization_url(self, start: OAuthTransactionStart) -> str:
+        """Build the provider authorization URL from a transaction start.
+
+        Args:
+            start: The bound transaction start values.
+
+        Returns:
+            The fixed provider authorization URL.
+        """
+        return self.oauth.build_authorization_url(start)
+
+    async def exchange_code(
+        self, *, code: SecretStr, transaction: OAuthTransaction, now: datetime | None = None
+    ) -> ProviderTokenSet:
+        """Exchange one authorization code for validated provider tokens.
+
+        Args:
+            code: The callback authorization code.
+            transaction: The consumed transaction.
+            now: The authoritative response time.
+
+        Returns:
+            The validated provider token set.
+        """
+        return await self.oauth.exchange_code(code=code, transaction=transaction, now=now)
+
+    async def resolve_identity(
+        self, tokens: ProviderTokenSet, *, transaction: OAuthTransaction, now: datetime | None = None
+    ) -> ProviderIdentity:
+        """Validate callback bindings and delegate identity resolution to ``fetch_identity``.
+
+        Args:
+            tokens: The validated provider token set.
+            transaction: The consumed transaction.
+            now: The authoritative identity resolution time.
+
+        Returns:
+            The verified provider identity.
+
+        Raises:
+            OAuthProviderError: If the time, tokens, transaction, issuer, or scopes are invalid.
+        """
+        _response_time(now)
+        if (
+            tokens.__class__ is not ProviderTokenSet
+            or transaction.__class__ is not OAuthTransaction
+            or transaction.provider != self.name
+            or (self.expected_issuer is not None and transaction.expected_issuer != self.expected_issuer)
+            or not self.oauth.config.required_scopes.issubset(tokens.scopes)
+        ):
+            raise_provider()
+        return await self.fetch_identity(self.oauth, tokens)
+
+    async def fetch_identity(self, http: OAuthProviderClient, tokens: ProviderTokenSet) -> ProviderIdentity:
+        """Fetch and normalize the provider identity for validated tokens.
+
+        Args:
+            http: The provider's pinned HTTP client.
+            tokens: The validated provider token set.
+
+        Returns:
+            The verified provider identity.
+
+        Raises:
+            NotImplementedError: When a subclass does not override this method.
+        """
+        del http, tokens
+        message = f"{type(self).__name__} must implement fetch_identity"
+        raise NotImplementedError(message)
+
+    async def refresh(
+        self, refresh_token: SecretStr, *, current_scopes: frozenset[str] | None = None, now: datetime | None = None
+    ) -> ProviderTokenSet:
+        """Refresh provider credentials.
+
+        Args:
+            refresh_token: The protected provider refresh credential.
+            current_scopes: Current grant used when the response omits scope.
+            now: The authoritative response time.
+
+        Returns:
+            The rotated provider token set.
+        """
+        return await self.oauth.refresh(refresh_token, current_scopes=current_scopes, now=now)
+
+    async def revoke(self, token: SecretStr, *, token_type_hint: str | None) -> None:
+        """Revoke a provider credential at the configured revocation endpoint.
+
+        Args:
+            token: The credential to revoke.
+            token_type_hint: Optional RFC 7009 token type hint.
+        """
+        await self.oauth.revoke(token, token_type_hint=token_type_hint)
+
+    def _bind_default_transport(self, transport: HTTPTransport) -> None:
+        self.oauth._bind_default_transport(transport)  # noqa: SLF001
+
+    async def aclose(self) -> None:
+        """Close the owned provider HTTP client."""
+        await self.oauth.aclose()
+
+
+class GitHubOAuthProvider(OAuth2Provider):
     """GitHub OAuth specialization using current profile and verified-email APIs."""
 
-    __slots__ = ("oauth",)
+    __slots__ = ()
 
-    def __init__(  # noqa: PLR0913 - provider HTTP transport and DNS seams remain independently injectable
+    def __init__(
         self,
         *,
         client_id: str,
         client_secret: SecretStr,
         scopes: frozenset[str] = _GITHUB_REQUIRED_SCOPES,
         policy: OAuthHTTPPolicy | None = None,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        transport: HTTPTransportInput | None = None,
         resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
     ) -> None:
         """Create a GitHub provider with fixed authorization and API endpoints.
 
@@ -872,8 +957,9 @@ class GitHubOAuthProvider:
             policy: Bounded shared HTTP policy.
             transport: Optional application or test transport.
             resolver: Optional asynchronous endpoint address resolver.
+            http_backend: Optional HTTP client backend selector.
         """
-        self.oauth = OAuthProviderClient(
+        super().__init__(
             OAuthEndpointConfig(
                 name="github",
                 client_id=client_id,
@@ -886,69 +972,29 @@ class GitHubOAuthProvider:
                 required_scopes=_GITHUB_REQUIRED_SCOPES,
                 response_scope_separator=",",
             ),
+            expected_issuer=_GITHUB_ISSUER,
             policy=policy,
             transport=transport,
             resolver=resolver,
+            http_backend=http_backend,
         )
 
-    @property
-    def name(self) -> str:
-        """Return GitHub's stable local provider name."""
-        return self.oauth.name
-
-    def build_authorization_url(self, start: OAuthTransactionStart) -> str:
-        """Build the GitHub Authorization Code plus PKCE URL.
-
-        Args:
-            start: The bound transaction start values.
-
-        Returns:
-            The fixed GitHub authorization URL.
-        """
-        return self.oauth.build_authorization_url(start)
-
-    async def exchange_code(
-        self, *, code: SecretStr, transaction: OAuthTransaction, now: datetime | None = None
-    ) -> ProviderTokenSet:
-        """Exchange a GitHub authorization code.
-
-        Args:
-            code: The callback code.
-            transaction: The consumed transaction.
-            now: The authoritative response time.
-
-        Returns:
-            The validated GitHub token set.
-        """
-        return await self.oauth.exchange_code(code=code, transaction=transaction, now=now)
-
-    async def resolve_identity(
-        self, tokens: ProviderTokenSet, *, transaction: OAuthTransaction, now: datetime | None = None
-    ) -> ProviderIdentity:
+    async def fetch_identity(self, http: OAuthProviderClient, tokens: ProviderTokenSet) -> ProviderIdentity:
         """Re-fetch GitHub profile and verified email for this login.
 
         Args:
+            http: The pinned GitHub OAuth HTTP client.
             tokens: The validated GitHub token set.
-            transaction: The consumed transaction.
-            now: The authoritative identity resolution time.
 
         Returns:
             Identity keyed only by GitHub's stable numeric user ID.
 
         Raises:
-            OAuthProviderError: If the transaction, scopes, or API responses are invalid.
+            OAuthProviderError: If the GitHub API responses are invalid.
         """
-        _response_time(now)
-        if (
-            tokens.__class__ is not ProviderTokenSet
-            or transaction.__class__ is not OAuthTransaction
-            or transaction.provider != self.name
-            or transaction.expected_issuer != _GITHUB_ISSUER
-            or not _GITHUB_REQUIRED_SCOPES.issubset(tokens.scopes)
-        ):
-            raise_provider()
         profile, emails = await asyncio.gather(
-            self._api_json("/user", tokens.access_token), self._api_json("/user/emails", tokens.access_token)
+            self._api_json(http, "/user", tokens.access_token),
+            self._api_json(http, "/user/emails", tokens.access_token),
         )
         if not isinstance(profile, Mapping) or not isinstance(emails, list):
             raise_provider()
@@ -977,21 +1023,6 @@ class GitHubOAuthProvider:
             raw_claims=raw_claims,
         )
 
-    async def refresh(
-        self, refresh_token: SecretStr, *, current_scopes: frozenset[str] | None = None, now: datetime | None = None
-    ) -> ProviderTokenSet:
-        """Refresh an expiring GitHub user token.
-
-        Args:
-            refresh_token: The protected GitHub refresh credential.
-            current_scopes: Current grant used when the response omits scope.
-            now: The authoritative response time.
-
-        Returns:
-            The rotated GitHub token set.
-        """
-        return await self.oauth.refresh(refresh_token, current_scopes=current_scopes, now=now)
-
     async def revoke(self, token: SecretStr, *, token_type_hint: str | None) -> None:
         """Delete one GitHub OAuth application token grant.
 
@@ -1008,42 +1039,40 @@ class GitHubOAuthProvider:
             raise_provider()
         secret = cast("SecretStr", self.oauth.config.client_secret)
         try:
-            async with self.oauth.stream_pinned(
+            outcome = await self.oauth.exchange_pinned(
                 "DELETE",
                 f"{_GITHUB_API}/applications/{quote(self.oauth.config.client_id, safe='')}/token",
-                headers=self._github_headers(),
-                auth=httpx2.BasicAuth(self.oauth.config.client_id, secret.get_secret_value()),
+                headers={
+                    **self._github_headers(),
+                    "Authorization": basic_auth_header(
+                        self.oauth.config.client_id, secret.get_secret_value(), form_encode=False
+                    ),
+                },
                 json_body={"access_token": token.get_secret_value()},
-            ) as response:
-                if response.status_code != _HTTP_NO_CONTENT:
-                    self._raise_github_response(response)
-                await _read_bounded(response, self.oauth.policy.maximum_response_bytes)
+            )
+            if outcome.status_code != _HTTP_NO_CONTENT:
+                self._raise_github_response(outcome)
         except OAuthProviderError:
             raise
-        except Exception:  # noqa: BLE001 - sanitize transport failures
+        except Exception:  # noqa: BLE001
             raise OAuthProviderError from None
 
-    async def aclose(self) -> None:
-        """Close the shared owned GitHub HTTP client."""
-        await self.oauth.aclose()
-
-    async def _api_json(self, path: str, token: SecretStr) -> object:
+    async def _api_json(self, http: OAuthProviderClient, path: str, token: SecretStr) -> object:
         try:
-            async with self.oauth.stream_pinned(
+            outcome = await http.exchange_pinned(
                 "GET",
                 f"{_GITHUB_API}{path}",
                 headers={**self._github_headers(), "Authorization": f"Bearer {token.get_secret_value()}"},
-            ) as response:
-                if response.status_code != _HTTP_OK:
-                    self._raise_github_response(response)
-                body = await _read_bounded(response, self.oauth.policy.maximum_response_bytes)
-                if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
-                    raise_provider()
-            value = json.loads(body, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
+            )
+            if outcome.status_code != _HTTP_OK:
+                self._raise_github_response(outcome)
+            if outcome.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                raise_provider()
+            value = json.loads(outcome.body, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
             validate_depth(value, maximum=_MAXIMUM_JSON_DEPTH)
         except OAuthProviderError:
             raise
-        except Exception:  # noqa: BLE001 - sanitize transport and provider response failures
+        except Exception:  # noqa: BLE001
             raise OAuthProviderError from None
         return value
 
@@ -1079,29 +1108,11 @@ class GitHubOAuthProvider:
         return {"Accept": _GITHUB_ACCEPT, "Accept-Encoding": "identity", "X-GitHub-Api-Version": _GITHUB_API_VERSION}
 
     @staticmethod
-    def _raise_github_response(response: httpx2.Response) -> NoReturn:
+    def _raise_github_response(outcome: HTTPOutcome) -> NoReturn:
         retry_after: int | None = None
-        if response.status_code in {httpx2.codes.FORBIDDEN, httpx2.codes.TOO_MANY_REQUESTS}:
-            retry_after = parse_retry_after(response.headers, maximum_seconds=_GITHUB_MAXIMUM_RETRY_AFTER)
+        if outcome.status_code in {HTTP_403_FORBIDDEN, HTTP_429_TOO_MANY_REQUESTS}:
+            retry_after = parse_retry_after(outcome.headers, maximum_seconds=_GITHUB_MAXIMUM_RETRY_AFTER)
         raise OAuthProviderError(retry_after=retry_after)
-
-
-async def _read_bounded(response: httpx2.Response, maximum: int) -> bytes:
-    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-        raise_provider()
-    content_length = response.headers.get("content-length")
-    if content_length is not None:
-        try:
-            if int(content_length) > maximum:
-                raise_provider()
-        except ValueError:
-            raise OAuthProviderError from None
-    body = bytearray()
-    async for chunk in response.aiter_bytes():
-        if len(chunk) > maximum - len(body):
-            raise_provider()
-        body.extend(chunk)
-    return bytes(body)
 
 
 def _response_time(value: datetime | None) -> datetime:
@@ -1120,3 +1131,47 @@ def _valid_scope(value: object) -> bool:
 
 def raise_provider() -> NoReturn:
     raise OAuthProviderError
+
+
+def validate_authorized_party(value: object, *, audiences: frozenset[str], accepted: frozenset[str]) -> None:
+    if (len(audiences) > 1 and (not isinstance(value, str) or value not in accepted)) or (
+        value is not None and (not isinstance(value, str) or value not in accepted)
+    ):
+        raise_provider()
+
+
+def validate_nonce(value: object, expected: str | SecretStr) -> None:
+    if not strict_trimmed_text(value):
+        raise_provider()
+    expected_text = expected.get_secret_value() if isinstance(expected, SecretStr) else expected
+    if not strict_trimmed_text(expected_text):
+        raise_provider()
+    actual_digest = sha256(value.encode("utf-8")).digest()
+    expected_digest = sha256(expected_text.encode("utf-8")).digest()
+    if not compare_digest(actual_digest, expected_digest):
+        raise_provider()
+
+
+def parse_authentication_methods(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise_provider()
+    methods = cast("list[object] | tuple[object, ...]", value)
+    if any(not strict_trimmed_text(method) or any(ch.isspace() for ch in method) for method in methods):
+        raise_provider()
+    normalized = cast("tuple[str, ...]", tuple(methods))
+    if len(normalized) != len(set(normalized)):
+        raise_provider()
+    return normalized
+
+
+def parse_authentication_time(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not exact_int(value) or not 0 <= value <= _MAXIMUM_UNIX_TIMESTAMP:
+        raise_provider()
+    try:
+        return datetime.fromtimestamp(value, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        raise_provider()

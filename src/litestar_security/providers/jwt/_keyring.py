@@ -12,7 +12,6 @@ from math import isfinite
 from typing import Any, cast
 
 import jwt
-from anyio import CapacityLimiter
 from jwt.exceptions import PyJWTError
 from litestar.connection.request import Request
 from litestar.datastructures import ResponseHeader
@@ -28,6 +27,9 @@ from litestar_security.providers._internal import (
     canonical_json_etag,
     conditional_etag_response,
     raise_config,
+    run_worker_operation,
+    validate_metrics,
+    validate_worker_limiter,
 )
 from litestar_security.providers.jwt._capabilities import (
     CAPABILITY_TOKEN_TYPE,
@@ -51,8 +53,7 @@ from litestar_security.providers.jwt._verification import (
     parse_unverified_jwt_route,
     verify_signature,
 )
-from litestar_security.providers.jwt._workers import metric_sink, run_worker, validate_limiter
-from litestar_security.workers import NoOpSecurityMetrics, SecurityMetrics, WorkerLimits
+from litestar_security.workers import NoOpSecurityMetrics, SecurityMetrics, WorkerLimiter, WorkerLimits
 
 __all__ = ("LocalJWKSConfig", "LocalKeyRing", "VerificationKeySet", "build_local_jwks_handler")
 
@@ -119,9 +120,9 @@ class VerificationKeySet:
         mechanism_name = strict_identifier(mechanism_name)
         slot_name = strict_identifier(slot_name)
         workers = WorkerLimits() if worker_limits is None else worker_limits
-        if not isinstance(workers, WorkerLimits):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+        if not isinstance(workers, WorkerLimits):
             raise_config("JWT verifier worker limits must be WorkerLimits")
-        sink = metric_sink(metrics)
+        sink = validate_metrics(metrics, message="JWT metrics must implement SecurityMetrics")
         verifiers: dict[tuple[str, str], PyJWTVerifier] = {}
         for verification_key in self.keys:
             if verification_key.algorithm not in config.algorithms:
@@ -157,9 +158,9 @@ class LocalKeyRing:
         """Normalize the issuer and reject ambiguous rotation state."""
         issuer = strict_identifier(self.issuer)
         verification_keys = tuple(self.verification_keys)
-        if not isinstance(self.worker_limits, WorkerLimits):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+        if not isinstance(self.worker_limits, WorkerLimits):
             raise_config("Local key ring worker limits must be WorkerLimits")
-        metrics = metric_sink(self.metrics)
+        metrics = validate_metrics(self.metrics, message="JWT metrics must implement SecurityMetrics")
         key_set = VerificationKeySet(
             issuer=issuer, keys=(self.active_signing_key.as_verification_key(), *verification_keys)
         )
@@ -263,7 +264,7 @@ class LocalKeyRing:
             error_message="Capability minting unavailable",
         )
 
-    async def verify_capability(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+    async def verify_capability(  # noqa: PLR0911
         self, raw: str, *, purpose: str, audience: str, now: datetime
     ) -> VerifiedCapability | InvalidCredentials | VerificationUnavailable:
         """Verify one capability JWT against this key ring.
@@ -304,7 +305,7 @@ class LocalKeyRing:
             return _INVALID
         verify = partial(verify_signature, raw, prepared_verification_key(key), algorithm)
         try:
-            await run_worker(
+            await run_worker_operation(
                 verify,
                 limiter=self.worker_limits.crypto_limiter,
                 worker_timeout=self.worker_limits.timeout,
@@ -313,7 +314,7 @@ class LocalKeyRing:
             )
         except (PyJWTError, TypeError, ValueError):
             return _INVALID
-        except Exception:  # noqa: BLE001 - unexpected worker failures are unavailable verification
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return normalize_capability_claims(
             route.payload, purpose=purpose, audience=audience, issuer=self.issuer, now=now
@@ -453,12 +454,16 @@ class _LocalKeyRingVerifier:
 class _LocalJWTSigner:
     issuer: str
     signing_key: SigningKey = field(repr=False)
-    limiter: CapacityLimiter | None = field(default=None, repr=False, compare=False)
+    limiter: WorkerLimiter | None = field(default=None, repr=False, compare=False)
     worker_timeout: float = field(default=10.0, repr=False, compare=False)
     metrics: SecurityMetrics = field(default_factory=NoOpSecurityMetrics, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        limiter = WorkerLimits().crypto_limiter if self.limiter is None else validate_limiter(self.limiter)
+        limiter = (
+            WorkerLimits().crypto_limiter
+            if self.limiter is None
+            else validate_worker_limiter(self.limiter, message="JWT worker limiter must have finite bounded capacity")
+        )
         if (
             self.worker_timeout.__class__ not in {int, float}
             or not isfinite(self.worker_timeout)
@@ -467,7 +472,9 @@ class _LocalJWTSigner:
             raise_config("JWT worker timeout must be finite and positive")
         object.__setattr__(self, "limiter", limiter)
         object.__setattr__(self, "worker_timeout", float(self.worker_timeout))
-        object.__setattr__(self, "metrics", metric_sink(self.metrics))
+        object.__setattr__(
+            self, "metrics", validate_metrics(self.metrics, message="JWT metrics must implement SecurityMetrics")
+        )
 
     async def sign(self, claims: Mapping[str, JSONValue], *, now: datetime) -> str:
         """Validate and sign one minimal local access token in a worker."""
@@ -477,19 +484,19 @@ class _LocalJWTSigner:
             payload,
             signing_key=self.signing_key,
             jose_type="at+jwt",
-            limiter=cast("CapacityLimiter", self.limiter),
+            limiter=cast("WorkerLimiter", self.limiter),
             worker_timeout=self.worker_timeout,
             metrics=self.metrics,
             error_message="Token signing unavailable",
         )
 
 
-async def _sign_jwt(  # noqa: PLR0913 - explicit key, header, worker, and failure boundary
+async def _sign_jwt(
     payload: Mapping[str, JSONValue],
     *,
     signing_key: SigningKey,
     jose_type: str,
-    limiter: CapacityLimiter,
+    limiter: WorkerLimiter,
     worker_timeout: float,
     metrics: SecurityMetrics,
     error_message: str,
@@ -497,17 +504,17 @@ async def _sign_jwt(  # noqa: PLR0913 - explicit key, header, worker, and failur
     sign = partial(
         jwt.encode,
         dict(payload),
-        cast("Any", signing_key)._prepared_key,  # noqa: SLF001 - package-owned prepared key material
+        cast("Any", signing_key)._prepared_key,  # noqa: SLF001
         algorithm=signing_key.algorithm,
         headers={"kid": signing_key.key_id, "typ": jose_type},
     )
     try:
-        return await run_worker(
+        return await run_worker_operation(
             sign,
             limiter=limiter,
             worker_timeout=worker_timeout,
             metrics=metrics,
             operation_metric="security.jwt.sign_duration",
         )
-    except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+    except Exception:  # noqa: BLE001
         raise RuntimeError(error_message) from None

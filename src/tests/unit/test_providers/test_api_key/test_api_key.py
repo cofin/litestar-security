@@ -26,14 +26,8 @@ _PEPPER = b"p" * 32
 _KEY_ID = "a2tra2tra2tra2tr"
 
 
-def _codec(
-    *, entropy: Callable[[int], bytes] | None = None, comparator: Callable[[bytes, bytes], bool] | None = None
-) -> APIKeyCodec:
-    return APIKeyCodec(
-        pepper=_PEPPER,
-        entropy=entropy or (lambda length: bytes(range(length))),
-        comparator=comparator or hmac.compare_digest,
-    )
+def _codec(*, entropy: Callable[[int], bytes] | None = None) -> APIKeyCodec:
+    return APIKeyCodec(pepper=_PEPPER, entropy=entropy or (lambda length: bytes(range(length))))
 
 
 def _record(**overrides: object) -> APIKeyState:
@@ -156,20 +150,32 @@ def test_digest_is_domain_separated_and_binds_id_and_encoded_secret() -> None:
     assert record.digest == expected
 
 
-def test_matches_injects_constant_time_comparator() -> None:
-    calls: list[tuple[bytes, bytes]] = []
-
-    def comparator(actual: bytes, expected: bytes) -> bool:
-        calls.append((actual, expected))
-        return actual == expected
-
-    codec = _codec(comparator=comparator)
+@pytest.mark.parametrize(
+    ("key_id_override", "digest_override", "expected"),
+    [(None, None, True), (_KEY_ID, None, False), (None, b"x" * 32, False)],
+    ids=["matching", "mismatched-key-id", "mismatched-digest"],
+)
+def test_matches_uses_constant_time_digest_comparison(
+    key_id_override: str | None, digest_override: bytes | None, *, expected: bool
+) -> None:
+    codec = _codec()
     issued, record = codec.issue(subject_id="subject-1")
     proof = codec.proof(issued.value)
 
     assert proof is not None
-    assert codec.matches(proof, record)
-    assert calls == [(proof.digest, record.digest)]
+    if key_id_override is not None or digest_override is not None:
+        proof = replace(
+            proof,
+            key_id=key_id_override if key_id_override is not None else proof.key_id,
+            digest=digest_override if digest_override is not None else proof.digest,
+        )
+
+    assert codec.matches(proof, record) is expected
+
+
+def test_codec_rejects_comparator_keyword_argument() -> None:
+    with pytest.raises(TypeError, match="comparator"):
+        APIKeyCodec(pepper=_PEPPER, comparator=hmac.compare_digest)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize(
@@ -213,9 +219,9 @@ def test_record_validity_has_strict_expiry_and_inclusive_overlap(
         {"key_id": "not-canonical"},
         {"subject_id": ""},
         {"digest": b"short"},
-        {"expires_at": datetime(2026, 7, 28)},  # noqa: DTZ001 - intentional naive rejection fixture
-        {"revoked_at": datetime(2026, 7, 28)},  # noqa: DTZ001 - intentional naive rejection fixture
-        {"overlap_until": datetime(2026, 7, 28)},  # noqa: DTZ001 - intentional naive rejection fixture
+        {"expires_at": datetime(2026, 7, 28)},  # noqa: DTZ001
+        {"revoked_at": datetime(2026, 7, 28)},  # noqa: DTZ001
+        {"overlap_until": datetime(2026, 7, 28)},  # noqa: DTZ001
         {"overlap_until": _NOW},
         {"revoked_at": _NOW, "overlap_until": _NOW - timedelta(microseconds=1)},
         {"expires_at": _NOW + timedelta(seconds=1), "revoked_at": _NOW, "overlap_until": _NOW + timedelta(seconds=2)},
@@ -258,19 +264,15 @@ def test_secret_bearing_values_are_redacted() -> None:
 
     assert issued.value not in repr(issued)
     assert issued.value not in str(issued)
+    assert "<redacted>" in repr(issued)
     assert record.digest.hex() not in repr(record)
+    assert repr(record.digest) not in repr(record)
     assert _PEPPER.hex() not in repr(config)
-    assert issued.as_dict() == {"key_id": issued.key_id, "value": "<redacted>"}
-    assert record.as_dict()["digest"] == "<redacted>"
+    assert repr(_PEPPER) not in repr(config)
     assert config.accept_authorization_bearer is False
-    assert config.as_dict()["pepper"] == "<redacted>"
-    assert config.as_dict()["accept_authorization_bearer"] is False
-    assert (
-        APIKeyConfig(store=build_api_key_store(), pepper=_PEPPER, accept_authorization_bearer=True).as_dict()[
-            "accept_authorization_bearer"
-        ]
-        is True
-    )
+    assert not hasattr(issued, "as_dict")
+    assert not hasattr(record, "as_dict")
+    assert not hasattr(config, "as_dict")
 
 
 def _raising_entropy(_length: int) -> bytes:
@@ -290,9 +292,7 @@ def test_codec_rejects_invalid_entropy_without_leaking_detail(entropy: Callable[
     assert "entropy detail" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize(
-    "arguments", [{"pepper": b"short"}, {"prefix": "bad_prefix"}, {"entropy": None}, {"comparator": None}]
-)
+@pytest.mark.parametrize("arguments", [{"pepper": b"short"}, {"prefix": "bad_prefix"}, {"entropy": None}])
 def test_codec_rejects_unsafe_configuration(arguments: dict[str, object]) -> None:
     values: dict[str, object] = {"pepper": _PEPPER}
     values.update(arguments)

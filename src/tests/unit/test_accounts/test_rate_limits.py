@@ -1,17 +1,14 @@
 """Unit tests for rate-limit policies, limiters, guards, and client-key extraction."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
-from threading import Event as ThreadEvent
-from threading import Thread
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from anyio import Event, create_task_group, fail_after, to_thread
-from anyio import run as anyio_run
+from anyio import create_task_group
 from litestar.exceptions import HTTPException, ImproperlyConfiguredException, TooManyRequestsException
 from litestar.stores.memory import MemoryStore
 
@@ -19,21 +16,19 @@ import litestar_security.accounts as accounts_module
 import litestar_security.accounts._operations as operations_module
 import litestar_security.accounts._rate_limits as rate_limits_module
 import litestar_security.accounts.controllers._local as controllers_module
+from litestar_security._store import BaseSecurityStore
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
-from litestar_security.testing import FakeClock
+from litestar_security.testing import FakeClock, InMemorySecurityBackend
 from tests.fixtures.accounts import (
     AsyncOutcome,
     CollectingSink,
     ExplosiveHeaders,
     FailingSink,
     InterleavingStore,
-    LifecycleStore,
     LocalAccessStore,
-    ObservingLimiter,
     PasswordHasher,
     RaisingLimiter,
     ScriptedLimiter,
-    lifecycle_account,
     local_access_account,
     memory_limiter,
     rate_limit_guard,
@@ -198,11 +193,42 @@ def test_store_rate_limiter_validates_its_configuration(kwargs: dict[str, Any]) 
         accounts_module.StoreRateLimiter(**kwargs)
 
 
-def test_store_rate_limiter_binds_only_a_native_store() -> None:
+class _MemorySecurityStore(BaseSecurityStore):
+    def __init__(self) -> None:
+        self._inner = MemoryStore()
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        await self._inner.set(key, value, expires_in=expires_in)
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        return await self._inner.get(key, renew_for=renew_for)
+
+    async def delete(self, key: str) -> None:
+        await self._inner.delete(key)
+
+    async def delete_all(self) -> None:
+        await self._inner.delete_all()
+
+    async def exists(self, key: str) -> bool:
+        return await self._inner.exists(key)
+
+    async def expires_in(self, key: str) -> int | None:
+        return await self._inner.expires_in(key)
+
+
+def test_store_rate_limiter_binds_litestar_and_security_stores() -> None:
     limiter = accounts_module.StoreRateLimiter()
     with pytest.raises(ImproperlyConfiguredException):
         limiter.bind(cast("Any", object()))
     assert limiter.store is None
+
+    memory_store = MemoryStore()
+    limiter.bind(memory_store)
+    assert limiter.store is memory_store
+
+    security_store = _MemorySecurityStore()
+    limiter.bind(security_store)
+    assert limiter.store is security_store
 
 
 async def test_store_rate_limiter_allows_unconfigured_operations_and_fails_closed_without_a_store() -> None:
@@ -215,9 +241,11 @@ async def test_store_rate_limiter_allows_unconfigured_operations_and_fails_close
         await unbound.acquire(accounts_module.RateLimitAttempt(operation="local.login", client_key="1.1.1.1"))
 
 
-async def test_store_rate_limiter_denies_after_the_window_budget_and_recovers_next_window() -> None:
+@pytest.mark.parametrize("backend_kind", ["security_store", "litestar_store"])
+async def test_store_rate_limiter_denies_after_the_window_budget_and_recovers_next_window(backend_kind: str) -> None:
     moment = [datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc)]
-    limiter = memory_limiter(clock=lambda: moment[0])
+    backend = _MemorySecurityStore() if backend_kind == "security_store" else MemoryStore()
+    limiter = accounts_module.StoreRateLimiter(store=backend, clock=lambda: moment[0])
     request = accounts_module.RateLimitAttempt(operation="local.login", client_key="1.1.1.1")
     decisions = [await limiter.acquire(request) for _ in range(11)]
 
@@ -226,6 +254,89 @@ async def test_store_rate_limiter_denies_after_the_window_budget_and_recovers_ne
 
     moment[0] = moment[0] + timedelta(minutes=5)
     assert (await limiter.acquire(request)).allowed
+
+
+@pytest.mark.parametrize("backend_kind", ["security_store", "litestar_store"])
+async def test_store_rate_limiter_enforces_client_and_subject_buckets_independently(backend_kind: str) -> None:
+    clock = FakeClock(datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc))
+    backend = _MemorySecurityStore() if backend_kind == "security_store" else MemoryStore()
+    limiter = accounts_module.StoreRateLimiter(store=backend, clock=clock)
+
+    for _ in range(10):
+        assert (
+            await limiter.acquire(
+                accounts_module.RateLimitAttempt(
+                    operation="local.login", client_key="client-a", subject_digest="subject-a"
+                )
+            )
+        ).allowed
+
+    client_exhausted = await limiter.acquire(
+        accounts_module.RateLimitAttempt(operation="local.login", client_key="client-a", subject_digest="subject-b")
+    )
+    subject_exhausted = await limiter.acquire(
+        accounts_module.RateLimitAttempt(operation="local.login", client_key="client-b", subject_digest="subject-a")
+    )
+    fresh = await limiter.acquire(
+        accounts_module.RateLimitAttempt(operation="local.login", client_key="client-c", subject_digest="subject-c")
+    )
+    assert not client_exhausted.allowed
+    assert not subject_exhausted.allowed
+    assert fresh.allowed
+
+
+@pytest.mark.parametrize("waits", [(12, 45), (45, 12), (1, 1)])
+async def test_store_rate_limiter_reports_longest_retry_after_from_window_bounds(waits: tuple[int, int]) -> None:
+    seen_calls: list[tuple[str, int, int]] = []
+    window_start = datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc)
+    clock_times = iter((
+        window_start + timedelta(seconds=300 - waits[0]),
+        window_start + timedelta(seconds=300 - waits[0]),
+        window_start + timedelta(seconds=300 - waits[1]),
+    ))
+    last_time = window_start + timedelta(seconds=300 - waits[-1])
+
+    class ScriptedSecurityStore(_MemorySecurityStore):
+        async def increment(self, key: str, *, window_seconds: int, cost: int = 1) -> int:
+            seen_calls.append((key, window_seconds, cost))
+            return 11
+
+    limiter = accounts_module.StoreRateLimiter(
+        store=ScriptedSecurityStore(), clock=lambda: next(clock_times, last_time)
+    )
+    decision = await limiter.acquire(
+        accounts_module.RateLimitAttempt(operation="local.login", client_key="client-a", subject_digest="subject-a")
+    )
+
+    assert len(seen_calls) == 2
+    assert all(":cnt:rate_limit:" in call[0] and call[1] == 300 and call[2] == 1 for call in seen_calls)
+    expected_wait = max(1, *waits)
+    assert decision == accounts_module.RateLimitDecision(allowed=False, retry_after=expected_wait)
+
+
+@pytest.mark.parametrize("backend_kind", ["security_store", "litestar_store"])
+async def test_store_rate_limiter_fails_closed_on_naive_clock(backend_kind: str) -> None:
+    naive_now = datetime(2026, 7, 27, 12, 0)  # noqa: DTZ001
+    backend = _MemorySecurityStore() if backend_kind == "security_store" else MemoryStore()
+    limiter = accounts_module.StoreRateLimiter(store=backend, clock=lambda: naive_now)
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await limiter.acquire(accounts_module.RateLimitAttempt(operation="local.login", client_key="1.1.1.1"))
+
+    outcome = await rate_limit_guard(limiter).check("local.login", client_key="1.1.1.1")
+    assert isinstance(outcome, VerificationUnavailable)
+
+
+async def test_store_rate_limiter_fails_closed_when_security_store_increment_raises(clock: FakeClock) -> None:
+    class FailingSecurityStore(_MemorySecurityStore):
+        async def increment(self, key: str, *, window_seconds: int, cost: int = 1) -> int:
+            del key, window_seconds, cost
+            msg = "security store backend unavailable"
+            raise RuntimeError(msg)
+
+    limiter = accounts_module.StoreRateLimiter(store=FailingSecurityStore(), clock=clock)
+    outcome = await rate_limit_guard(limiter).check("local.login", client_key="1.1.1.1")
+    assert isinstance(outcome, VerificationUnavailable)
 
 
 async def test_store_rate_limiter_serializes_concurrent_single_bucket_acquires(clock: FakeClock) -> None:
@@ -269,109 +380,27 @@ def test_default_rate_limit_policies_cover_every_rate_limited_operation() -> Non
     assert rate_limits_module.DEFAULT_RATE_LIMIT_POLICIES.keys() == operations_module.RATE_LIMITED_OPERATIONS
 
 
-async def test_process_rate_limit_lock_releases_after_cancellation() -> None:
-    lock = rate_limits_module._ProcessAsyncLock()  # noqa: SLF001 - verify cleanup
-    entered = Event()
-    blocked = Event()
+def test_rate_limits_module_does_not_define_duplicate_process_async_lock() -> None:
+    assert not hasattr(rate_limits_module, "_ProcessAsyncLock")
+    assert not hasattr(rate_limits_module, "_PROCESS_RATE_LIMIT_LOCK")
 
-    async def hold() -> None:
-        async with lock:
-            entered.set()
-            await blocked.wait()
+
+async def test_store_rate_limiter_enforces_exact_concurrent_multi_bucket_counts(clock: FakeClock) -> None:
+    policies = {"concurrent": accounts_module.RateLimitPolicy(limit=5, window=timedelta(minutes=1))}
+    limiter = accounts_module.StoreRateLimiter(policies=policies, store=InterleavingStore(), clock=clock)
+    request = accounts_module.RateLimitAttempt(
+        operation="concurrent", client_key="client-a", subject_digest="subject-a"
+    )
+    decisions: list[accounts_module.RateLimitDecision] = []
+
+    async def acquire() -> None:
+        decisions.append(await limiter.acquire(request))
 
     async with create_task_group() as task_group:
-        task_group.start_soon(hold)
-        await entered.wait()
-        task_group.cancel_scope.cancel()
+        for _ in range(20):
+            task_group.start_soon(acquire)
 
-    assert not lock.is_locked()
-
-
-async def test_process_rate_limit_lock_cancels_promptly_while_waiting() -> None:
-    lock = rate_limits_module._ProcessAsyncLock()  # noqa: SLF001 - cancellation regression
-    await lock.acquire()
-    started = Event()
-    entered = Event()
-
-    async def wait_for_lock() -> None:
-        started.set()
-        async with lock:
-            entered.set()
-
-    with fail_after(1):
-        async with create_task_group() as task_group:
-            task_group.start_soon(wait_for_lock)
-            await started.wait()
-            task_group.cancel_scope.cancel()
-
-    assert not entered.is_set()
-    assert lock.is_locked()
-    lock.release()
-    assert not lock.is_locked()
-
-
-def test_process_rate_limit_lock_supports_separate_event_loop_threads() -> None:
-    lock = rate_limits_module._ProcessAsyncLock()  # noqa: SLF001 - cross-loop regression
-    first_entered = ThreadEvent()
-    second_started = ThreadEvent()
-    second_entered = ThreadEvent()
-    release_first = ThreadEvent()
-    failures: list[BaseException] = []
-
-    async def first() -> None:
-        async with lock:
-            first_entered.set()
-            await to_thread.run_sync(release_first.wait)
-
-    async def second() -> None:
-        second_started.set()
-        async with lock:
-            second_entered.set()
-
-    def run(target: Callable[[], Awaitable[None]]) -> None:
-        try:
-            anyio_run(target)
-        except BaseException as error:  # noqa: BLE001 - propagate thread failures through the parent test
-            failures.append(error)
-
-    first_thread = Thread(target=run, args=(first,), daemon=True)
-    second_thread = Thread(target=run, args=(second,), daemon=True)
-    try:
-        first_thread.start()
-        assert first_entered.wait(timeout=2)
-        second_thread.start()
-        assert second_started.wait(timeout=2)
-        assert not second_entered.is_set()
-    finally:
-        release_first.set()
-        first_thread.join(timeout=2)
-        second_thread.join(timeout=2)
-
-    assert not first_thread.is_alive()
-    assert not second_thread.is_alive()
-    assert not failures
-    assert second_entered.is_set()
-
-
-async def test_store_rate_limiter_serializes_each_multi_bucket_acquire(clock: FakeClock) -> None:
-    consumed: list[str] = []
-    limiter = ObservingLimiter(
-        policies={"concurrent": accounts_module.RateLimitPolicy(limit=5, window=timedelta(minutes=1))},
-        store=InterleavingStore(),
-        clock=clock,
-        consumed=consumed,
-    )
-    first = accounts_module.RateLimitAttempt(operation="concurrent", client_key="client-a", subject_digest="subject-a")
-    second = accounts_module.RateLimitAttempt(operation="concurrent", client_key="client-b", subject_digest="subject-b")
-
-    async with create_task_group() as task_group:
-        task_group.start_soon(limiter.acquire, first)
-        task_group.start_soon(limiter.acquire, second)
-
-    assert consumed in (
-        ["client-a", "subject-a", "client-b", "subject-b"],
-        ["client-b", "subject-b", "client-a", "subject-a"],
-    )
+    assert sum(decision.allowed for decision in decisions) == 5
 
 
 async def test_store_rate_limiter_budgets_password_verify_by_default(clock: FakeClock) -> None:
@@ -387,7 +416,7 @@ async def test_store_rate_limiter_fails_closed_on_an_unreadable_counter(clock: F
     limiter = accounts_module.StoreRateLimiter(store=store, clock=clock)
     request = accounts_module.RateLimitAttempt(operation="local.login", client_key="1.1.1.1")
     await limiter.acquire(request)
-    key = next(iter(store._store))  # noqa: SLF001 - assert the stored counter shape directly
+    key = next(iter(store._store))  # noqa: SLF001
     await store.set(key, b"not-a-number")
 
     with pytest.raises(RuntimeError, match="counter is unreadable"):
@@ -520,14 +549,20 @@ def _denyingrate_limit_guard(**kwargs: Any) -> Any:
 def test_password_login_service_validates_limiting_and_audit_ports(kwargs: dict[str, Any]) -> None:
     with pytest.raises(ImproperlyConfiguredException):
         accounts_module.PasswordLoginService(
-            accounts=LocalAccessStore(local_access_account()), hasher=PasswordHasher(), **kwargs
+            accounts=LocalAccessStore(local_access_account()),
+            credentials=InMemorySecurityBackend().credentials,
+            hasher=PasswordHasher(),
+            **kwargs,
         )
 
 
 async def test_password_login_is_limited_before_any_password_work() -> None:
     hasher = PasswordHasher()
     service = accounts_module.PasswordLoginService(
-        accounts=LocalAccessStore(local_access_account()), hasher=hasher, rate_limits=_denyingrate_limit_guard()
+        accounts=LocalAccessStore(local_access_account()),
+        credentials=InMemorySecurityBackend().credentials,
+        hasher=hasher,
+        rate_limits=_denyingrate_limit_guard(),
     )
 
     outcome = await service.authenticate("user@example.com", "secret", client_key="1.1.1.1", now=_JWT_NOW)
@@ -540,6 +575,7 @@ async def test_password_login_still_consumes_a_budget_for_an_unnormalizable_iden
     limiter = ScriptedLimiter(accounts_module.RateLimitDecision(allowed=True))
     service = accounts_module.PasswordLoginService(
         accounts=LocalAccessStore(local_access_account()),
+        credentials=InMemorySecurityBackend().credentials,
         hasher=PasswordHasher(),
         normalizer=cast("Any", _raising_normalizer),
         rate_limits=rate_limit_guard(limiter),
@@ -556,7 +592,10 @@ async def test_password_login_logs_unbuildable_decision_events_without_changing_
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     service = accounts_module.PasswordLoginService(
-        accounts=LocalAccessStore(None), hasher=PasswordHasher(), clock=cast("Any", lambda: None)
+        accounts=LocalAccessStore(None),
+        credentials=InMemorySecurityBackend().credentials,
+        hasher=PasswordHasher(),
+        clock=cast("Any", lambda: None),
     )
 
     outcome = await service.authenticate("missing@example.com", "secret", now=_JWT_NOW)
@@ -567,8 +606,23 @@ async def test_password_login_logs_unbuildable_decision_events_without_changing_
 
 async def test_password_login_emits_one_decision_event_per_outcome() -> None:
     sink = CollectingSink()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
+    backend.accounts.seed_account(
+        account_id="account-1", normalized_identifier="user@example.com", active=True, verified=True, security_epoch=3
+    )
+    await backend.credentials.create(
+        accounts_module.CredentialState(
+            credential_id="password",
+            account_id="account-1",
+            kind="password",
+            data={"password_hash": "current-hash"},
+            created_at=_JWT_NOW,
+        ),
+        event=accounts_module.SecurityEvent("seed-pw", _JWT_NOW, "seed", "created", "account-1"),
+    )
     service = accounts_module.PasswordLoginService(
-        accounts=LocalAccessStore(local_access_account()),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
         hasher=PasswordHasher(
             accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.VERIFIED)
         ),
@@ -576,7 +630,11 @@ async def test_password_login_emits_one_decision_event_per_outcome() -> None:
         event_ids=lambda: "event-1",
     )
     denied = accounts_module.PasswordLoginService(
-        accounts=LocalAccessStore(None), hasher=PasswordHasher(), events=sink, event_ids=lambda: "event-2"
+        accounts=LocalAccessStore(None),
+        credentials=InMemorySecurityBackend().credentials,
+        hasher=PasswordHasher(),
+        events=sink,
+        event_ids=lambda: "event-2",
     )
 
     await service.authenticate("user@example.com", "correct horse battery staple", now=_JWT_NOW)
@@ -586,9 +644,12 @@ async def test_password_login_emits_one_decision_event_per_outcome() -> None:
 
 
 async def test_registration_is_limited_before_hashing() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     hasher = PasswordHasher()
     service = accounts_module.RegistrationService(
-        accounts=LifecycleStore(),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        store=backend.store,
         hasher=hasher,
         tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
         registration=accounts_module.RegistrationPolicy.public(),
@@ -602,10 +663,10 @@ async def test_registration_is_limited_before_hashing() -> None:
 
 
 async def test_verification_resend_is_limited_and_reports_a_denial() -> None:
-    store = LifecycleStore()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     service = accounts_module.VerificationTokenService(
-        accounts=store,
-        store=store,
+        accounts=backend.accounts,
+        store=backend.store,
         tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
         rate_limits=_denyingrate_limit_guard(),
     )
@@ -615,10 +676,10 @@ async def test_verification_resend_is_limited_and_reports_a_denial() -> None:
 
 async def test_verification_resend_consumes_a_budget_for_an_unnormalizable_identifier() -> None:
     limiter = ScriptedLimiter(accounts_module.RateLimitDecision(allowed=True))
-    store = LifecycleStore()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     service = accounts_module.VerificationTokenService(
-        accounts=store,
-        store=store,
+        accounts=backend.accounts,
+        store=backend.store,
         tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
         normalizer=cast("Any", _raising_normalizer),
         rate_limits=rate_limit_guard(limiter),
@@ -629,31 +690,57 @@ async def test_verification_resend_consumes_a_budget_for_an_unnormalizable_ident
 
 
 @pytest.mark.parametrize("family", ["verification", "recovery"])
-async def test_uniform_durable_write_cost_for_present_and_absent_identifiers(family: str) -> None:
+async def test_uniform_store_cost_for_present_and_absent_identifiers(family: str) -> None:
     counts: dict[str, int] = {}
-    for name, account in (("present", lifecycle_account()), ("absent", None)):
-        store = LifecycleStore(account=account)
+    for name, present in (("present", True), ("absent", False)):
+        backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
+        if present:
+            backend.accounts.seed_account(
+                account_id="account-1", normalized_identifier="user@example.com", verified=family == "recovery"
+            )
+        seen = 0
+
+        class CountingStore(_MemorySecurityStore):
+            async def set_if_absent(self, key: str, value: bytes, *, expires_in: timedelta) -> bool:
+                nonlocal seen
+                seen += 1
+                if await self._inner.get(key) is not None:
+                    return False
+                await self._inner.set(key, value, expires_in=expires_in)
+                return True
+
+            async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+                nonlocal seen
+                seen += 1
+                return await super().get(key, renew_for=renew_for)
+
+        store = CountingStore()
         codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
         if family == "verification":
-            outcome = await accounts_module.VerificationTokenService(accounts=store, store=store, tokens=codec).resend(
-                "user@example.com", now=_JWT_NOW
-            )
+            outcome = await accounts_module.VerificationTokenService(
+                accounts=backend.accounts, store=store, tokens=codec, clock=lambda: _JWT_NOW
+            ).resend("user@example.com", now=_JWT_NOW)
         else:
             outcome = await accounts_module.RecoveryTokenService(
-                accounts=store, store=store, tokens=codec, hasher=PasswordHasher()
+                accounts=backend.accounts,
+                credentials=backend.credentials,
+                store=store,
+                tokens=codec,
+                hasher=PasswordHasher(),
+                clock=lambda: _JWT_NOW,
             ).request("user@example.com", now=_JWT_NOW)
         assert isinstance(outcome, accounts_module.LifecycleAccepted)
-        counts[name] = len(store.issues) + len(store.absent_probes)
+        counts[name] = seen
 
     assert counts["present"] == counts["absent"] == 1
 
 
 async def test_verification_consume_buckets_only_the_client_never_the_token() -> None:
     limiter = ScriptedLimiter(accounts_module.RateLimitDecision(allowed=False, retry_after=7))
-    store = LifecycleStore()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     service = accounts_module.VerificationTokenService(
-        accounts=store,
-        store=store,
+        accounts=backend.accounts,
+        store=backend.store,
         tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
         rate_limits=rate_limit_guard(limiter),
     )
@@ -661,7 +748,6 @@ async def test_verification_consume_buckets_only_the_client_never_the_token() ->
     outcome = await service.consume("vt_token.secret", client_key="1.1.1.1", now=_JWT_NOW)
 
     assert outcome == accounts_module.RateLimited(retry_after=7)
-    assert store.consumptions == []
     assert limiter.requests[0].operation == "local.verification.consume"
     assert limiter.requests[0].client_key == "1.1.1.1"
     assert limiter.requests[0].subject_digest is None
@@ -684,7 +770,7 @@ async def test_generated_verification_confirm_reports_denials_with_the_client_bu
     error = await _assert_http_exception(
         handler(
             None,
-            accounts_module.LocalToken(token="vt_token.secret"),  # noqa: S106 - deterministic fixture token
+            accounts_module.LocalToken(token="vt_token.secret"),  # noqa: S106
             cast("Any", SimpleNamespace()),
             services,
         ),
@@ -698,10 +784,15 @@ async def test_generated_verification_confirm_reports_denials_with_the_client_bu
 
 
 async def test_recovery_request_and_reset_are_limited() -> None:
-    store = LifecycleStore()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
     service = accounts_module.RecoveryTokenService(
-        accounts=store, store=store, tokens=codec, hasher=PasswordHasher(), rate_limits=_denyingrate_limit_guard()
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        store=backend.store,
+        tokens=codec,
+        hasher=PasswordHasher(),
+        rate_limits=_denyingrate_limit_guard(),
     )
 
     assert await service.request("user@example.com", now=_JWT_NOW) == accounts_module.RateLimited(retry_after=7)
@@ -711,10 +802,11 @@ async def test_recovery_request_and_reset_are_limited() -> None:
 
 async def test_recovery_request_consumes_a_budget_for_an_unnormalizable_identifier() -> None:
     limiter = ScriptedLimiter(accounts_module.RateLimitDecision(allowed=True))
-    store = LifecycleStore()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     service = accounts_module.RecoveryTokenService(
-        accounts=store,
-        store=store,
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        store=backend.store,
         tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
         hasher=PasswordHasher(),
         normalizer=cast("Any", _raising_normalizer),
@@ -727,10 +819,11 @@ async def test_recovery_request_consumes_a_budget_for_an_unnormalizable_identifi
 
 async def test_recovery_reset_buckets_only_the_client_never_the_token() -> None:
     limiter = ScriptedLimiter(accounts_module.RateLimitDecision(allowed=True))
-    store = LifecycleStore()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     service = accounts_module.RecoveryTokenService(
-        accounts=store,
-        store=store,
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        store=backend.store,
         tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
         hasher=PasswordHasher(),
         rate_limits=rate_limit_guard(limiter),
@@ -744,8 +837,21 @@ async def test_recovery_reset_buckets_only_the_client_never_the_token() -> None:
 
 async def test_password_login_emits_an_attempt_event_for_a_known_account_with_a_wrong_password() -> None:
     sink = CollectingSink()
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
+    backend.accounts.seed_account(local_access_account())
+    await backend.credentials.create(
+        accounts_module.CredentialState(
+            credential_id="password",
+            account_id="account-1",
+            kind="password",
+            data={"password_hash": "current-hash"},
+            created_at=_JWT_NOW,
+        ),
+        event=accounts_module.SecurityEvent("seed-pw", _JWT_NOW, "seed", "created", "account-1"),
+    )
     service = accounts_module.PasswordLoginService(
-        accounts=LocalAccessStore(local_access_account()),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
         hasher=PasswordHasher(
             accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.INVALID)
         ),
@@ -753,7 +859,7 @@ async def test_password_login_emits_an_attempt_event_for_a_known_account_with_a_
         event_ids=lambda: "event-1",
     )
 
-    outcome = await service.authenticate("user@example.com", "wrong", now=_JWT_NOW)
+    outcome = await service.authenticate("person@example.com", "wrong", now=_JWT_NOW)
 
     assert isinstance(outcome, InvalidCredentials)
     assert [(event.outcome, event.account_id) for event in sink.events] == [("attempted", "account-1")]
@@ -761,12 +867,13 @@ async def test_password_login_emits_an_attempt_event_for_a_known_account_with_a_
 
 @pytest.mark.parametrize(("active", "verified"), [(False, True), (True, False)])
 async def test_password_login_rejects_inactive_or_unverified_accounts_after_password_verification(
-    active: bool,  # noqa: FBT001 - account state matrix
-    verified: bool,  # noqa: FBT001 - account state matrix
+    active: bool,  # noqa: FBT001
+    verified: bool,  # noqa: FBT001
 ) -> None:
     account = local_access_account(active=active, verified=verified)
     service = accounts_module.PasswordLoginService(
         accounts=LocalAccessStore(account),
+        credentials=InMemorySecurityBackend().credentials,
         hasher=PasswordHasher(
             accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.VERIFIED)
         ),
@@ -776,12 +883,16 @@ async def test_password_login_rejects_inactive_or_unverified_accounts_after_pass
 
 async def test_password_login_maps_lookup_failures_and_mismatched_proofs_to_sanitized_outcomes() -> None:
     failing = accounts_module.PasswordLoginService(
-        accounts=LocalAccessStore(local_access_account(), fail_lookup=True), hasher=PasswordHasher()
+        accounts=LocalAccessStore(local_access_account(), fail_lookup=True),
+        credentials=InMemorySecurityBackend().credentials,
+        hasher=PasswordHasher(),
     )
     assert isinstance(await failing.authenticate("user@example.com", "secret", now=_JWT_NOW), VerificationUnavailable)
 
     account = local_access_account()
-    service = accounts_module.PasswordLoginService(accounts=LocalAccessStore(account), hasher=PasswordHasher())
+    service = accounts_module.PasswordLoginService(
+        accounts=LocalAccessStore(account), credentials=InMemorySecurityBackend().credentials, hasher=PasswordHasher()
+    )
     object.__setattr__(
         service,
         "_reauthentication",

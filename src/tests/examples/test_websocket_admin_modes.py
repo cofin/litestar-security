@@ -22,7 +22,7 @@ def test_websocket_mode_accepts_exact_origin_session_and_rejects_url_bearer(monk
     csrf = app.csrf_config
     assert csrf is not None
     assert isinstance(csrf, CSRFConfig)
-    password = "example password 123"  # noqa: S105 - local example credential
+    password = "example password 123"  # noqa: S105
 
     with TestClient(app) as client:
         assert client.get("/csrf").status_code == 200

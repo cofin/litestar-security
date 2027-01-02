@@ -22,6 +22,8 @@ from litestar_security.authentication import (
     all_of,
     any_of,
     at_least,
+    cookie_mechanism,
+    header_mechanism,
     mechanism,
     optional,
     public,
@@ -453,3 +455,332 @@ def test_registry_allows_disjoint_and_catch_all_opaque_slots_with_api_key_bearer
     assert compiled_bearer_slot.extract(
         type("Connection", (), {"scope": {"headers": [(b"authorization", b"Bearer opaque.token")]}})()
     ) == PresentedCredential("opaque.token")
+
+
+class _SelfExtractingAuthenticator:
+    def __init__(self, name: str, slot: str, *, participates_by_default: bool = True) -> None:
+        self.name = name
+        self.slot = slot
+        self.participates_by_default = participates_by_default
+
+    def extract(self, _connection: Any) -> PresentedCredential[str]:
+        return PresentedCredential("test-token-placeholder")
+
+    async def authenticate(self, _credential: str, _connection: Any) -> NoCredentials:
+        return NoCredentials()
+
+
+class _AsyncVerifierObject:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def __call__(self, credential: str, _connection: Any) -> Authenticated[str]:
+        self.calls.append(credential)
+        return Authenticated(
+            claims=credential,
+            evidence=AuthenticationEvidence(mechanism="custom", slot="header.x-api-key", authenticated_at=_JWT_NOW),
+        )
+
+
+async def _verify_placeholder(credential: str, _connection: Any) -> Authenticated[str]:
+    return Authenticated(
+        claims=credential, evidence=AuthenticationEvidence(mechanism="custom", slot="custom", authenticated_at=_JWT_NOW)
+    )
+
+
+def _fake_connection(*, headers: list[tuple[bytes, bytes]] | None = None, cookies: dict[str, str] | None = None) -> Any:
+    return type("Connection", (), {"scope": {"headers": headers or []}, "cookies": cookies or {}})()
+
+
+def test_registry_autoregisters_matching_and_mismatched_self_extracting_mechanisms() -> None:
+    matching = _SelfExtractingAuthenticator("custom", "custom")
+    mismatched = _SelfExtractingAuthenticator("local_session", "cookie.session")
+    padded = _SelfExtractingAuthenticator(" padded ", "padded")
+
+    registry = AuthenticationRegistry(
+        mechanisms=(
+            AuthenticationMechanism(authenticator=matching, resolver=_Resolver()),
+            AuthenticationMechanism(authenticator=mismatched, resolver=_Resolver()),
+            AuthenticationMechanism(authenticator=padded, resolver=_Resolver()),
+        )
+    )
+
+    assert registry.slot_names == ("custom", "cookie.session", "padded")
+    assert registry.get_slot("custom") is matching
+    assert registry.get_slot("custom").name == "custom"
+    assert registry.get_slot("cookie.session") is not mismatched
+    assert registry.get_slot("cookie.session").name == "cookie.session"
+    assert registry.get_slot("cookie.session").extract(_fake_connection()) == PresentedCredential(
+        "test-token-placeholder"
+    )
+    assert registry.get_slot("padded").name == "padded"
+
+
+def test_registry_deduplicates_explicit_slot_and_preserves_ownership_errors() -> None:
+    explicit_slot = _Slot("cookie.session")
+    cookie_mech = cookie_mechanism("session", cookie_name="session", verify=_verify_placeholder, resolver=_Resolver())
+
+    registry = AuthenticationRegistry(slots=(explicit_slot,), mechanisms=(cookie_mech,))
+
+    assert registry.get_slot("cookie.session") is explicit_slot
+    assert registry.slot_names == ("cookie.session",)
+
+    second_cookie_mech = cookie_mechanism(
+        "session-backup", cookie_name="session", verify=_verify_placeholder, resolver=_Resolver()
+    )
+    with pytest.raises(ImproperlyConfiguredException, match=r"Duplicate owner for credential slot: cookie\.session"):
+        AuthenticationRegistry(mechanisms=(cookie_mech, second_cookie_mech))
+
+    non_callable_extractor = _Authenticator("broken", "broken-slot")
+    non_callable_extractor.extract = "not-callable"  # type: ignore[attr-defined]
+    with pytest.raises(ImproperlyConfiguredException, match="undefined credential slot broken-slot"):
+        AuthenticationRegistry(
+            mechanisms=(AuthenticationMechanism(authenticator=non_callable_extractor, resolver=_Resolver()),)
+        )
+
+
+@pytest.mark.parametrize(
+    ("prefix", "headers", "expected"),
+    [
+        ("", [], NoCredentials()),
+        ("", [(b"x-api-key", b"test-token-placeholder"), (b"X-API-Key", b"second")], InvalidCredentials()),
+        ("", [(b"x-api-key", b"x" * 17)], InvalidCredentials()),
+        ("", [(b"x-api-key", b"\xff")], InvalidCredentials()),
+        ("", [(b"x-api-key", b"bad\x00token")], InvalidCredentials()),
+        ("", [(b"x-api-key", b"bad\x7ftoken")], InvalidCredentials()),
+        ("", [(b"x-api-key", b"   ")], InvalidCredentials()),
+        ("Token ", [(b"x-api-key", b"Bearer tok")], NoCredentials()),
+        ("Token ", [(b"x-api-key", b"Token   ")], InvalidCredentials()),
+        ("", [(b"X-API-Key", b"  test-token  ")], PresentedCredential("test-token")),
+        ("Token ", [(b"x-api-key", b"Token abc123")], PresentedCredential("abc123")),
+    ],
+)
+def test_header_mechanism_extraction_matrix(prefix: str, headers: list[tuple[bytes, bytes]], expected: object) -> None:
+    mech = header_mechanism(
+        "api-key",
+        header_name="X-API-Key",
+        verify=_verify_placeholder,
+        resolver=_Resolver(),
+        prefix=prefix,
+        maximum_bytes=16,
+    )
+    registry = AuthenticationRegistry(mechanisms=(mech,))
+    slot = registry.get_slot("header.x-api-key")
+
+    assert slot.name == "header.x-api-key"
+    assert slot.extract(_fake_connection(headers=headers)) == expected
+
+
+async def test_header_mechanism_defaults_overrides_and_authenticate_delegation() -> None:
+    verifier = _AsyncVerifierObject()
+    default_mech = header_mechanism("api-key", header_name="X-API-Key", verify=verifier, resolver=_Resolver())
+    custom_scheme = SecurityScheme(type="http", scheme="bearer")
+    override_mech = header_mechanism(
+        "api-key-alt",
+        header_name="X-Alt-Key",
+        verify=_verify_placeholder,
+        resolver=_Resolver(),
+        scheme_name="CustomAlt",
+        security_scheme=custom_scheme,
+        participates_by_default=False,
+    )
+
+    assert default_mech.header_credential is True
+    assert default_mech.session_capable is False
+    assert default_mech.scheme_name == "api-key"
+    assert default_mech.security_scheme == SecurityScheme(type="apiKey", name="X-API-Key", security_scheme_in="header")
+    assert override_mech.scheme_name == "CustomAlt"
+    assert override_mech.security_scheme is custom_scheme
+    assert override_mech.authenticator.participates_by_default is False
+
+    outcome = await default_mech.authenticator.authenticate("test-token-placeholder", _fake_connection())
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims == "test-token-placeholder"
+    assert verifier.calls == ["test-token-placeholder"]
+
+
+@pytest.mark.parametrize(
+    ("cookies", "expected"),
+    [
+        ({}, NoCredentials()),
+        ({"session_id": ""}, InvalidCredentials()),
+        ({"session_id": "x" * 9}, InvalidCredentials()),
+        ({"session_id": "\u00e9" * 5}, InvalidCredentials()),
+        ({"session_id": "bad\x00value"}, InvalidCredentials()),
+        ({"session_id": "bad\x7fvalue"}, InvalidCredentials()),
+        ({"session_id": "tok123"}, PresentedCredential("tok123")),
+    ],
+)
+def test_cookie_mechanism_extraction_matrix(cookies: dict[str, str], expected: object) -> None:
+    mech = cookie_mechanism(
+        "session", cookie_name="session_id", verify=_verify_placeholder, resolver=_Resolver(), maximum_bytes=8
+    )
+    registry = AuthenticationRegistry(mechanisms=(mech,))
+    slot = registry.get_slot("cookie.session_id")
+
+    assert slot.name == "cookie.session_id"
+    assert slot.extract(_fake_connection(cookies=cookies)) == expected
+
+
+async def test_cookie_mechanism_defaults_overrides_and_authenticate_delegation() -> None:
+    default_mech = cookie_mechanism(
+        "session", cookie_name="session_id", verify=_verify_placeholder, resolver=_Resolver()
+    )
+    custom_scheme = SecurityScheme(type="apiKey", name="custom_sid", security_scheme_in="cookie")
+    override_mech = cookie_mechanism(
+        "session-alt",
+        cookie_name="alt_sid",
+        verify=_verify_placeholder,
+        resolver=_Resolver(),
+        scheme_name="CustomCookie",
+        security_scheme=custom_scheme,
+        participates_by_default=False,
+    )
+
+    assert default_mech.session_capable is True
+    assert default_mech.header_credential is False
+    assert default_mech.scheme_name == "session"
+    assert default_mech.security_scheme == SecurityScheme(type="apiKey", name="session_id", security_scheme_in="cookie")
+    assert override_mech.scheme_name == "CustomCookie"
+    assert override_mech.security_scheme is custom_scheme
+    assert override_mech.authenticator.participates_by_default is False
+
+    outcome = await default_mech.authenticator.authenticate("test-token-placeholder", _fake_connection())
+    assert isinstance(outcome, Authenticated)
+    assert outcome.claims == "test-token-placeholder"
+
+
+@pytest.mark.parametrize(
+    ("factory", "match"),
+    [
+        (
+            lambda: header_mechanism(" ", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver()),
+            "mechanism name",
+        ),
+        (
+            lambda: header_mechanism("api", header_name=" ", verify=_verify_placeholder, resolver=_Resolver()),
+            "Header name",
+        ),
+        (
+            lambda: header_mechanism("api", header_name="X Bad", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: header_mechanism("api", header_name="X:Key", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: header_mechanism("api", header_name="X-\u00e9", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: header_mechanism("api", header_name="X-\x00Key", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), prefix="bad\n"
+            ),
+            "prefix",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), prefix="\u00e9"
+            ),
+            "prefix",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), prefix=cast("str", 123)
+            ),
+            "prefix",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=cast("Any", lambda _c, _conn: NoCredentials()), resolver=_Resolver()
+            ),
+            "async callable",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=cast("Any", "not-callable"), resolver=_Resolver()
+            ),
+            "async callable",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=cast("Any", object())
+            ),
+            "resolve",
+        ),
+        (
+            lambda: header_mechanism(
+                "api",
+                header_name="X-Key",
+                verify=_verify_placeholder,
+                resolver=_Resolver(),
+                participates_by_default=cast("bool", 1),
+            ),
+            "boolean",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), maximum_bytes=0
+            ),
+            "maximum_bytes",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), maximum_bytes=65_537
+            ),
+            "maximum_bytes",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), maximum_bytes=True
+            ),
+            "maximum_bytes",
+        ),
+        (
+            lambda: header_mechanism(
+                "api", header_name="X-Key", verify=_verify_placeholder, resolver=_Resolver(), scheme_name=" "
+            ),
+            "OpenAPI security scheme name",
+        ),
+        (
+            lambda: cookie_mechanism(" ", cookie_name="sid", verify=_verify_placeholder, resolver=_Resolver()),
+            "mechanism name",
+        ),
+        (
+            lambda: cookie_mechanism("sid", cookie_name=" ", verify=_verify_placeholder, resolver=_Resolver()),
+            "Cookie name",
+        ),
+        (
+            lambda: cookie_mechanism("sid", cookie_name="bad;sid", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: cookie_mechanism("sid", cookie_name="bad=sid", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: cookie_mechanism("sid", cookie_name="bad sid", verify=_verify_placeholder, resolver=_Resolver()),
+            "valid ASCII",
+        ),
+        (
+            lambda: cookie_mechanism(
+                "sid", cookie_name="sid", verify=cast("Any", lambda _c, _conn: NoCredentials()), resolver=_Resolver()
+            ),
+            "async callable",
+        ),
+        (
+            lambda: cookie_mechanism(
+                "sid", cookie_name="sid", verify=_verify_placeholder, resolver=_Resolver(), maximum_bytes=0
+            ),
+            "maximum_bytes",
+        ),
+    ],
+)
+def test_mechanism_helpers_reject_invalid_configuration(factory: Callable[[], object], match: str) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match=match):
+        factory()

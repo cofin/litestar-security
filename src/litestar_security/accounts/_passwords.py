@@ -6,7 +6,6 @@ from hmac import compare_digest
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
-from anyio import to_thread
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security.accounts._records import (
@@ -14,22 +13,14 @@ from litestar_security.accounts._records import (
     PasswordVerificationStatus,
     normalize_identifier,
 )
-from litestar_security.typing import (
-    Argon2Error,
-    Argon2Type,
-    InvalidHashError,
-    VerificationError,
-    VerifyMismatchError,
-    ensure_argon2,
-    extract_parameters,
-)
-from litestar_security.typing import Argon2PasswordHasherEngine as _Argon2Engine
-from litestar_security.workers import WorkerLimits
+from litestar_security.typing import ensure_argon2
+from litestar_security.workers import WorkerLimits, run_in_worker
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from litestar_security.typing import Argon2Parameters
+    from argon2 import Parameters as Argon2Parameters
+    from argon2 import PasswordHasher as _Argon2Engine
 
 __all__ = (
     "Argon2PasswordHasher",
@@ -251,7 +242,7 @@ class Argon2PasswordHasher:
         )
 
     @classmethod
-    async def create(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    async def create(
         cls,
         *,
         memory_cost: int = 19_456,
@@ -290,7 +281,7 @@ class Argon2PasswordHasher:
         )
         try:
             dummy_hash = await cls._run_worker(partial(engine.hash, _DUMMY_PASSWORD), workers)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             raise PasswordHashingUnavailableError from None
         return cls(
             memory_cost=memory_cost,
@@ -346,10 +337,12 @@ class Argon2PasswordHasher:
     async def _hash_bytes(self, password: bytes) -> str:
         try:
             return await self._run_worker(partial(self._engine.hash, password), self.worker_limits)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             raise PasswordHashingUnavailableError from None
 
     async def _match_candidate(self, candidate_hash: str, password: bytes) -> bool | PasswordVerificationOutcome:
+        from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError  # noqa: PLC0415
+
         try:
             return await self._verify_once(candidate_hash, password)
         except VerifyMismatchError:
@@ -359,18 +352,20 @@ class Argon2PasswordHasher:
                 raise PasswordHashingUnavailableError from None
             await self._verify_dummy(password)
             return PasswordVerificationOutcome(PasswordVerificationStatus.MALFORMED)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             raise PasswordHashingUnavailableError from None
 
     async def _verify_once(self, encoded_hash: str, password: bytes) -> bool:
         return await self._run_worker(partial(self._engine.verify, encoded_hash, password), self.worker_limits)
 
     async def _verify_dummy(self, password: bytes) -> None:
+        from argon2.exceptions import VerifyMismatchError  # noqa: PLC0415
+
         try:
             await self._verify_once(self.dummy_hash, password)
         except VerifyMismatchError:
             pass
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             raise PasswordHashingUnavailableError from None
 
     @staticmethod
@@ -400,13 +395,13 @@ class Argon2PasswordHasher:
     @staticmethod
     async def _run_worker(operation: "Callable[[], UserT]", workers: WorkerLimits) -> UserT:
         started = perf_counter()
-        result = await to_thread.run_sync(operation, abandon_on_cancel=False, limiter=workers.crypto_limiter)
+        result = await run_in_worker(operation, limiter=workers.crypto_limiter, abandon_on_cancel=False)
         if perf_counter() - started > workers.timeout:
             raise TimeoutError
         return result
 
     @staticmethod
-    def _validate_argon2_configuration(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    def _validate_argon2_configuration(
         *, memory_cost: int, time_cost: int, parallelism: int, salt_len: int, hash_len: int, worker_limits: WorkerLimits
     ) -> None:
         values = (
@@ -430,8 +425,12 @@ class Argon2PasswordHasher:
     def _build_engine(
         *, memory_cost: int, time_cost: int, parallelism: int, salt_len: int, hash_len: int
     ) -> "_Argon2Engine":
+        from argon2 import PasswordHasher  # noqa: PLC0415
+        from argon2.exceptions import Argon2Error  # noqa: PLC0415
+        from argon2.low_level import Type as Argon2Type  # noqa: PLC0415
+
         try:
-            return _Argon2Engine(
+            return PasswordHasher(
                 memory_cost=memory_cost,
                 time_cost=time_cost,
                 parallelism=parallelism,
@@ -445,6 +444,10 @@ class Argon2PasswordHasher:
 
     @staticmethod
     def _safe_argon2_parameters(encoded_hash: object, worker_limits: WorkerLimits) -> "Argon2Parameters | None":
+        from argon2 import extract_parameters  # noqa: PLC0415
+        from argon2.exceptions import InvalidHashError  # noqa: PLC0415
+        from argon2.low_level import Type as Argon2Type  # noqa: PLC0415
+
         if not isinstance(encoded_hash, str):
             return None
         try:

@@ -1,13 +1,9 @@
 """Opaque API-key value objects, codec, and application-owned store ports."""
 
-from base64 import urlsafe_b64decode
-from binascii import Error as BinasciiError
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 from hmac import compare_digest
-from hmac import new as hmac_new
 from inspect import iscoroutinefunction
 from secrets import token_bytes
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast, runtime_checkable
@@ -15,7 +11,8 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, cast, runtime_checkable
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security._internal import aware_utc as _aware_utc
-from litestar_security._internal import encode_base64url, exact_str, strict_trimmed_text
+from litestar_security._internal import exact_str, strict_trimmed_text
+from litestar_security._tokens import OpaqueTokenCodec, OpaqueTokenGenerationError, decode_base64url_fixed
 from litestar_security.context import CredentialRestrictions
 
 if TYPE_CHECKING:
@@ -49,7 +46,7 @@ _MAXIMUM_PREFIX_CHARACTERS = 32
 _MAXIMUM_USAGE_BUFFER_CAPACITY = 1_000_000
 _API_KEY_STORE_METHODS = ("get", "create", "rotate", "revoke")
 _DOMAIN = b"litestar-security:api-key:v1\x00"
-_BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+_KEY_SEP = "_"
 _PREFIX_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 
 
@@ -85,7 +82,7 @@ class APIKeyState:
             and (expires_at is None or overlap_until <= expires_at)
         )
         if (
-            _decode_segment(self.key_id, expected_bytes=_KEY_ID_BYTES, expected_characters=_KEY_ID_CHARACTERS) is None
+            decode_base64url_fixed(self.key_id, expected_bytes=_KEY_ID_BYTES) is None
             or not strict_trimmed_text(self.subject_id)
             or self.digest.__class__ is not bytes
             or len(self.digest) != _DIGEST_BYTES
@@ -117,22 +114,6 @@ class APIKeyState:
             return True
         return self.overlap_until is not None and current <= self.overlap_until
 
-    def as_dict(self) -> dict[str, object]:
-        """Return a secret-redacted representation for explicit serialization.
-
-        Returns:
-            A dictionary containing public metadata and a redacted digest.
-        """
-        return {
-            "key_id": self.key_id,
-            "subject_id": self.subject_id,
-            "digest": "<redacted>",
-            "restrictions": self.restrictions,
-            "expires_at": self.expires_at,
-            "revoked_at": self.revoked_at,
-            "overlap_until": self.overlap_until,
-        }
-
     @staticmethod
     def _optional_utc(value: datetime | None) -> datetime | None:
         return None if value is None else aware_utc(value)
@@ -152,8 +133,8 @@ class IssuedAPIKey:
             parts is None
             or not _valid_prefix(parts[0])
             or parts[1] != self.key_id
-            or _decode_segment(parts[1], expected_bytes=_KEY_ID_BYTES, expected_characters=_KEY_ID_CHARACTERS) is None
-            or _decode_segment(parts[2], expected_bytes=_SECRET_BYTES, expected_characters=_SECRET_CHARACTERS) is None
+            or decode_base64url_fixed(parts[1], expected_bytes=_KEY_ID_BYTES) is None
+            or decode_base64url_fixed(parts[2], expected_bytes=_SECRET_BYTES) is None
         ):
             message = "Issued API key is not canonical"
             raise ValueError(message)
@@ -163,14 +144,6 @@ class IssuedAPIKey:
         return f"IssuedAPIKey(key_id={self.key_id!r}, value='<redacted>')"
 
     __str__ = __repr__
-
-    def as_dict(self) -> dict[str, str]:
-        """Return a secret-redacted representation for explicit serialization.
-
-        Returns:
-            A dictionary containing the lookup ID and a redaction marker.
-        """
-        return {"key_id": self.key_id, "value": "<redacted>"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +156,7 @@ class APIKeyProof:
     def __post_init__(self) -> None:
         """Validate the exact storage-facing proof shape."""
         if (
-            _decode_segment(self.key_id, expected_bytes=_KEY_ID_BYTES, expected_characters=_KEY_ID_CHARACTERS) is None
+            decode_base64url_fixed(self.key_id, expected_bytes=_KEY_ID_BYTES) is None
             or self.digest.__class__ is not bytes
             or len(self.digest) != _DIGEST_BYTES
         ):
@@ -377,21 +350,6 @@ class APIKeyConfig:
         ):
             raise ImproperlyConfiguredException(detail="API-key configuration is invalid")
 
-    def as_dict(self) -> dict[str, object]:
-        """Return a secret-redacted representation for explicit serialization.
-
-        Returns:
-            Public configuration values with the pepper redacted.
-        """
-        return {
-            "pepper": "<redacted>",
-            "usage_write_interval": self.usage_write_interval,
-            "usage_buffer_capacity": self.usage_buffer_capacity,
-            "prefix": self.prefix,
-            "header_name": self.header_name,
-            "accept_authorization_bearer": self.accept_authorization_bearer,
-        }
-
     def build(
         self,
         resolver: "IdentityResolver[APIKeyClaims, UserT] | None" = None,
@@ -413,7 +371,7 @@ class APIKeyConfig:
         Returns:
             The slot, authentication mechanism, and lifecycle service.
         """
-        from litestar_security.providers.api_key._runtime import build_api_key_runtime  # noqa: PLC0415 - breaks config/runtime cycle
+        from litestar_security.providers.api_key._runtime import build_api_key_runtime  # noqa: PLC0415
 
         if not callable(clock) or not callable(entropy) or participates_by_default.__class__ is not bool:
             raise ImproperlyConfiguredException(detail="API-key runtime configuration is invalid")
@@ -460,33 +418,38 @@ class APIKeyCodec:
         pepper: Secret mixed into every stored digest; at least 32 bytes.
         prefix: Version-carrying key prefix accepted and issued by this codec.
         entropy: Source of key-id and secret bytes.
-        comparator: Digest equality used by :meth:`matches`. A supplied
-            comparator **must** compare in constant time over equal-length
-            digests, as the default :func:`hmac.compare_digest` does; a
-            variable-time comparator reintroduces a timing side channel on the
-            stored digest. This contract is documented rather than
-            runtime-enforceable, so construction only verifies callability.
     """
 
     pepper: bytes = field(repr=False, metadata={"sensitive": True})
     prefix: str = "lsk"
     entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
-    comparator: Callable[[bytes, bytes], bool] = field(default=compare_digest, repr=False, compare=False)
+    _codec: OpaqueTokenCodec = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Require a strong pepper, safe prefix, entropy, and comparator.
-
-        Callability is the only property of the comparator that can be checked
-        here; its constant-time contract rests with the implementer.
-        """
+        """Require a strong pepper, safe prefix, and callable entropy source."""
         if (
             self.pepper.__class__ is not bytes
             or len(self.pepper) < _MINIMUM_PEPPER_BYTES
             or not _valid_prefix(self.prefix)
             or not callable(self.entropy)
-            or not callable(self.comparator)
         ):
             raise ImproperlyConfiguredException(detail="API-key codec configuration is invalid")
+        object.__setattr__(
+            self,
+            "_codec",
+            OpaqueTokenCodec(
+                prefix=self.prefix,
+                domain=_DOMAIN,
+                pepper=self.pepper,
+                id_bytes=_KEY_ID_BYTES,
+                secret_bytes=_SECRET_BYTES,
+                id_separator=_KEY_SEP,
+                secret_separator=_KEY_SEP,
+                include_prefix_in_id=False,
+                digest_secret_as_bytes=False,
+                entropy=self.entropy,
+            ),
+        )
 
     def issue(
         self, *, subject_id: str, restrictions: CredentialRestrictions | None = None, expires_at: datetime | None = None
@@ -506,14 +469,15 @@ class APIKeyCodec:
                 invalid value.
             ValueError: If record metadata is invalid.
         """
-        key_id = encode_base64url(self._entropy(_KEY_ID_BYTES))
-        secret = encode_base64url(self._entropy(_SECRET_BYTES))
-        value = f"{self.prefix}_{key_id}_{secret}"
-        issued = IssuedAPIKey(key_id=key_id, value=value)
+        try:
+            token = self._codec.issue()
+        except OpaqueTokenGenerationError:
+            raise APIKeyGenerationError from None
+        issued = IssuedAPIKey(key_id=token.token_id, value=token.value)
         record = APIKeyState(
-            key_id=key_id,
+            key_id=token.token_id,
             subject_id=subject_id,
-            digest=self._digest(self.pepper, key_id, secret),
+            digest=token.digest,
             restrictions=restrictions if restrictions is not None else CredentialRestrictions(),
             expires_at=expires_at,
         )
@@ -528,26 +492,13 @@ class APIKeyCodec:
         Returns:
             A digest-only proof, or ``None`` when parsing fails.
         """
-        if not exact_str(value):
+        parsed = self._codec.parse(value)
+        if parsed is None:
             return None
-        parts = _parse_key_value(value)
-        if parts is None:
-            return None
-        prefix, key_id, secret = parts
-        if (
-            prefix != self.prefix
-            or _decode_segment(key_id, expected_bytes=_KEY_ID_BYTES, expected_characters=_KEY_ID_CHARACTERS) is None
-            or _decode_segment(secret, expected_bytes=_SECRET_BYTES, expected_characters=_SECRET_CHARACTERS) is None
-        ):
-            return None
-        return APIKeyProof(key_id=key_id, digest=self._digest(self.pepper, key_id, secret))
+        return APIKeyProof(key_id=parsed.token_id, digest=parsed.digest)
 
     def matches(self, proof: APIKeyProof, record: APIKeyState) -> bool:
-        """Compare one computed digest with a record through the configured comparator.
-
-        The comparator receives two equal-length digests and must compare them
-        in constant time; see :class:`APIKeyCodec` for the contract an override
-        honors.
+        """Compare one computed digest with a record in constant time.
 
         Args:
             proof: The storage-safe proof derived from a presented key.
@@ -556,20 +507,7 @@ class APIKeyCodec:
         Returns:
             ``True`` only when both public lookup and digest match.
         """
-        return proof.key_id == record.key_id and self.comparator(proof.digest, record.digest)
-
-    def _entropy(self, length: int) -> bytes:
-        try:
-            value = self.entropy(length)
-        except Exception:  # noqa: BLE001 - application entropy may raise anything; fail closed
-            raise APIKeyGenerationError from None
-        if value.__class__ is not bytes or len(value) != length:
-            raise APIKeyGenerationError
-        return value
-
-    @staticmethod
-    def _digest(pepper: bytes, key_id: str, secret: str) -> bytes:
-        return hmac_new(pepper, _DOMAIN + key_id.encode("ascii") + b"\x00" + secret.encode("ascii"), sha256).digest()
+        return proof.key_id == record.key_id and compare_digest(proof.digest, record.digest)
 
 
 def aware_utc(value: datetime) -> datetime:
@@ -596,18 +534,3 @@ def _valid_prefix(value: object) -> bool:
         and 1 <= len(value) <= _MAXIMUM_PREFIX_CHARACTERS
         and all(character in _PREFIX_ALPHABET for character in value)
     )
-
-
-def _decode_segment(value: object, *, expected_bytes: int, expected_characters: int) -> bytes | None:
-    if (
-        not exact_str(value)
-        or len(value) != expected_characters
-        or any(character not in _BASE64URL_ALPHABET for character in value)
-    ):
-        return None
-    try:
-        encoded = value.encode("ascii")
-        decoded = urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
-    except (BinasciiError, UnicodeError, ValueError):  # pragma: no cover - strict alphabet guards decoding
-        return None
-    return decoded if len(decoded) == expected_bytes and encode_base64url(decoded) == value else None

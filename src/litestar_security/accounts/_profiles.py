@@ -10,22 +10,24 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 from litestar import Router
 from litestar.connection import ASGIConnection
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
+from litestar_security._crypto import SecretKeyRing
 from litestar_security._docs import LOCAL_TAG_KEYS, RouteDocs, resolve_tags
+from litestar_security._store import _SecurityStore, coerce_store, resolve_security_store
+from litestar_security._validation import normalize_route_prefix
 from litestar_security.accounts._access_tokens import (
     DEFAULT_ACCESS_TOKEN_LIFETIME,
     DEFAULT_LOCAL_CLIENT_ID,
-    AccessTokenRevocationStore,
     LocalAccessTokenIssuer,
     LocalAccessVerifier,
     LocalBearerIdentityResolver,
     validate_access_token_lifetime,
 )
-from litestar_security.accounts._auth_service import LocalAuthService, trusted_client_key
-from litestar_security.accounts._internal import ASCII_CONTROL_LIMIT
+from litestar_security.accounts._auth_service import LocalAuthService, LoginHook, RegisterHook, trusted_client_key
 from litestar_security.accounts._login import PasswordLoginService, PasswordReauthenticationService
 from litestar_security.accounts._mfa import MFAService
-from litestar_security.accounts._mfa_login import MFALoginChallengeStore, MFALoginService
+from litestar_security.accounts._mfa_login import MFALoginService
 from litestar_security.accounts._passwords import Argon2PasswordHasher, PasswordHasher, PasswordPolicy
 from litestar_security.accounts._purpose_tokens import PurposeTokenCodec
 from litestar_security.accounts._rate_limits import RateLimiter, RateLimitGuard, StoreRateLimiter
@@ -37,28 +39,18 @@ from litestar_security.accounts._records import (
     SecurityEventSink,
 )
 from litestar_security.accounts._recovery import PasswordChangeService, RecoveryTokenService
-from litestar_security.accounts._refresh import RefreshTokenFamilyStore, RefreshTokenService
+from litestar_security.accounts._refresh import RefreshStore, RefreshTokenService
 from litestar_security.accounts._refresh_tokens import RefreshTokenCodec
 from litestar_security.accounts._registration import RegistrationService, VerificationTokenService
-from litestar_security.accounts._sessions import (
-    NativeSessionAuth,
-    NativeSessionStore,
-    SessionBindingConfig,
-    SessionRegistry,
-    UserAuthSessionResolver,
-)
+from litestar_security.accounts._sessions import NativeSessionAuth, SessionBindingConfig, SessionStore
 from litestar_security.accounts._stores import (
-    AccountLookup,
-    LocalAccountCapabilities,
-    LoginMethodStore,
-    PasswordCredentialStore,
-    RecoveryTokenStore,
+    AccountStore,
+    CredentialStore,
+    InvitationStore,
+    NotifyCallback,
     RegistrationPolicy,
-    RegistrationStore,
-    SecurityEpochStore,
-    VerificationTokenStore,
+    is_async_callback,
 )
-from litestar_security.accounts.controllers import build_local_auth_routes
 from litestar_security.providers.jwt import BearerSlotSelector, BearerTokenSlot, JWTValidationConfig, LocalKeyRing
 from litestar_security.schema import WirePolicy
 
@@ -68,7 +60,15 @@ if TYPE_CHECKING:
 
     from litestar_security.config import MFAConfig
 
-__all__ = ("LocalAuth", "LocalAuthConfig", "LocalAuthSecrets", "LocalAuthService", "trusted_client_key")
+__all__ = (
+    "LocalAuth",
+    "LocalAuthConfig",
+    "LocalAuthSecrets",
+    "LocalAuthService",
+    "LoginHook",
+    "RegisterHook",
+    "trusted_client_key",
+)
 
 UserT = TypeVar("UserT")
 _DISABLED_REGISTRATION = RegistrationPolicy.disabled()
@@ -132,6 +132,36 @@ class LocalAuthSecrets:
             ),
         )
 
+    @classmethod
+    def from_keyring(cls, ring: SecretKeyRing, *, tokens: bool = False) -> "LocalAuthSecrets":
+        """Derive local authentication secrets from a versioned ``SecretKeyRing``.
+
+        Args:
+            ring: The master secret key ring providing HKDF-derived keys.
+            tokens: When ``True``, also derive refresh-token and receipt keys.
+
+        Returns:
+            Secrets derived with domain-separated purposes.
+        """
+        if not isinstance(cast("object", ring), SecretKeyRing):
+            msg = "Local authentication secret ring must be a SecretKeyRing"
+            raise ImproperlyConfiguredException(detail=msg)
+        if cast("object", tokens).__class__ is not bool:
+            msg = "Local authentication tokens flag must be boolean"
+            raise ImproperlyConfiguredException(detail=msg)
+        purpose_tokens = PurposeTokenCodec(ring.pepper("purpose-tokens"))
+        if not tokens:
+            return cls(purpose_tokens=purpose_tokens)
+        receipt_keys = ring.key_versions("refresh-receipts")
+        return cls(
+            purpose_tokens=purpose_tokens,
+            refresh_codec=RefreshTokenCodec(ring.pepper("refresh-tokens")),
+            refresh_receipts=RefreshReceiptSealer(
+                active_key=RefreshReceiptKey(receipt_keys[0].key_version, receipt_keys[0].key),
+                retained_keys=tuple(RefreshReceiptKey(key.key_version, key.key) for key in receipt_keys[1:]),
+            ),
+        )
+
     def __post_init__(self) -> None:
         """Require exact codecs, a complete optional refresh pair, and derived peppers.
 
@@ -167,27 +197,36 @@ class LocalAuthConfig(Generic[UserT]):
     """Explicit local-authentication transport and capability selection."""
 
     mode: LocalAuthMode
-    accounts: LocalAccountCapabilities[UserT] = field(repr=False)
-    secrets: LocalAuthSecrets = field(repr=False)
-    registration: RegistrationPolicy
-    route_prefix: str
+    accounts: AccountStore[UserT] | None = field(default=None, repr=False)
+    secrets: LocalAuthSecrets | None = field(default=None, repr=False)
+    registration: RegistrationPolicy = _DISABLED_REGISTRATION
+    route_prefix: str = "/auth"
     register_routes: bool = True
+    credentials: CredentialStore | None = field(default=None, repr=False)
+    sessions: SessionStore[UserT] | None = field(default=None, repr=False)
+    refresh_tokens: RefreshStore | None = field(default=None, repr=False)
+    invitations: InvitationStore | None = field(default=None, repr=False)
+    store: str | Store | _SecurityStore | None = field(default=None, repr=False)
+    secret: SecretKeyRing | bytes | None = field(default=None, repr=False)
     binding: SessionBindingConfig | None = field(default=None, repr=False)
     key_ring: LocalKeyRing | None = field(default=None, repr=False)
     token_audience: str | None = None
     token_client_id: str = DEFAULT_LOCAL_CLIENT_ID
     access_token_lifetime: timedelta = DEFAULT_ACCESS_TOKEN_LIFETIME
+    revoke_access_tokens: bool = True
     password_hasher: PasswordHasher = field(default_factory=Argon2PasswordHasher, repr=False, compare=False)
     password_policy: PasswordPolicy = field(default_factory=PasswordPolicy, repr=False)
     session_auth: NativeSessionAuth[UserT] | None = field(default=None, repr=False, compare=False)
-    session_resolver: UserAuthSessionResolver[UserT] | None = field(default=None, repr=False, compare=False)
     rate_limiter: RateLimiter | None = field(default=None, repr=False, compare=False)
     events: SecurityEventSink = field(default_factory=NoOpSecurityEventSink, repr=False, compare=False)
     client_key: "Callable[[ASGIConnection[Any, Any, Any, Any]], str | None]" = field(
         default=trusted_client_key, repr=False, compare=False
     )
+    on_notify: NotifyCallback | None = field(default=None, repr=False, compare=False)
+    on_login: LoginHook[UserT] | None = field(default=None, repr=False, compare=False)
+    on_register: RegisterHook[UserT] | None = field(default=None, repr=False, compare=False)
     docs: RouteDocs = field(default_factory=RouteDocs, repr=False)
-    access_token_revocation: AccessTokenRevocationStore | None = field(default=None, repr=False, compare=False)
+    access_token_revocation: Store | _SecurityStore | None = field(default=None, repr=False, compare=False)
     rate_limits: RateLimitGuard = field(init=False, repr=False, compare=False)
     password_login: PasswordLoginService[UserT] = field(init=False, repr=False, compare=False)
     access_token_issuer: LocalAccessTokenIssuer[UserT] | None = field(
@@ -199,56 +238,137 @@ class LocalAuthConfig(Generic[UserT]):
     )
     local_auth_service: LocalAuthService[UserT] = field(init=False, repr=False, compare=False)
     mfa_login: "MFALoginService | None" = field(init=False, default=None, repr=False, compare=False)
+    _store: _SecurityStore | None = field(init=False, default=None, repr=False, compare=False)
+    _revocation_store: _SecurityStore | None = field(init=False, default=None, repr=False, compare=False)
+    _default_rate_limiter: bool = field(init=False, default=False, repr=False, compare=False)
+    _bound: bool = field(init=False, default=False, repr=False, compare=False)
     _mfa_login_config: object | None = field(init=False, default=None, repr=False, compare=False)
     _route_handlers: "dict[tuple[WirePolicy, str], tuple[Router, ...]]" = field(
         init=False, default_factory=dict[tuple[WirePolicy, str], "tuple[Router, ...]"], repr=False, compare=False
     )
 
-    def __post_init__(self) -> None:  # noqa: C901, PLR0912, PLR0915 - transport invariants remain centralized
-        """Validate transport-specific values and structural capabilities."""
+    def __post_init__(self) -> None:
+        """Validate transport-specific values, derive secrets, and assemble bound services."""
+        self._validate_static_options()
+        ring = self._resolve_secret_ring()
+        self._resolve_crypto(ring)
+        self._validate_mode_options()
+        self._validate_and_resolve_stores()
+        self._configure_rate_limit_ports()
+        if not self._has_complete_runtime():
+            object.__setattr__(self, "_bound", False)
+            return
+        object.__setattr__(self, "_bound", True)
+        secrets = cast("LocalAuthSecrets", self.secrets)
+        accounts = cast("AccountStore[UserT]", self.accounts)
+        credentials = cast("CredentialStore", self.credentials)
+        object.__setattr__(
+            self,
+            "rate_limits",
+            RateLimitGuard(
+                limiter=cast("RateLimiter", self.rate_limiter), pepper=secrets.rate_limit_pepper, events=self.events
+            ),
+        )
+        object.__setattr__(
+            self,
+            "password_login",
+            PasswordLoginService(
+                accounts=accounts,
+                credentials=credentials,
+                hasher=self.password_hasher,
+                rate_limits=self.rate_limits,
+                events=self.events,
+            ),
+        )
+        self._configure_session_auth()
+        self._configure_token_auth()
+        self._configure_services()
+
+    def _validate_static_options(self) -> None:
         if self.mode.__class__ is not LocalAuthMode:
             msg = "Local authentication mode must be a LocalAuthMode"
             raise ImproperlyConfiguredException(detail=msg)
         if self.registration.__class__ is not RegistrationPolicy:
             msg = "Local authentication registration must be a RegistrationPolicy"
             raise ImproperlyConfiguredException(detail=msg)
-        if self.secrets.__class__ is not LocalAuthSecrets:
-            msg = "Local authentication secrets must be LocalAuthSecrets"
-            raise ImproperlyConfiguredException(detail=msg)
         if self.docs.__class__ is not RouteDocs:
             msg = "Local authentication documentation metadata must be RouteDocs"
             raise ImproperlyConfiguredException(detail=msg)
-        register_routes_value: object = self.register_routes
-        if register_routes_value.__class__ is not bool:
+        if cast("object", self.register_routes).__class__ is not bool:
             msg = "Local authentication route registration must be boolean"
             raise ImproperlyConfiguredException(detail=msg)
-        password_hasher_value: object = object.__getattribute__(self, "password_hasher")
-        if not isinstance(password_hasher_value, PasswordHasher):
+        if cast("object", self.revoke_access_tokens).__class__ is not bool:
+            msg = "Local authentication revoke_access_tokens must be boolean"
+            raise ImproperlyConfiguredException(detail=msg)
+        if not isinstance(object.__getattribute__(self, "password_hasher"), PasswordHasher):
             msg = "Local authentication password_hasher must implement PasswordHasher"
             raise ImproperlyConfiguredException(detail=msg)
         if self.password_policy.__class__ is not PasswordPolicy:
             msg = "Local authentication password policy must be PasswordPolicy"
             raise ImproperlyConfiguredException(detail=msg)
-        if self.route_prefix.__class__ is not str:
-            msg = "Local authentication route prefix must be an absolute non-root path"
-            raise ImproperlyConfiguredException(detail=msg)
-        route_prefix = self.route_prefix.rstrip("/")
-        if (
-            not route_prefix.startswith("/")
-            or route_prefix == ""
-            or "//" in route_prefix
-            or any(value in route_prefix for value in ("\\", "{", "}", "?", "#"))
-            or any(segment in {".", ".."} for segment in route_prefix.split("/"))
-            or any(character.isspace() or ord(character) < ASCII_CONTROL_LIMIT for character in route_prefix)
+        object.__setattr__(
+            self, "route_prefix", normalize_route_prefix(self.route_prefix, label="Local authentication route prefix")
+        )
+        for callback, name in (
+            (object.__getattribute__(self, "on_notify"), "on_notify"),
+            (object.__getattribute__(self, "on_login"), "on_login"),
+            (object.__getattribute__(self, "on_register"), "on_register"),
         ):
-            msg = "Local authentication route prefix must be an absolute non-root path"
-            raise ImproperlyConfiguredException(detail=msg)
-        object.__setattr__(self, "route_prefix", route_prefix)
-        if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID} and not isinstance(
-            self.binding, SessionBindingConfig
-        ):
+            if callback is not None and not is_async_callback(callback):
+                msg = f"Local authentication {name} must be an async callback"
+                raise ImproperlyConfiguredException(detail=msg)
+
+    def _resolve_secret_ring(self) -> SecretKeyRing | None:
+        secret_value: object = object.__getattribute__(self, "secret")
+        if secret_value is None:
+            return None
+        if isinstance(secret_value, SecretKeyRing):
+            return secret_value
+        if isinstance(secret_value, bytes) and secret_value.__class__ is bytes:
+            return SecretKeyRing.from_secret(secret_value)
+        msg = "Local authentication secret must be a SecretKeyRing or at least 32 bytes"
+        raise ImproperlyConfiguredException(detail=msg)
+
+    def _resolve_crypto(self, ring: SecretKeyRing | None) -> None:
+        secrets_value: object = object.__getattribute__(self, "secrets")
+        if secrets_value is not None:
+            if secrets_value.__class__ is not LocalAuthSecrets:
+                msg = "Local authentication secrets must be LocalAuthSecrets"
+                raise ImproperlyConfiguredException(detail=msg)
+        elif ring is not None:
+            uses_tokens = self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}
+            object.__setattr__(self, "secrets", LocalAuthSecrets.from_keyring(ring, tokens=uses_tokens))
+        self._resolve_binding(ring)
+        self._validate_secrets_for_mode()
+
+    def _resolve_binding(self, ring: SecretKeyRing | None) -> None:
+        binding_value: object = object.__getattribute__(self, "binding")
+        if binding_value is not None:
+            if not isinstance(binding_value, SessionBindingConfig):
+                msg = "Session local authentication requires explicit binding configuration"
+                raise ImproperlyConfiguredException(detail=msg)
+            return
+        if self.mode not in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID}:
+            return
+        if ring is not None:
+            object.__setattr__(self, "binding", SessionBindingConfig(pepper=ring.pepper("session-binding")))
+        elif self.secrets is not None:
             msg = "Session local authentication requires explicit binding configuration"
             raise ImproperlyConfiguredException(detail=msg)
+
+    def _validate_secrets_for_mode(self) -> None:
+        secrets = self.secrets
+        if secrets is None:
+            return
+        if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}:
+            if secrets.refresh_codec is None or secrets.refresh_receipts is None:
+                msg = "Token local authentication requires explicit refresh codec and receipt keys"
+                raise ImproperlyConfiguredException(detail=msg)
+        elif secrets.refresh_codec is not None or secrets.refresh_receipts is not None:
+            msg = "Session-only local authentication cannot configure refresh-token secrets"
+            raise ImproperlyConfiguredException(detail=msg)
+
+    def _validate_mode_options(self) -> None:
         if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}:
             audience = self.token_audience.strip() if isinstance(self.token_audience, str) else ""
             if not isinstance(self.key_ring, LocalKeyRing) or not audience:
@@ -262,55 +382,199 @@ class LocalAuthConfig(Generic[UserT]):
             validate_access_token_lifetime(self.access_token_lifetime)
             object.__setattr__(self, "token_audience", audience)
             object.__setattr__(self, "token_client_id", client_id)
-        self._validate_capabilities()
-        self._configure_rate_limits()
-        object.__setattr__(
-            self,
-            "password_login",
-            PasswordLoginService(
-                accounts=self.accounts, hasher=self.password_hasher, rate_limits=self.rate_limits, events=self.events
-            ),
-        )
-        self._configure_session_auth()
-        self._configure_token_auth()
-        self._configure_services()
-
-    def _configure_session_auth(self) -> None:
-        if self.mode not in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID}:
+        else:
+            if self.access_token_revocation is not None:
+                msg = "Session-only local authentication cannot configure access-token revocation"
+                raise ImproperlyConfiguredException(detail=msg)
+            if self.refresh_tokens is not None:
+                msg = "Session-only local authentication cannot configure refresh tokens"
+                raise ImproperlyConfiguredException(detail=msg)
+        if self.mode is LocalAuthMode.TOKENS:
             if self.session_auth is not None:
                 msg = "Token-only local authentication cannot configure native session authentication"
                 raise ImproperlyConfiguredException(detail=msg)
+            if self.sessions is not None:
+                msg = "Token-only local authentication cannot configure sessions"
+                raise ImproperlyConfiguredException(detail=msg)
+
+    def _validate_and_resolve_stores(self) -> None:
+        accounts: object = object.__getattribute__(self, "accounts")
+        if accounts is not None and not isinstance(accounts, AccountStore):
+            msg = "Local authentication accounts must implement AccountStore"
+            raise ImproperlyConfiguredException(detail=msg)
+        if accounts is not None:
+            raw_accounts: object = cast("object", accounts)
+            if self.credentials is None and isinstance(raw_accounts, CredentialStore):
+                object.__setattr__(self, "credentials", raw_accounts)
+            if (
+                self.sessions is None
+                and self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID}
+                and isinstance(raw_accounts, SessionStore)
+            ):
+                object.__setattr__(self, "sessions", raw_accounts)
+            if (
+                self.refresh_tokens is None
+                and self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}
+                and isinstance(raw_accounts, RefreshStore)
+            ):
+                object.__setattr__(self, "refresh_tokens", raw_accounts)
+            if (
+                self.invitations is None
+                and self.registration.mode is RegistrationMode.INVITE_ONLY
+                and isinstance(raw_accounts, InvitationStore)
+            ):
+                object.__setattr__(self, "invitations", raw_accounts)
+        checks: tuple[tuple[object, type[Any], str], ...] = (
+            (cast("object", self.credentials), CredentialStore, "credentials must implement CredentialStore"),
+            (cast("object", self.sessions), SessionStore, "sessions must implement SessionStore"),
+            (cast("object", self.refresh_tokens), RefreshStore, "refresh_tokens must implement RefreshStore"),
+            (cast("object", self.invitations), InvitationStore, "invitations must implement InvitationStore"),
+        )
+        for value, protocol, label in checks:
+            if value is not None and not isinstance(value, protocol):
+                msg = f"Local authentication {label}"
+                raise ImproperlyConfiguredException(detail=msg)
+        store_value: object = object.__getattribute__(self, "store")
+        revocation_value: object = object.__getattribute__(self, "access_token_revocation")
+        self._resolve_short_lived_stores(store_value, revocation_value)
+
+    def _resolve_short_lived_stores(self, store_value: object, revocation_value: object) -> None:
+        if store_value is not None:
+            object.__setattr__(
+                self, "_store", resolve_security_store(cast("str | Store | _SecurityStore", store_value))
+            )
+        if revocation_value is not None:
+            object.__setattr__(
+                self,
+                "_revocation_store",
+                coerce_store(
+                    cast("Store | _SecurityStore", revocation_value), label="Local access-token revocation store"
+                ),
+            )
+
+    def _missing_runtime_fields(self) -> tuple[str, ...]:
+        missing: list[str] = []
+        if self.accounts is None:
+            missing.append("accounts")
+        if self.credentials is None:
+            missing.append("credentials")
+        if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID} and self.sessions is None:
+            missing.append("sessions")
+        if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID} and self.refresh_tokens is None:
+            missing.append("refresh_tokens")
+        if self.registration.mode is RegistrationMode.INVITE_ONLY and self.invitations is None:
+            missing.append("invitations")
+        if self._store is None:
+            missing.append("store")
+        if self.secrets is None:
+            missing.append("secrets")
+        if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID} and self.binding is None:
+            missing.append("binding")
+        return tuple(missing)
+
+    def _has_complete_runtime(self) -> bool:
+        return not self._missing_runtime_fields()
+
+    def bind_runtime(
+        self,
+        *,
+        accounts: AccountStore[UserT] | None = None,
+        credentials: CredentialStore | None = None,
+        sessions: SessionStore[UserT] | None = None,
+        refresh_tokens: RefreshStore | None = None,
+        invitations: InvitationStore | None = None,
+        store: str | Store | _SecurityStore | None = None,
+        secret: SecretKeyRing | bytes | None = None,
+    ) -> "LocalAuthConfig[UserT]":
+        """Return a fully bound copy using supplied runtime stores and secrets for unset fields.
+
+        Args:
+            accounts: Shared account store when not set on this profile.
+            credentials: Shared credential store when not set on this profile.
+            sessions: Shared session store when not set on this profile.
+            refresh_tokens: Shared refresh store when not set on this profile.
+            invitations: Shared invitation store when not set on this profile.
+            store: Shared Litestar store, store registry name, or internal
+                security store when not set on this profile.
+            secret: Shared ``SecretKeyRing`` or raw master secret when not set on this profile.
+
+        Returns:
+            A bound :class:`LocalAuthConfig` instance ready for plugin startup.
+
+        Raises:
+            ImproperlyConfiguredException: If routes or MFA login are already bound,
+                or required runtime stores or secrets remain missing.
+        """
+        if self._route_handlers or self._mfa_login_config is not None:
+            msg = "Local authentication runtime must bind before routes or MFA login are configured"
+            raise ImproperlyConfiguredException(detail=msg)
+        bound = LocalAuthConfig(
+            mode=self.mode,
+            accounts=self.accounts if self.accounts is not None else accounts,
+            secrets=self.secrets,
+            registration=self.registration,
+            route_prefix=self.route_prefix,
+            register_routes=self.register_routes,
+            credentials=self.credentials if self.credentials is not None else credentials,
+            sessions=(
+                self.sessions
+                if self.sessions is not None
+                else (sessions if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID} else None)
+            ),
+            refresh_tokens=(
+                self.refresh_tokens
+                if self.refresh_tokens is not None
+                else (refresh_tokens if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID} else None)
+            ),
+            invitations=self.invitations if self.invitations is not None else invitations,
+            store=self.store if self.store is not None else store,
+            secret=self.secret if self.secret is not None else secret,
+            binding=self.binding,
+            key_ring=self.key_ring,
+            token_audience=self.token_audience,
+            token_client_id=self.token_client_id,
+            access_token_lifetime=self.access_token_lifetime,
+            revoke_access_tokens=self.revoke_access_tokens,
+            password_hasher=self.password_hasher,
+            password_policy=self.password_policy,
+            session_auth=self.session_auth,
+            rate_limiter=None if self._default_rate_limiter else self.rate_limiter,
+            events=self.events,
+            client_key=self.client_key,
+            on_notify=self.on_notify,
+            on_login=self.on_login,
+            on_register=self.on_register,
+            docs=self.docs,
+            access_token_revocation=self.access_token_revocation,
+        )
+        missing = bound._missing_runtime_fields()
+        if missing:
+            msg = f"Local authentication runtime is missing required bindings: {', '.join(missing)}"
+            raise ImproperlyConfiguredException(detail=msg)
+        return bound
+
+    def _configure_session_auth(self) -> None:
+        if self.mode not in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID}:
             return
-        binding = self.binding
-        if not isinstance(binding, SessionBindingConfig):  # pragma: no cover - guarded above
-            return
+        binding = cast("SessionBindingConfig", self.binding)
+        accounts = cast("AccountStore[UserT]", self.accounts)
+        sessions = cast("SessionStore[UserT]", self.sessions)
         session_auth = self.session_auth
         if session_auth is None:
             object.__setattr__(
-                self,
-                "session_auth",
-                NativeSessionAuth[UserT](
-                    accounts=cast("NativeSessionStore[UserT]", self.accounts),
-                    binding=binding,
-                    resolver=self.session_resolver,
-                ),
+                self, "session_auth", NativeSessionAuth[UserT](accounts=accounts, sessions=sessions, binding=binding)
             )
         elif (
-            id(session_auth.accounts) != id(self.accounts)
+            id(session_auth.accounts) != id(accounts)
+            or id(session_auth.sessions) != id(sessions)
             or session_auth.binding is not binding
-            or (self.session_resolver is not None and session_auth.resolver is not self.session_resolver)
         ):
             msg = "Custom native session authentication must share the configured accounts and binding"
             raise ImproperlyConfiguredException(detail=msg)
 
-    def _configure_rate_limits(self) -> None:
-        """Validate audit/client-key ports and attach ``StoreRateLimiter`` by default.
-
-        Rate limiting defaults to enabled because local login and lifecycle
-        routes are unauthenticated and run Argon2 password hashing.
-        """
-        events_value: object = object.__getattribute__(self, "events")
-        if not isinstance(events_value, SecurityEventSink):
+    def _configure_rate_limit_ports(self) -> None:
+        """Validate audit/client-key ports and attach ``StoreRateLimiter`` by default."""
+        if not isinstance(object.__getattribute__(self, "events"), SecurityEventSink):
             msg = "Local authentication events must implement SecurityEventSink"
             raise ImproperlyConfiguredException(detail=msg)
         if not callable(object.__getattribute__(self, "client_key")):
@@ -318,17 +582,12 @@ class LocalAuthConfig(Generic[UserT]):
             raise ImproperlyConfiguredException(detail=msg)
         limiter_value: object = object.__getattribute__(self, "rate_limiter")
         if limiter_value is None:
-            limiter_value = StoreRateLimiter()
+            object.__setattr__(self, "_default_rate_limiter", True)
+            limiter_value = StoreRateLimiter(store=self._store) if self._store is not None else StoreRateLimiter()
         elif not isinstance(limiter_value, RateLimiter):
             msg = "Local authentication rate limiter must implement RateLimiter"
             raise ImproperlyConfiguredException(detail=msg)
-        limiter = limiter_value
-        object.__setattr__(self, "rate_limiter", limiter)
-        object.__setattr__(
-            self,
-            "rate_limits",
-            RateLimitGuard(limiter=limiter, pepper=self.secrets.rate_limit_pepper, events=self.events),
-        )
+        object.__setattr__(self, "rate_limiter", limiter_value)
 
     def bind_rate_limit_store(self, stores: "StoreRegistry") -> None:
         """Resolve the bundled limiter's store from the application registry.
@@ -341,18 +600,25 @@ class LocalAuthConfig(Generic[UserT]):
                 name yields Litestar's in-memory default.
         """
         limiter = self.rate_limiter
-        if isinstance(limiter, StoreRateLimiter) and limiter.store is None:
+        if not isinstance(limiter, StoreRateLimiter):
+            return
+        if limiter.store is None:
             limiter.bind(stores.get(limiter.store_name))
+        elif isinstance(limiter.store, _SecurityStore) and not limiter.store.is_bound:
+            limiter.store.bind(stores.get(limiter.store.store_name))
 
     def bind_mfa_login(self, mfa: "MFAConfig") -> None:
         """Bind one opt-in MFA-login challenge service before route generation.
 
         Args:
-            mfa: The MFA configuration providing the MFA and challenge-store ports.
+            mfa: The MFA configuration providing the MFA service.
 
         Raises:
-            ImproperlyConfiguredException: If binding is late, conflicting, or incomplete.
+            ImproperlyConfiguredException: If unbound, late, conflicting, or incomplete.
         """
+        if not self._bound:
+            msg = "Local authentication runtime must be bound before binding MFA login"
+            raise ImproperlyConfiguredException(detail=msg)
         if mfa.require_at_login is not True and mfa.require_at_login != "enrolled":
             msg = "MFA login binding requires an MFAConfig with require_at_login enabled"
             raise ImproperlyConfiguredException(detail=msg)
@@ -365,65 +631,28 @@ class LocalAuthConfig(Generic[UserT]):
         if self._route_handlers:
             msg = "Local authentication MFA login must bind before route handlers are cached"
             raise ImproperlyConfiguredException(detail=msg)
-        store = mfa.login_challenge_store
-        if not isinstance(store, MFALoginChallengeStore) or not isinstance(mfa.mfa_service, MFAService):
-            msg = "MFA login binding requires configured challenge and MFA services"
+        if not isinstance(mfa.mfa_service, MFAService):
+            msg = "MFA login binding requires a configured MFAService"
             raise ImproperlyConfiguredException(detail=msg)
-        login_methods = mfa.login_methods
-        if mfa.require_at_login == "enrolled" and not isinstance(login_methods, LoginMethodStore):
-            msg = "Conditional MFA login requires a login-method store implementing LoginMethodStore.list_methods"
-            raise ImproperlyConfiguredException(detail=msg)
+        secrets = cast("LocalAuthSecrets", self.secrets)
+        store = cast("_SecurityStore", self._store)
+        credentials = cast("CredentialStore", self.credentials)
         service = MFALoginService(
-            store=store,
-            mfa=mfa.mfa_service,
-            pepper=self.secrets.mfa_login_pepper,
-            login_methods=login_methods if login_methods is not None else self.accounts,
+            store=store, mfa=mfa.mfa_service, pepper=secrets.mfa_login_pepper, credentials=credentials
         )
         object.__setattr__(self, "mfa_login", service)
         object.__setattr__(self, "_mfa_login_config", mfa)
         object.__setattr__(
             self,
             "local_auth_service",
-            replace(
-                self.local_auth_service,
-                mfa_login=service,
-                mfa_require_at_login=mfa.require_at_login,
-                mfa_login_methods=login_methods,
-            ),
+            replace(self.local_auth_service, mfa_login=service, mfa_require_at_login=mfa.require_at_login),
         )
-
-    def _validate_capabilities(self) -> None:
-        required: list[type[Any]] = [
-            AccountLookup,
-            PasswordCredentialStore,
-            LoginMethodStore,
-            VerificationTokenStore,
-            RecoveryTokenStore,
-            SecurityEpochStore,
-        ]
-        if self.registration.mode is not RegistrationMode.DISABLED:
-            required.append(RegistrationStore)
-        if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID}:
-            required.append(SessionRegistry)
-        if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}:
-            required.append(RefreshTokenFamilyStore)
-        missing = tuple(protocol.__name__ for protocol in required if not isinstance(self.accounts, protocol))
-        if missing:
-            msg = f"Local authentication account capabilities missing for {self.mode.value}: {', '.join(missing)}"
-            raise ImproperlyConfiguredException(detail=msg)
 
     def _configure_token_auth(self) -> None:
         if self.mode not in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}:
-            if self.access_token_revocation is not None:
-                msg = "Session-only local authentication cannot configure access-token revocation"
-                raise ImproperlyConfiguredException(detail=msg)
-            if self.secrets.refresh_codec is not None or self.secrets.refresh_receipts is not None:
-                msg = "Session-only local authentication cannot configure refresh-token secrets"
-                raise ImproperlyConfiguredException(detail=msg)
             return
-        if self.secrets.refresh_codec is None or self.secrets.refresh_receipts is None:
-            msg = "Token local authentication requires explicit refresh codec and receipt keys"
-            raise ImproperlyConfiguredException(detail=msg)
+        accounts = cast("AccountStore[UserT]", self.accounts)
+        store = cast("_SecurityStore", self._store)
         key_ring = cast("LocalKeyRing", self.key_ring)
         audience = cast("str", self.token_audience)
         validation = JWTValidationConfig(
@@ -436,6 +665,12 @@ class LocalAuthConfig(Generic[UserT]):
         verifier = LocalAccessVerifier(
             config=validation, verifier=key_ring.build_verifier(validation, mechanism_name="bearer", slot_name="local")
         )
+        revocation = (
+            self._revocation_store
+            if self._revocation_store is not None
+            else (store if self.revoke_access_tokens else None)
+        )
+        bearer_resolver = LocalBearerIdentityResolver(accounts=accounts, revocation=revocation)
         object.__setattr__(
             self,
             "access_token_issuer",
@@ -447,6 +682,7 @@ class LocalAuthConfig(Generic[UserT]):
                 lifetime=self.access_token_lifetime,
             ),
         )
+        object.__setattr__(self, "bearer_resolver", bearer_resolver)
         object.__setattr__(
             self,
             "bearer_slot",
@@ -454,47 +690,43 @@ class LocalAuthConfig(Generic[UserT]):
                 name="local",
                 selector=BearerSlotSelector(issuers=frozenset({key_ring.issuer}), audiences=frozenset({audience})),
                 verifier=verifier,
+                resolver=bearer_resolver,
             ),
-        )
-        object.__setattr__(
-            self,
-            "bearer_resolver",
-            LocalBearerIdentityResolver(accounts=self.accounts, revocation=self.access_token_revocation),
         )
 
     def _configure_services(self) -> None:
-        session_registry = (
-            cast("SessionRegistry", self.accounts)
-            if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID}
-            else None
-        )
-        refresh_store = (
-            cast("RefreshTokenFamilyStore", self.accounts)
-            if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}
-            else None
-        )
+        accounts = cast("AccountStore[UserT]", self.accounts)
+        credentials = cast("CredentialStore", self.credentials)
+        store = cast("_SecurityStore", self._store)
+        secrets = cast("LocalAuthSecrets", self.secrets)
+        sessions = self.sessions if self.mode in {LocalAuthMode.SESSION, LocalAuthMode.HYBRID} else None
+        refresh_store = self.refresh_tokens if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID} else None
         password_reauthentication = PasswordReauthenticationService(
-            accounts=self.accounts, hasher=self.password_hasher, events=self.events
+            accounts=accounts, credentials=credentials, hasher=self.password_hasher, events=self.events
         )
         password_change = PasswordChangeService(
-            accounts=self.accounts,
+            accounts=accounts,
+            credentials=credentials,
             hasher=self.password_hasher,
-            sessions=session_registry,
+            sessions=sessions,
             refresh_tokens=refresh_store,
             password_policy=self.password_policy,
         )
         verification = VerificationTokenService(
-            accounts=self.accounts,
-            store=self.accounts,
-            tokens=self.secrets.purpose_tokens,
+            accounts=accounts,
+            store=store,
+            tokens=secrets.purpose_tokens,
+            on_notify=self.on_notify,
             rate_limits=self.rate_limits,
         )
         recovery = RecoveryTokenService(
-            accounts=self.accounts,
-            store=self.accounts,
-            tokens=self.secrets.purpose_tokens,
+            accounts=accounts,
+            credentials=credentials,
+            store=store,
+            tokens=secrets.purpose_tokens,
             hasher=self.password_hasher,
-            sessions=session_registry,
+            on_notify=self.on_notify,
+            sessions=sessions,
             refresh_tokens=refresh_store,
             rate_limits=self.rate_limits,
             password_policy=self.password_policy,
@@ -504,10 +736,14 @@ class LocalAuthConfig(Generic[UserT]):
         )
         registration = (
             RegistrationService(
-                accounts=cast("RegistrationStore[UserT]", self.accounts),
+                accounts=accounts,
+                credentials=credentials,
+                store=store,
+                tokens=secrets.purpose_tokens,
                 hasher=self.password_hasher,
-                tokens=self.secrets.purpose_tokens,
                 registration=self.registration,
+                invitations=self.invitations,
+                on_notify=self.on_notify,
                 password_policy=effective_registration_policy,
                 rate_limits=self.rate_limits,
             )
@@ -517,8 +753,8 @@ class LocalAuthConfig(Generic[UserT]):
         refresh_tokens = None
         if self.mode in {LocalAuthMode.TOKENS, LocalAuthMode.HYBRID}:
             access_token_issuer = self.access_token_issuer
-            refresh_codec = self.secrets.refresh_codec
-            refresh_receipts = self.secrets.refresh_receipts
+            refresh_codec = secrets.refresh_codec
+            refresh_receipts = secrets.refresh_receipts
             if (
                 access_token_issuer is None
                 or refresh_store is None
@@ -528,7 +764,7 @@ class LocalAuthConfig(Generic[UserT]):
                 msg = "Token local authentication services are incomplete"
                 raise ImproperlyConfiguredException(detail=msg)
             refresh_tokens = RefreshTokenService(
-                accounts=self.accounts,
+                accounts=accounts,
                 store=refresh_store,
                 codec=refresh_codec,
                 receipts=refresh_receipts,
@@ -539,7 +775,8 @@ class LocalAuthConfig(Generic[UserT]):
             self,
             "local_auth_service",
             LocalAuthService(
-                accounts=self.accounts,
+                accounts=accounts,
+                credentials=credentials,
                 password_login=self.password_login,
                 password_reauthentication=password_reauthentication,
                 password_change=password_change,
@@ -550,6 +787,8 @@ class LocalAuthConfig(Generic[UserT]):
                 refresh_tokens=refresh_tokens,
                 rate_limits=self.rate_limits,
                 client_key=self.client_key,
+                on_login=self.on_login,
+                on_register=self.on_register,
             ),
         )
 
@@ -576,10 +815,15 @@ class LocalAuthConfig(Generic[UserT]):
         """
         if not self.register_routes:
             return ()
+        if not self._bound:
+            msg = "Local authentication runtime must be bound before building routes"
+            raise ImproperlyConfiguredException(detail=msg)
         policy = WirePolicy() if wire is None else wire
         cache_key = (policy, dependency_scope)
         cached = self._route_handlers.get(cache_key)
         if cached is None:
+            from litestar_security.accounts.controllers import build_local_auth_routes  # noqa: PLC0415
+
             cached = self._route_handlers[cache_key] = (
                 build_local_auth_routes(self, policy, dependency_scope=dependency_scope),
             )
@@ -601,14 +845,18 @@ class LocalAuth:
     """Construct explicit session, token, or hybrid local-auth profiles."""
 
     @classmethod
-    def session(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    def session(
         cls,
         *,
-        accounts: LocalAccountCapabilities[UserT],
-        secrets: LocalAuthSecrets,
-        binding: SessionBindingConfig,
+        accounts: AccountStore[UserT] | None = None,
+        credentials: CredentialStore | None = None,
+        sessions: SessionStore[UserT] | None = None,
+        invitations: InvitationStore | None = None,
+        store: str | Store | _SecurityStore | None = None,
+        secret: SecretKeyRing | bytes | None = None,
+        secrets: LocalAuthSecrets | None = None,
+        binding: SessionBindingConfig | None = None,
         session_auth: NativeSessionAuth[UserT] | None = None,
-        session_resolver: UserAuthSessionResolver[UserT] | None = None,
         password_hasher: PasswordHasher | None = None,
         password_policy: PasswordPolicy | None = None,
         registration: RegistrationPolicy = _DISABLED_REGISTRATION,
@@ -618,46 +866,26 @@ class LocalAuth:
         rate_limiter: RateLimiter | None = None,
         events: SecurityEventSink | None = None,
         client_key: Callable[[ASGIConnection[Any, Any, Any, Any]], str | None] = trusted_client_key,
+        on_notify: NotifyCallback | None = None,
+        on_login: LoginHook[UserT] | None = None,
+        on_register: RegisterHook[UserT] | None = None,
     ) -> "LocalAuthConfig[UserT]":
         """Select native-session local authentication.
 
-        Args:
-            binding: The proof-of-possession cookie configuration bound to each session.
-            session_auth: Override the bundled native session backend.
-            session_resolver: Optional one-read authoritative session resolver.
-            accounts: The application store implementing every local account capability.
-            secrets: The stable cryptographic inputs for purpose tokens and, in
-                token profiles, refresh tokens and receipts.
-            password_hasher: Override the Argon2 hasher, for example to tune its
-                cost parameters.
-            password_policy: Optional password policy validating lengths, shapes,
-                compromised lists, or identifier overlaps.
-            registration: The self-service registration policy. Registration is
-                disabled unless a policy allows it.
-            route_prefix: The path the generated route tree is mounted under.
-            register_routes: Build the services without generating routes when
-                ``False``, so an application can mount its own controllers.
-            docs: Application-owned OpenAPI documentation for the generated
-                routes: tag renames, tag descriptions, and optional operation-id
-                and route-name transforms.
-            rate_limiter: Override the bundled store-backed limiter, or pass
-                ``UnlimitedRateLimiter`` to limit only at the edge.
-            events: The sink offered every observational security event.
-            client_key: Derive the rate-limit client bucket from a connection. The
-                default trusts only the peer address, never a forwarding header.
-                A misconfigured proxy-aware extractor can collapse unrelated
-                clients into one bucket or return ``None`` and remove the bucket.
-
-        Returns:
-            A configuration that generates session routes only.
+        Stores and secrets may be omitted here when shared via ``SecurityConfig``
+        and supplied later through :meth:`LocalAuthConfig.bind_runtime`.
         """
         return LocalAuthConfig(
             mode=LocalAuthMode.SESSION,
             accounts=accounts,
+            credentials=credentials,
+            sessions=sessions,
+            invitations=invitations,
+            store=store,
+            secret=secret,
             secrets=secrets,
             binding=binding,
             session_auth=session_auth,
-            session_resolver=session_resolver,
             password_hasher=Argon2PasswordHasher() if password_hasher is None else password_hasher,
             password_policy=PasswordPolicy() if password_policy is None else password_policy,
             registration=registration,
@@ -667,19 +895,28 @@ class LocalAuth:
             rate_limiter=rate_limiter,
             events=NoOpSecurityEventSink() if events is None else events,
             client_key=client_key,
+            on_notify=on_notify,
+            on_login=on_login,
+            on_register=on_register,
         )
 
     @classmethod
-    def tokens(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    def tokens(
         cls,
         *,
-        accounts: LocalAccountCapabilities[UserT],
-        secrets: LocalAuthSecrets,
-        key_ring: LocalKeyRing,
-        token_audience: str,
+        accounts: AccountStore[UserT] | None = None,
+        credentials: CredentialStore | None = None,
+        refresh_tokens: RefreshStore | None = None,
+        invitations: InvitationStore | None = None,
+        store: str | Store | _SecurityStore | None = None,
+        secret: SecretKeyRing | bytes | None = None,
+        secrets: LocalAuthSecrets | None = None,
+        key_ring: LocalKeyRing | None = None,
+        token_audience: str | None = None,
         token_client_id: str = DEFAULT_LOCAL_CLIENT_ID,
         access_token_lifetime: timedelta = DEFAULT_ACCESS_TOKEN_LIFETIME,
-        access_token_revocation: AccessTokenRevocationStore | None = None,
+        revoke_access_tokens: bool = True,
+        access_token_revocation: Store | _SecurityStore | None = None,
         password_hasher: PasswordHasher | None = None,
         password_policy: PasswordPolicy | None = None,
         registration: RegistrationPolicy = _DISABLED_REGISTRATION,
@@ -689,55 +926,36 @@ class LocalAuth:
         rate_limiter: RateLimiter | None = None,
         events: SecurityEventSink | None = None,
         client_key: Callable[[ASGIConnection[Any, Any, Any, Any]], str | None] = trusted_client_key,
+        on_notify: NotifyCallback | None = None,
+        on_login: LoginHook[UserT] | None = None,
+        on_register: RegisterHook[UserT] | None = None,
     ) -> "LocalAuthConfig[UserT]":
         """Select bearer access/refresh-token local authentication.
 
-        Args:
-            key_ring: The signing keys and issuer for local access tokens.
-            token_audience: The audience claim local access tokens are issued for.
-            token_client_id: The client identifier recorded on issued tokens.
-            access_token_lifetime: How long an issued access token stays valid.
-            access_token_revocation: Optional lookup for revoked local access-token identifiers.
-            accounts: The application store implementing every local account capability.
-            secrets: The stable cryptographic inputs for purpose tokens and, in
-                token profiles, refresh tokens and receipts.
-            password_hasher: Override the Argon2 hasher, for example to tune its
-                cost parameters.
-            password_policy: Optional password policy validating lengths, shapes,
-                compromised lists, or identifier overlaps.
-            registration: The self-service registration policy. Registration is
-                disabled unless a policy allows it.
-            route_prefix: The path the generated route tree is mounted under.
-            register_routes: Build the services without generating routes when
-                ``False``, so an application can mount its own controllers.
-            docs: Application-owned OpenAPI documentation for the generated
-                routes: tag renames, tag descriptions, and optional operation-id
-                and route-name transforms.
-            rate_limiter: Override the bundled store-backed limiter, or pass
-                ``UnlimitedRateLimiter`` to limit only at the edge.
-            events: The sink offered every observational security event.
-            client_key: Derive the rate-limit client bucket from a connection. The
-                default trusts only the peer address, never a forwarding header.
-                A misconfigured proxy-aware extractor can collapse unrelated
-                clients into one bucket or return ``None`` and remove the bucket.
-
-        Returns:
-            A configuration that generates token routes only.
+        Stores and secrets may be omitted here when shared via ``SecurityConfig``
+        and supplied later through :meth:`LocalAuthConfig.bind_runtime`.
         """
+        default_hasher = (
+            Argon2PasswordHasher(worker_limits=key_ring.worker_limits)
+            if password_hasher is None and isinstance(key_ring, LocalKeyRing)
+            else (Argon2PasswordHasher() if password_hasher is None else password_hasher)
+        )
         return LocalAuthConfig(
             mode=LocalAuthMode.TOKENS,
             accounts=accounts,
+            credentials=credentials,
+            refresh_tokens=refresh_tokens,
+            invitations=invitations,
+            store=store,
+            secret=secret,
             secrets=secrets,
             key_ring=key_ring,
             token_audience=token_audience,
             token_client_id=token_client_id,
             access_token_lifetime=access_token_lifetime,
+            revoke_access_tokens=revoke_access_tokens,
             access_token_revocation=access_token_revocation,
-            password_hasher=(
-                Argon2PasswordHasher(worker_limits=key_ring.worker_limits)
-                if password_hasher is None
-                else password_hasher
-            ),
+            password_hasher=default_hasher,
             password_policy=PasswordPolicy() if password_policy is None else password_policy,
             registration=registration,
             route_prefix=route_prefix,
@@ -746,22 +964,31 @@ class LocalAuth:
             rate_limiter=rate_limiter,
             events=NoOpSecurityEventSink() if events is None else events,
             client_key=client_key,
+            on_notify=on_notify,
+            on_login=on_login,
+            on_register=on_register,
         )
 
     @classmethod
-    def hybrid(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    def hybrid(
         cls,
         *,
-        accounts: LocalAccountCapabilities[UserT],
-        secrets: LocalAuthSecrets,
-        binding: SessionBindingConfig,
-        key_ring: LocalKeyRing,
-        token_audience: str,
+        accounts: AccountStore[UserT] | None = None,
+        credentials: CredentialStore | None = None,
+        sessions: SessionStore[UserT] | None = None,
+        refresh_tokens: RefreshStore | None = None,
+        invitations: InvitationStore | None = None,
+        store: str | Store | _SecurityStore | None = None,
+        secret: SecretKeyRing | bytes | None = None,
+        secrets: LocalAuthSecrets | None = None,
+        binding: SessionBindingConfig | None = None,
+        key_ring: LocalKeyRing | None = None,
+        token_audience: str | None = None,
         token_client_id: str = DEFAULT_LOCAL_CLIENT_ID,
         access_token_lifetime: timedelta = DEFAULT_ACCESS_TOKEN_LIFETIME,
-        access_token_revocation: AccessTokenRevocationStore | None = None,
+        revoke_access_tokens: bool = True,
+        access_token_revocation: Store | _SecurityStore | None = None,
         session_auth: NativeSessionAuth[UserT] | None = None,
-        session_resolver: UserAuthSessionResolver[UserT] | None = None,
         password_hasher: PasswordHasher | None = None,
         password_policy: PasswordPolicy | None = None,
         registration: RegistrationPolicy = _DISABLED_REGISTRATION,
@@ -771,63 +998,39 @@ class LocalAuth:
         rate_limiter: RateLimiter | None = None,
         events: SecurityEventSink | None = None,
         client_key: Callable[[ASGIConnection[Any, Any, Any, Any]], str | None] = trusted_client_key,
+        on_notify: NotifyCallback | None = None,
+        on_login: LoginHook[UserT] | None = None,
+        on_register: RegisterHook[UserT] | None = None,
     ) -> "LocalAuthConfig[UserT]":
         """Select distinct native-session and bearer-token local transports.
 
-        Args:
-            binding: The proof-of-possession cookie configuration bound to each session.
-            session_auth: Override the bundled native session backend.
-            session_resolver: Optional one-read authoritative session resolver.
-            key_ring: The signing keys and issuer for local access tokens.
-            token_audience: The audience claim local access tokens are issued for.
-            token_client_id: The client identifier recorded on issued tokens.
-            access_token_lifetime: How long an issued access token stays valid.
-            access_token_revocation: Optional lookup for revoked local access-token identifiers.
-            accounts: The application store implementing every local account capability.
-            secrets: The stable cryptographic inputs for purpose tokens and, in
-                token profiles, refresh tokens and receipts.
-            password_hasher: Override the Argon2 hasher, for example to tune its
-                cost parameters.
-            password_policy: Optional password policy validating lengths, shapes,
-                compromised lists, or identifier overlaps.
-            registration: The self-service registration policy. Registration is
-                disabled unless a policy allows it.
-            route_prefix: The path the generated route tree is mounted under.
-            register_routes: Build the services without generating routes when
-                ``False``, so an application can mount its own controllers.
-            docs: Application-owned OpenAPI documentation for the generated
-                routes: tag renames, tag descriptions, and optional operation-id
-                and route-name transforms.
-            rate_limiter: Override the bundled store-backed limiter, or pass
-                ``UnlimitedRateLimiter`` to limit only at the edge.
-            events: The sink offered every observational security event.
-            client_key: Derive the rate-limit client bucket from a connection. The
-                default trusts only the peer address, never a forwarding header.
-                A misconfigured proxy-aware extractor can collapse unrelated
-                clients into one bucket or return ``None`` and remove the bucket.
-
-        Returns:
-            A configuration that generates both session and token routes. Password
-            change is served on ``/password/change`` for sessions and
-            ``/token/password/change`` for bearers.
+        Stores and secrets may be omitted here when shared via ``SecurityConfig``
+        and supplied later through :meth:`LocalAuthConfig.bind_runtime`.
         """
+        default_hasher = (
+            Argon2PasswordHasher(worker_limits=key_ring.worker_limits)
+            if password_hasher is None and isinstance(key_ring, LocalKeyRing)
+            else (Argon2PasswordHasher() if password_hasher is None else password_hasher)
+        )
         return LocalAuthConfig(
             mode=LocalAuthMode.HYBRID,
             accounts=accounts,
+            credentials=credentials,
+            sessions=sessions,
+            refresh_tokens=refresh_tokens,
+            invitations=invitations,
+            store=store,
+            secret=secret,
             secrets=secrets,
             binding=binding,
             key_ring=key_ring,
             token_audience=token_audience,
             token_client_id=token_client_id,
             access_token_lifetime=access_token_lifetime,
+            revoke_access_tokens=revoke_access_tokens,
             access_token_revocation=access_token_revocation,
             session_auth=session_auth,
-            session_resolver=session_resolver,
-            password_hasher=(
-                Argon2PasswordHasher(worker_limits=key_ring.worker_limits)
-                if password_hasher is None
-                else password_hasher
-            ),
+            password_hasher=default_hasher,
             password_policy=PasswordPolicy() if password_policy is None else password_policy,
             registration=registration,
             route_prefix=route_prefix,
@@ -836,4 +1039,7 @@ class LocalAuth:
             rate_limiter=rate_limiter,
             events=NoOpSecurityEventSink() if events is None else events,
             client_key=client_key,
+            on_notify=on_notify,
+            on_login=on_login,
+            on_register=on_register,
         )

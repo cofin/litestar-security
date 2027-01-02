@@ -1,5 +1,6 @@
 """Close-code coordination and the supervised lifetime of a connection."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -7,7 +8,6 @@ from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING, Literal, cast
 
-from anyio import Lock, create_task_group, sleep
 from litestar.exceptions import NotAuthorizedException, PermissionDeniedException
 
 if TYPE_CHECKING:
@@ -101,7 +101,7 @@ class WebSocketCloseCoordinator:
 
     send_callable: "Send" = field(repr=False)
     state: Literal["pending", "accepted", "closing", "closed"] = field(default="pending", init=False)
-    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     async def send(self, message: "Message") -> None:
         """Forward one event unless a terminal close already won."""
@@ -130,7 +130,17 @@ class WebSocketCloseCoordinator:
             return True
 
 
-async def supervise_websocket_lifetime(  # noqa: C901, PLR0913 - explicit race branches and injectable scheduler inputs
+async def _await_coroutine(awaitable: Awaitable[None]) -> None:
+    await awaitable
+
+
+def _cancel_tasks(tasks: list[asyncio.Task[None]]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+
+
+async def supervise_websocket_lifetime(  # noqa: C901
     handler: Callable[[], Awaitable[None]],
     *,
     expires_at: datetime | None,
@@ -142,7 +152,7 @@ async def supervise_websocket_lifetime(  # noqa: C901, PLR0913 - explicit race b
     refresh: Callable[[], Awaitable[None]] | None = None,
     refresh_interval: timedelta | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    sleeper: Callable[[float], Awaitable[None]] = sleep,
+    sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
     """Run a handler with at most one non-polling credential-expiry task."""
     if expires_at is None and revocation_wait is None and refresh is None:
@@ -153,20 +163,26 @@ async def supervise_websocket_lifetime(  # noqa: C901, PLR0913 - explicit race b
         await coordinator.close(code=unauthenticated_close_code, reason="credential_expired")
         return
 
+    closed_by_supervisor = False
+    tasks: list[asyncio.Task[None]] = []
+
+    async def close_and_cancel(*, code: int, reason: str) -> None:
+        nonlocal closed_by_supervisor
+        await coordinator.close(code=code, reason=reason)
+        closed_by_supervisor = True
+        _cancel_tasks(tasks)
+
     async def expire() -> None:
         await sleeper(cast("float", delay))
-        await coordinator.close(code=unauthenticated_close_code, reason="credential_expired")
-        task_group.cancel_scope.cancel()
+        await close_and_cancel(code=unauthenticated_close_code, reason="credential_expired")
 
     async def revoke() -> None:
         try:
             await cast("Callable[[], Awaitable[None]]", revocation_wait)()
-        except Exception:  # noqa: BLE001 - application revocation failures are one sanitized transient outage
-            await coordinator.close(code=unavailable_close_code, reason="verification_unavailable")
-            task_group.cancel_scope.cancel()
+        except Exception:  # noqa: BLE001
+            await close_and_cancel(code=unavailable_close_code, reason="verification_unavailable")
             return
-        await coordinator.close(code=unauthenticated_close_code, reason="credential_revoked")
-        task_group.cancel_scope.cancel()
+        await close_and_cancel(code=unauthenticated_close_code, reason="credential_revoked")
 
     async def refresh_snapshots() -> None:
         interval = cast("timedelta", refresh_interval).total_seconds()
@@ -175,22 +191,25 @@ async def supervise_websocket_lifetime(  # noqa: C901, PLR0913 - explicit race b
             try:
                 await cast("Callable[[], Awaitable[None]]", refresh)()
             except (NotAuthorizedException, PermissionDeniedException):
-                await coordinator.close(code=unauthorized_close_code, reason="authorization_denied")
-                task_group.cancel_scope.cancel()
+                await close_and_cancel(code=unauthorized_close_code, reason="authorization_denied")
                 return
-            except Exception:  # noqa: BLE001 - application refresh failures are one sanitized transient outage
-                await coordinator.close(code=unavailable_close_code, reason="verification_unavailable")
-                task_group.cancel_scope.cancel()
+            except Exception:  # noqa: BLE001
+                await close_and_cancel(code=unavailable_close_code, reason="verification_unavailable")
                 return
 
-    async with create_task_group() as task_group:
-        if delay is not None:
-            task_group.start_soon(expire)
-        if revocation_wait is not None:
-            task_group.start_soon(revoke)
-        if refresh is not None:
-            task_group.start_soon(refresh_snapshots)
-        try:
-            await handler()
-        finally:
-            task_group.cancel_scope.cancel()
+    handler_task = asyncio.create_task(_await_coroutine(handler()))
+    tasks.append(handler_task)
+    if delay is not None:
+        tasks.append(asyncio.create_task(expire()))
+    if revocation_wait is not None:
+        tasks.append(asyncio.create_task(revoke()))
+    if refresh is not None:
+        tasks.append(asyncio.create_task(refresh_snapshots()))
+    try:
+        await handler_task
+    except asyncio.CancelledError:
+        if not closed_by_supervisor:
+            raise
+    finally:
+        _cancel_tasks(tasks)
+        await asyncio.gather(*tasks, return_exceptions=True)

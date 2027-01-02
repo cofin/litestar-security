@@ -1,18 +1,16 @@
 """Native Litestar route bundle for interactive OAuth provider lifecycles."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import msgspec
 from litestar import Controller, Request, Response, Router, get, post
 from litestar.datastructures import CacheControlHeader, Cookie
 from litestar.di import NamedDependency
-from litestar.enums import RequestEncodingType
 from litestar.exceptions import (
     ClientException,
     HTTPException,
@@ -21,9 +19,9 @@ from litestar.exceptions import (
     ServiceUnavailableException,
     TooManyRequestsException,
 )
-from litestar.exceptions.responses import create_exception_response  # pyright: ignore[reportUnknownVariableType] - Litestar returns an unparameterized Response
+from litestar.exceptions.responses import create_exception_response
 from litestar.openapi.datastructures import ResponseSpec
-from litestar.params import Body, FromPath, FromQuery, JSONBody, QueryParameter, SkipValidation
+from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter, SkipValidation, URLEncodedBody
 from litestar.response import Redirect
 from litestar.status_codes import (
     HTTP_200_OK,
@@ -35,19 +33,28 @@ from litestar.status_codes import (
     HTTP_429_TOO_MANY_REQUESTS,
     HTTP_503_SERVICE_UNAVAILABLE,
 )
+from litestar.stores.base import Store
 
 from litestar_security._compat import make_provider, resolve_exception_handler, resolve_exception_handlers
 from litestar_security._docs import ROUTE_TAGS, RouteDocs, apply_route_docs, raised_denial
 from litestar_security._dto import apply_wire_dtos
-from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, FrozenDict
+from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, FrozenDict, scope_state
+from litestar_security._store import _SecurityStore, coerce_store
+from litestar_security._validation import is_aware_datetime, normalize_route_prefix, strict_text
 from litestar_security.accounts import (
+    AccountStore,
+    CredentialStore,
     RateLimited,
     RateLimitGuard,
-    SecurityEpochStore,
+    SecurityEvent,
+    SessionStore,
     StepUpCredential,
     trusted_client_key,
 )
+from litestar_security.accounts._internal import new_event_id
+from litestar_security.accounts._operations import OUTCOME_REVOKED, REFRESH_REVOKE, SESSION_REVOKE
 from litestar_security.accounts._sessions import request_transport_binding
+from litestar_security.accounts._stores import is_async_callback
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable, public, required
 from litestar_security.context import AuthenticationEvidence, Principal
 from litestar_security.providers.oauth._accounts import (
@@ -55,6 +62,7 @@ from litestar_security.providers.oauth._accounts import (
     LinkedProviderAccount,
     OAuthAccountError,
     OAuthAccountService,
+    OAuthLinkHook,
     OAuthLinkProof,
     UnlinkStatus,
 )
@@ -76,16 +84,20 @@ from litestar_security.providers.oauth._transactions import (
     OAUTH_BINDING_COOKIE_NAME,
     InvalidOAuthCallback,
     OAuthOperation,
+    OAuthRedirectPolicy,
     OAuthTransaction,
     OAuthTransactionService,
     OAuthTransactionUnavailable,
     SecretStr,
+    frontchannel_marker_key,
     oauth_binding_cookie,
 )
 from litestar_security.schema import WirePolicy, WireStruct
 
 if TYPE_CHECKING:
-    from litestar_security.accounts import StepUpService
+    from litestar_security._crypto import SecretKeyRing
+    from litestar_security.accounts import LocalAuthService, StepUpService
+    from litestar_security.providers.jwt import JWTClaims, JWTVerifier
 
 
 __all__ = (
@@ -94,6 +106,7 @@ __all__ = (
     "OAuthCallbackOutcome",
     "OAuthConfig",
     "OAuthConfirmation",
+    "OAuthController",
     "OAuthFormPostCallback",
     "OAuthLifecycle",
     "OAuthLifecycleService",
@@ -113,7 +126,6 @@ __all__ = (
     "OIDCLogoutLifecycleService",
     "OIDCLogoutTokenConsumer",
     "OIDCReauthenticationPolicy",
-    "OIDCSessionLogoutStore",
     "StepUpOAuthAuthorizer",
     "build_oauth_routes",
 )
@@ -128,6 +140,8 @@ _MAXIMUM_TCP_PORT = 65_535
 _MAXIMUM_SECURITY_EPOCH = 9_223_372_036_854_775_807
 _MAXIMUM_REAUTHENTICATION_AGE = 600
 _CALLBACK_RETURN_TO_STATE_KEY = "litestar_security.oauth.callback_return_to"
+_OIDC_LOGOUT_NAMESPACE = "oidc_logout"
+_DEFAULT_SESSION_TTL = timedelta(days=14)
 _OAUTH_RESPONSE_MODES: frozenset[OAuthResponseMode] = frozenset({"query", "form_post"})
 _ACCESS_DENIED_ERRORS: frozenset[str] = frozenset({"access_denied", "user_cancelled_authorize"})
 
@@ -150,38 +164,29 @@ class OAuthOperationSummary(WireStruct, frozen=True, kw_only=True, omit_defaults
 class OAuthLink(WireStruct, frozen=True, kw_only=True):
     """Purpose-bound link request."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"step_up_grant"})
+
     step_up_grant: str
     return_to: str = "/"
-
-    def __repr__(self) -> str:
-        """Redact the one-time step-up credential."""
-        return f"{type(self).__name__}(step_up_grant=<redacted>, return_to={self.return_to!r})"
 
 
 class OAuthScopeUpgrade(WireStruct, frozen=True, kw_only=True):
     """Incremental provider-scope request."""
+
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"step_up_grant"})
 
     provider_account_id: str
     scopes: frozenset[str]
     step_up_grant: str
     return_to: str = "/"
 
-    def __repr__(self) -> str:
-        """Redact the one-time step-up credential."""
-        return (
-            f"{type(self).__name__}(provider_account_id={self.provider_account_id!r}, "
-            f"scopes={self.scopes!r}, step_up_grant=<redacted>, return_to={self.return_to!r})"
-        )
-
 
 class OAuthStepUp(WireStruct, frozen=True, kw_only=True):
     """Provider-account action requiring fresh step-up."""
 
-    step_up_grant: str
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"step_up_grant"})
 
-    def __repr__(self) -> str:
-        """Redact the one-time step-up credential."""
-        return f"{type(self).__name__}(step_up_grant=<redacted>)"
+    step_up_grant: str
 
 
 class OAuthConfirmation(WireStruct, frozen=True, kw_only=True):
@@ -195,6 +200,7 @@ class OAuthFormPostCallback(WireStruct, frozen=True, kw_only=True, forbid_unknow
 
     __wire_casing__: ClassVar[bool] = False
     """The provider posts specification-defined OAuth form fields, so no wire policy may rename them."""
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"state", "code", "id_token", "user"})
 
     state: str | None = None
     code: str | None = None
@@ -203,32 +209,19 @@ class OAuthFormPostCallback(WireStruct, frozen=True, kw_only=True, forbid_unknow
     id_token: str | None = None
     user: str | None = None
 
-    def __repr__(self) -> str:
-        """Redact state, authorization code, ID token, and first-login user JSON."""
-        state_repr = "None" if self.state is None else "<redacted>"
-        code_repr = "None" if self.code is None else "<redacted>"
-        id_token_repr = "None" if self.id_token is None else "<redacted>"
-        user_repr = "None" if self.user is None else "<redacted>"
-        return (
-            f"{type(self).__name__}(state={state_repr}, code={code_repr}, "
-            f"error={self.error!r}, id_token={id_token_repr}, user={user_repr})"
-        )
-
 
 class OIDCBackchannelLogout(WireStruct, frozen=True, kw_only=True):
     """OIDC back-channel logout token form, decoded from a form-encoded body."""
 
     __wire_casing__: ClassVar[bool] = False
     """The provider sends the member name the specification defines, so no policy may rename it."""
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"logout_token"})
 
     logout_token: str
 
-    def __repr__(self) -> str:
-        """Redact the signed logout token."""
-        return f"{type(self).__name__}(logout_token=<redacted>)"
 
-
-class OAuthAuthorization(msgspec.Struct, frozen=True, kw_only=True):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OAuthAuthorization:
     """Authorization redirect and dedicated browser-binding cookie."""
 
     url: str
@@ -264,7 +257,8 @@ class OAuthReauthenticationOutcome(WireStruct, frozen=True, kw_only=True):
     credential: StepUpCredential
 
 
-class OAuthLogout(msgspec.Struct, frozen=True, kw_only=True):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OAuthLogout:
     """Local logout confirmation plus optional validated provider redirect."""
 
     detail: str = "Logged out."
@@ -497,39 +491,6 @@ class OIDCLogoutTokenConsumer(Protocol):
 
 
 @runtime_checkable
-class OIDCSessionLogoutStore(Protocol):
-    """Atomically consume a verified logout ``jti`` and revoke mapped sessions."""
-
-    async def consume_backchannel(self, identity: OIDCLogoutIdentity, *, now: datetime) -> int | None:
-        """Consume jti and revoke sessions atomically, returning none on replay."""
-        ...  # pragma: no cover
-
-    async def revoke_frontchannel(
-        self, provider: str, issuer: str, session_id: str, *, binding: str, now: datetime
-    ) -> int | None:
-        """Atomically consume the one-shot front-channel marker and revoke owned sessions.
-
-        An implementation must revoke only the sessions that the presented
-        browser binding owns for the exact ``(provider, issuer, session_id)``
-        tuple, and must consume the replay marker in the same operation, so a
-        repeated or unowned request observes ``None`` instead of a second
-        revocation.
-
-        Args:
-            provider: Configured provider name.
-            issuer: The already-validated configured issuer.
-            session_id: The provider session identifier being revoked.
-            binding: The browser-binding value presented by the caller.
-            now: The aware revocation time.
-
-        Returns:
-            The revoked-session count, or ``None`` for a replayed or unowned
-            request.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
 class OAuthStepUpAuthorizer(Protocol):
     """Consume purpose-bound grants and expose current authoritative epochs."""
 
@@ -543,11 +504,12 @@ class OAuthStepUpAuthorizer(Protocol):
         """Return the current authoritative account security epoch."""
         ...  # pragma: no cover
 
-    def session_binding(self, request: Request[Any, Any, Any]) -> str | None:
-        """Return the current transport binding used by callback validation."""
+    @property
+    def session_binding(self) -> Callable[[Request[Any, Any, Any]], str | None]:
+        """Return the current transport binding extractor used by callback validation."""
         ...  # pragma: no cover
 
-    async def issue(  # noqa: PLR0913 - freshness evidence fields remain independently verified
+    async def issue(
         self,
         *,
         account_id: str,
@@ -586,15 +548,15 @@ class StepUpOAuthAuthorizer:
         cls,
         service: "StepUpService",
         *,
-        epochs: SecurityEpochStore,
+        epochs: AccountStore[Any],
         transport_binding: Callable[[Request[Any, Any, Any]], bytes | None] | None = None,
         session_binding: Callable[[Request[Any, Any, Any]], str | None] | None = None,
     ) -> "StepUpOAuthAuthorizer":
-        """Build an OAuth step-up authorizer from ``StepUpService`` and ``SecurityEpochStore``.
+        """Build an OAuth step-up authorizer from ``StepUpService`` and ``AccountStore``.
 
         Args:
             service: Step-up grant service shared with the generated step-up route.
-            epochs: Authoritative security-epoch store.
+            epochs: Authoritative account store providing ``current_epoch``.
             transport_binding: Optional request-to-transport binding extractor.
                 Defaults to the generated step-up route's derivation
                 (``Authorization`` header, then attached Litestar session
@@ -608,10 +570,10 @@ class StepUpOAuthAuthorizer:
 
         Raises:
             ImproperlyConfiguredException: If ``epochs`` does not implement
-                ``SecurityEpochStore`` or any dependency is invalid.
+                ``AccountStore`` or any dependency is invalid.
         """
-        if not isinstance(cast("object", epochs), SecurityEpochStore):
-            message = "OAuth step-up authorizer epochs must implement SecurityEpochStore"
+        if not isinstance(cast("object", epochs), AccountStore):
+            message = "OAuth step-up authorizer epochs must implement AccountStore"
             raise ImproperlyConfiguredException(detail=message)
         return cls(
             service=service,
@@ -657,7 +619,7 @@ class StepUpOAuthAuthorizer:
                 purpose=purpose,
                 transport_binding=binding,
             )
-        except Exception:  # noqa: BLE001 - a service failure must not escape as an OAuth decision
+        except Exception:  # noqa: BLE001
             raise self._step_up_unavailable() from None
         if isinstance(result, InvalidCredentials):
             raise NotAuthorizedException(detail="Fresh step-up authentication required")
@@ -665,7 +627,7 @@ class StepUpOAuthAuthorizer:
             raise self._step_up_unavailable()
         try:
             session_binding = self.session_binding(request)
-        except Exception:  # noqa: BLE001 - application-owned binding failures fail closed
+        except Exception:  # noqa: BLE001
             raise self._step_up_unavailable() from None
         if session_binding is not None and (session_binding.__class__ is not str or not session_binding):
             raise self._step_up_unavailable()
@@ -685,7 +647,7 @@ class StepUpOAuthAuthorizer:
         """
         try:
             epoch = await self.current_epoch(account_id)
-        except Exception:  # noqa: BLE001 - epoch lookups are application-owned availability boundaries
+        except Exception:  # noqa: BLE001
             raise self._step_up_unavailable() from None
         if not isinstance(epoch, int) or isinstance(epoch, bool):
             raise self._step_up_unavailable()
@@ -693,7 +655,7 @@ class StepUpOAuthAuthorizer:
             raise self._step_up_unavailable()
         return epoch
 
-    async def issue(  # noqa: PLR0913 - freshness evidence fields remain independently verified
+    async def issue(
         self,
         *,
         account_id: str,
@@ -728,7 +690,7 @@ class StepUpOAuthAuthorizer:
     def _transport_binding(self, request: Request[Any, Any, Any]) -> bytes:
         try:
             binding = self.transport_binding(request)
-        except Exception:  # noqa: BLE001 - application-owned binding failures fail closed
+        except Exception:  # noqa: BLE001
             raise self._step_up_unavailable() from None
         if binding is None or binding.__class__ is not bytes or not binding:
             raise NotAuthorizedException(detail="Fresh step-up authentication required")
@@ -768,7 +730,7 @@ class OAuthLifecycle(Protocol):
         """Return the exact configured interactive provider names."""
         ...  # pragma: no cover
 
-    async def begin(  # noqa: PLR0913 - every transaction and request binding remains explicit
+    async def begin(
         self,
         *,
         provider: str,
@@ -845,7 +807,7 @@ class OAuthLifecycleService:
 
     __slots__ = ("_closed", "_registrations", "accounts", "clock", "local", "step_up", "transactions")
 
-    def __init__(  # noqa: PLR0913 - lifecycle dependencies remain explicit and independently replaceable
+    def __init__(
         self,
         *,
         registrations: tuple[OAuthProviderRegistration, ...],
@@ -891,7 +853,7 @@ class OAuthLifecycleService:
         """Return all callback response modes configured across registered providers."""
         return frozenset(registration.response_mode for registration in self._registrations.values())
 
-    async def begin(  # noqa: PLR0913 - all transaction bindings remain explicit
+    async def begin(
         self,
         *,
         provider: str,
@@ -909,7 +871,7 @@ class OAuthLifecycleService:
         if operation is OAuthOperation.SCOPE_UPGRADE:
             if account_id is None or provider_account_id is None or not scopes:
                 raise OAuthAccountError
-            linked = await self.accounts.store.resolve_provider_account(account_id, provider)
+            linked = await self.accounts.resolve_provider_account(account_id, provider)
             if linked is None or linked.provider_account_id != provider_account_id:
                 raise OAuthAccountError
             missing_scopes = scopes.difference(linked.grant.scopes)
@@ -946,19 +908,7 @@ class OAuthLifecycleService:
             binding_cookie=self._binding_cookie_for(registration, start.browser_binding),
         )
 
-    async def callback(
-        self, *, provider: str, code: str, state: str, request: Request[Any, Any, Any]
-    ) -> OAuthOperationSummary | OAuthReauthenticationOutcome | OAuthRevalidationOutcome | Response[Any]:
-        """Adapt a neutral callback outcome to its JSON response."""
-        outcome = await self.complete_callback(provider=provider, code=code, state=state, request=request)
-        if isinstance(outcome, (OAuthRevalidationOutcome, OAuthReauthenticationOutcome)):
-            return outcome
-        if outcome.operation is OAuthOperation.LOGIN:
-            return await self.establish_login(outcome, request=request)
-        detail = "Linked." if outcome.operation is OAuthOperation.LINK else "Scopes updated."
-        return OAuthOperationSummary(detail=detail, provider_account_id=outcome.linked.provider_account_id)
-
-    async def complete_callback(  # noqa: PLR0913 - callback inputs and form_post metadata remain explicit
+    async def complete_callback(
         self,
         *,
         provider: str,
@@ -1124,7 +1074,7 @@ class OAuthLifecycleService:
         """Consume step-up and revoke the exact account-owned provider grant."""
         registration = self._registration(provider)
         await self._authorize(step_up_grant, account_id, "oauth-provider-token-management", request)
-        linked = await self.accounts.store.resolve_provider_account(account_id, provider)
+        linked = await self.accounts.resolve_provider_account(account_id, provider)
         if linked is None:
             raise OAuthAccountError
         await self.accounts.revoke(linked.provider_account_id, registration.provider, now=self._now())
@@ -1138,20 +1088,20 @@ class OAuthLifecycleService:
             return OAuthLogout()
         parameters: dict[str, str] = {"post_logout_redirect_uri": cast("str", registration.post_logout_redirect_uri)}
         try:
-            linked = await self.accounts.store.resolve_provider_account(account_id, provider)
+            linked = await self.accounts.resolve_provider_account(account_id, provider)
             stored = (
-                await self.accounts.store.get_tokens(linked.provider_account_id, now=self._now())
+                await self.accounts.get_tokens(linked.provider_account_id, now=self._now())
                 if linked is not None
                 else None
             )
-        except Exception:  # noqa: BLE001 - local logout remains successful when optional provider state is unavailable
+        except Exception:  # noqa: BLE001
             stored = None
         if stored is not None and stored.tokens.id_token is not None:
             parameters["id_token_hint"] = stored.tokens.id_token.get_secret_value()
         separator = "&" if "?" in registration.end_session_endpoint else "?"
         return OAuthLogout(redirect_url=f"{registration.end_session_endpoint}{separator}{urlencode(parameters)}")
 
-    async def _begin_confirmation(  # noqa: PLR0913 - every trust binding is explicit
+    async def _begin_confirmation(
         self,
         *,
         provider: str,
@@ -1162,7 +1112,7 @@ class OAuthLifecycleService:
         request: Request[Any, Any, Any],
     ) -> OAuthAuthorization:
         registration = self._registration(provider)
-        linked = await self.accounts.store.resolve_provider_account(account_id, provider)
+        linked = await self.accounts.resolve_provider_account(account_id, provider)
         if linked is None or self.step_up is None:
             raise NotAuthorizedException(detail="Provider confirmation is unavailable")
         policy = registration.reauthentication.get(purpose or "")
@@ -1217,7 +1167,7 @@ class OAuthLifecycleService:
         ):
             raise OAuthAccountError
         current_epoch = await self.step_up.current_security_epoch(transaction.account_id)
-        linked = await self.accounts.store.resolve_provider_account(transaction.account_id, transaction.provider)
+        linked = await self.accounts.resolve_provider_account(transaction.account_id, transaction.provider)
         if (
             current_epoch != transaction.security_epoch
             or linked is None
@@ -1279,8 +1229,7 @@ class OAuthLifecycleService:
 
     @staticmethod
     def _record_return_to(request: Request[Any, Any, Any], return_to: str) -> None:
-        scope = cast("dict[str, Any]", request.scope)
-        scope.setdefault("state", {})[_CALLBACK_RETURN_TO_STATE_KEY] = return_to
+        scope_state(request.scope)[_CALLBACK_RETURN_TO_STATE_KEY] = return_to
 
     @staticmethod
     def _binding_cookie_for(registration: OAuthProviderRegistration, binding: SecretStr) -> Cookie:
@@ -1340,29 +1289,43 @@ class OAuthLifecycleService:
 class OIDCLogoutLifecycleService:
     """Concrete verified OIDC front- and back-channel local logout workflow."""
 
-    __slots__ = ("client_key", "clock", "consumer", "provider_issuers", "rate_limits", "sessions")
+    __slots__ = (
+        "_store",
+        "client_key",
+        "clock",
+        "consumer",
+        "event_ids",
+        "provider_issuers",
+        "rate_limits",
+        "sessions",
+        "store",
+    )
 
-    def __init__(  # noqa: PLR0913 - logout dependencies remain explicit and independently replaceable
+    def __init__(
         self,
         *,
         provider_issuers: Mapping[str, str],
         consumer: OIDCLogoutTokenConsumer,
-        sessions: OIDCSessionLogoutStore,
+        sessions: SessionStore[Any],
+        store: Store | _SecurityStore,
         rate_limits: RateLimitGuard | None = None,
         client_key: Callable[[Request[Any, Any, Any]], str | None] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        event_ids: Callable[[], str] = new_event_id,
     ) -> None:
         """Build one fixed-issuer logout service.
 
         Args:
             provider_issuers: Exact configured issuer per provider.
             consumer: Logout-token verifier that yields a verified identity and ``jti``.
-            sessions: Store that atomically consumes that ``jti`` and revokes mapped sessions.
+            sessions: Durable session store supporting external OIDC revocation.
+            store: Litestar store holding single-use ``jti`` and front-channel markers.
             rate_limits: Optional budget consumed by each front-channel attempt.
             client_key: Trusted client identity extractor for the rate-limit
                 client bucket, defaulting to the peer address without trusting
                 any forwarding header.
             clock: Source of the current aware time.
+            event_ids: Factory producing unique security event identifiers.
         """
         if (
             not provider_issuers
@@ -1371,35 +1334,85 @@ class OIDCLogoutLifecycleService:
                 for provider, issuer in provider_issuers.items()
             )
             or not isinstance(cast("object", consumer), OIDCLogoutTokenConsumer)
-            or not isinstance(cast("object", sessions), OIDCSessionLogoutStore)
+            or not isinstance(cast("object", sessions), SessionStore)
             or (rate_limits is not None and rate_limits.__class__ is not RateLimitGuard)
             or (client_key is not None and not callable(client_key))
             or not callable(clock)
+            or not callable(event_ids)
         ):
             message = "OIDC logout service configuration is invalid"
             raise ImproperlyConfiguredException(detail=message)
+        self._store = coerce_store(store, clock=clock, label="OIDC logout store")
         self.provider_issuers = dict(provider_issuers)
         self.consumer = consumer
         self.sessions = sessions
+        self.store = store
         self.rate_limits = rate_limits
         self.client_key = trusted_client_key if client_key is None else client_key
         self.clock = clock
+        self.event_ids = event_ids
 
     @property
     def provider_names(self) -> frozenset[str]:
         """Return providers supporting OIDC logout."""
         return frozenset(self.provider_issuers)
 
+    async def register_frontchannel_marker(
+        self, provider: str, issuer: str, session_id: str, *, binding: str, ttl: timedelta
+    ) -> None:
+        """Record a front-channel logout ownership marker for one browser binding."""
+        configured_issuer = self._issuer(provider)
+        if issuer != configured_issuer or not strict_text(session_id) or not strict_text(binding):
+            message = "OIDC front-channel logout marker parameters are invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        if ttl.__class__ is not timedelta or ttl <= timedelta():
+            message = "OIDC front-channel logout marker TTL must be positive"
+            raise ImproperlyConfiguredException(detail=message)
+        await self._store.put(
+            _OIDC_LOGOUT_NAMESPACE,
+            frontchannel_marker_key(provider, issuer, session_id, binding),
+            b"1",
+            ttl=ttl,
+            overwrite=True,
+        )
+
     async def backchannel(self, provider: str, logout_token: str) -> OAuthOperationSummary:
-        """Verify a logout token, check its issuer, then consume and revoke through the store."""
-        self._issuer(provider)
+        """Verify a logout token, claim its ``jti``, then revoke matching sessions."""
+        configured_issuer = self._issuer(provider)
         now = self._now()
         identity = await self.consumer.consume(provider, logout_token, now=now)
-        if identity.provider != provider or identity.issuer != self.provider_issuers[provider]:
+        if (
+            identity.provider != provider
+            or identity.issuer != configured_issuer
+            or not is_aware_datetime(identity.expires_at)
+            or identity.expires_at <= now
+        ):
             raise NotAuthorizedException(detail="OIDC logout token is invalid")
-        revoked = await self.sessions.consume_backchannel(identity, now=now)
-        if revoked is None:
+        try:
+            claimed = await self._store.put(
+                _OIDC_LOGOUT_NAMESPACE,
+                f"jti:{provider}:{identity.token_id}",
+                b"1",
+                ttl=identity.expires_at - now,
+                overwrite=False,
+            )
+        except Exception:  # noqa: BLE001
+            raise ServiceUnavailableException(detail="OIDC logout is unavailable") from None
+        if not claimed:
             raise NotAuthorizedException(detail="OIDC logout token is invalid")
+        event = self._event(
+            now, operation=SESSION_REVOKE, outcome=OUTCOME_REVOKED, mechanism=f"oidc:{provider}:backchannel"
+        )
+        try:
+            revoked = await self.sessions.revoke_by_external_sid(
+                provider=provider,
+                issuer=identity.issuer,
+                subject=identity.subject,
+                external_sid=identity.session_id,
+                event=event,
+            )
+        except Exception:  # noqa: BLE001
+            raise ServiceUnavailableException(detail="OIDC logout is unavailable") from None
         return OAuthOperationSummary(detail="OIDC sessions revoked.", revoked_sessions=revoked)
 
     async def frontchannel(
@@ -1442,12 +1455,35 @@ class OIDCLogoutLifecycleService:
             raise NotAuthorizedException(detail="OIDC logout request is invalid")
         now = self._now()
         try:
-            revoked = await self.sessions.revoke_frontchannel(provider, issuer, session_id, binding=binding, now=now)
-        except Exception:  # noqa: BLE001 - an unavailable store must answer 503 without leaking store internals
+            marker = await self._store.pop(
+                _OIDC_LOGOUT_NAMESPACE, frontchannel_marker_key(provider, issuer, session_id, binding)
+            )
+        except Exception:  # noqa: BLE001
             raise ServiceUnavailableException(detail="OIDC logout is unavailable") from None
-        if revoked is None:
+        if marker is None:
             raise NotAuthorizedException(detail="OIDC logout request is invalid")
+        event = self._event(
+            now, operation=SESSION_REVOKE, outcome=OUTCOME_REVOKED, mechanism=f"oidc:{provider}:frontchannel"
+        )
+        try:
+            revoked = await self.sessions.revoke_by_external_sid(
+                provider=provider, issuer=issuer, external_sid=session_id, event=event
+            )
+        except Exception:  # noqa: BLE001
+            raise ServiceUnavailableException(detail="OIDC logout is unavailable") from None
         return OAuthOperationSummary(detail="OIDC sessions revoked.", revoked_sessions=revoked)
+
+    def _event(self, occurred_at: datetime, *, operation: str, outcome: str, mechanism: str) -> SecurityEvent:
+        event_id = self.event_ids()
+        if not strict_text(event_id):
+            raise ServiceUnavailableException(detail="OIDC logout is unavailable")
+        return SecurityEvent(
+            event_id=event_id.strip(),
+            occurred_at=occurred_at,
+            operation=operation,
+            outcome=outcome,
+            mechanism=mechanism,
+        )
 
     def _issuer(self, provider: str) -> str:
         issuer = self.provider_issuers.get(provider)
@@ -1459,8 +1495,8 @@ class OIDCLogoutLifecycleService:
         """Return the client bucket key, degrading to sid-only limiting when extraction fails."""
         try:
             return self.client_key(request)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; degrade, do not fail
-            _LOGGER.error("OIDC logout client key extractor failed")  # noqa: TRY400 - omit untrusted details
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("OIDC logout client key extractor failed")  # noqa: TRY400
             return None
 
     def _now(self) -> datetime:
@@ -1472,21 +1508,35 @@ class OAuthConfig:
 
     __slots__ = (
         "_route_handlers",
+        "allowed_return_to",
         "callback_redirect",
         "docs",
         "failure_redirect",
         "oauth_service",
+        "oidc_logout_verifiers",
         "oidc_service",
+        "on_oauth_link",
+        "providers",
+        "provision_unknown",
+        "redirects",
         "register_routes",
         "response_modes",
         "route_prefix",
+        "transport",
     )
 
-    def __init__(  # noqa: PLR0913 - each generated-route setting is independently optional
+    def __init__(
         self,
         *,
-        oauth_service: OAuthLifecycle,
+        oauth_service: OAuthLifecycle | None = None,
+        providers: Sequence[OAuthProviderRegistration] | None = None,
         oidc_service: OIDCLogoutLifecycleService | None = None,
+        oidc_logout_verifiers: "Mapping[str, JWTVerifier[JWTClaims]] | None" = None,
+        allowed_return_to: Sequence[str] = ("/",),
+        redirects: OAuthRedirectPolicy | None = None,
+        provision_unknown: bool = False,
+        transport: Literal["session", "tokens"] | None = None,
+        on_oauth_link: OAuthLinkHook | None = None,
         route_prefix: str = "/auth",
         register_routes: bool = True,
         callback_redirect: bool = True,
@@ -1498,7 +1548,14 @@ class OAuthConfig:
 
         Args:
             oauth_service: Shared route and custom-controller service.
+            providers: Declarative provider registrations bound later via :meth:`bind_runtime`.
             oidc_service: Optional verified OIDC logout workflow.
+            oidc_logout_verifiers: Declarative per-provider JWT verifiers for OIDC logout.
+            allowed_return_to: Relative or same-origin destinations allowed when ``redirects`` is omitted.
+            redirects: Explicit OAuth redirect policy overriding derived callback and return destinations.
+            provision_unknown: Whether unknown OAuth identities provision new accounts on login.
+            transport: Optional explicit local transport (``"session"`` or ``"tokens"``).
+            on_oauth_link: Optional async hook invoked post-commit when an account is linked.
             route_prefix: Absolute non-root mount path.
             register_routes: Whether the plugin installs generated routes.
             callback_redirect: Whether the generated callback answers the
@@ -1523,51 +1580,262 @@ class OAuthConfig:
         Raises:
             ImproperlyConfiguredException: If any input is invalid.
         """
-        oauth_service_value = cast("object", oauth_service)
-        if not isinstance(oauth_service_value, OAuthLifecycle):
+        if (oauth_service is None) == (providers is None):
+            message = "OAuth configuration requires exactly one of oauth_service or providers"
+            raise ImproperlyConfiguredException(detail=message)
+        normalized_prefix = normalize_route_prefix(route_prefix, label="OAuth route prefix")
+        self._validate_route_options(
+            register_routes=register_routes,
+            callback_redirect=callback_redirect,
+            failure_redirect=failure_redirect,
+            docs=docs,
+        )
+        if oauth_service is not None:
+            names, service_modes = self._validate_bound_service(oauth_service, oidc_logout_verifiers)
+            registrations: tuple[OAuthProviderRegistration, ...] = ()
+            frozen_return_to: tuple[str, ...] = ()
+            frozen_verifiers: Mapping[str, JWTVerifier[JWTClaims]] | None = None
+        else:
+            registrations, names, frozen_return_to, frozen_verifiers, service_modes = self._validate_declarative_config(
+                providers=providers,
+                allowed_return_to=allowed_return_to,
+                redirects=redirects,
+                provision_unknown=provision_unknown,
+                transport=transport,
+                on_oauth_link=on_oauth_link,
+                oidc_logout_verifiers=oidc_logout_verifiers,
+                oidc_service=oidc_service,
+            )
+        if oidc_service is not None and (
+            oidc_service.__class__ is not OIDCLogoutLifecycleService or not oidc_service.provider_names.issubset(names)
+        ):
+            message = "OIDC logout providers are invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        resolved_modes = self._normalize_response_modes(response_mode, service_modes)
+        self.docs = RouteDocs() if docs is None else docs
+        self.callback_redirect = callback_redirect
+        self.failure_redirect = failure_redirect
+        self.oauth_service = oauth_service
+        self.providers = registrations
+        self.allowed_return_to = frozen_return_to
+        self.redirects = redirects
+        self.provision_unknown = provision_unknown
+        self.transport = transport
+        self.oidc_logout_verifiers = frozen_verifiers
+        self.on_oauth_link = on_oauth_link
+        self.oidc_service = oidc_service
+        self.route_prefix = normalized_prefix
+        self.register_routes = register_routes
+        self.response_modes = resolved_modes
+        self._route_handlers: dict[tuple[WirePolicy, str], tuple[Router, ...]] = {}
+
+    @classmethod
+    def _validate_route_options(
+        cls, *, register_routes: bool, callback_redirect: bool, failure_redirect: str | None, docs: "RouteDocs | None"
+    ) -> None:
+        if cast("object", register_routes).__class__ is not bool:
+            message = "OAuth route registration flag is invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        if cast("object", callback_redirect).__class__ is not bool:
+            message = "OAuth callback redirect flag is invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        if failure_redirect is not None and not cls._same_site_path(failure_redirect):
+            message = "OAuth failure redirect must be a same-site absolute path"
+            raise ImproperlyConfiguredException(detail=message)
+        if docs is not None and docs.__class__ is not RouteDocs:
+            message = "OAuth documentation metadata must be RouteDocs"
+            raise ImproperlyConfiguredException(detail=message)
+
+    @staticmethod
+    def _validate_bound_service(
+        oauth_service: OAuthLifecycle, oidc_logout_verifiers: "Mapping[str, JWTVerifier[JWTClaims]] | None"
+    ) -> tuple[frozenset[str], frozenset[OAuthResponseMode] | None]:
+        if not isinstance(cast("object", oauth_service), OAuthLifecycle):
             message = "OAuth route service is invalid"
             raise ImproperlyConfiguredException(detail=message)
         names = oauth_service.provider_names
         if not names:
             message = "OAuth providers are invalid"
             raise ImproperlyConfiguredException(detail=message)
-        if oidc_service is not None and (
-            oidc_service.__class__ is not OIDCLogoutLifecycleService or not oidc_service.provider_names.issubset(names)
-        ):
-            message = "OIDC logout providers are invalid"
+        if oidc_logout_verifiers is not None:
+            message = "OAuth configuration cannot combine oidc_logout_verifiers with oauth_service"
             raise ImproperlyConfiguredException(detail=message)
-        normalized_prefix = route_prefix.rstrip("/")
-        if (
-            not normalized_prefix.startswith("/")
-            or "//" in normalized_prefix
-            or any(value in normalized_prefix for value in ("\\", "{", "}", "?", "#"))
-        ):
-            message = "OAuth route prefix is invalid"
+        service_modes = oauth_service.response_modes if isinstance(oauth_service, OAuthLifecycleService) else None
+        return names, service_modes
+
+    @classmethod
+    def _validate_declarative_config(
+        cls,
+        *,
+        providers: Sequence[OAuthProviderRegistration] | None,
+        allowed_return_to: Sequence[str],
+        redirects: OAuthRedirectPolicy | None,
+        provision_unknown: bool,
+        transport: Literal["session", "tokens"] | None,
+        on_oauth_link: OAuthLinkHook | None,
+        oidc_logout_verifiers: "Mapping[str, JWTVerifier[JWTClaims]] | None",
+        oidc_service: OIDCLogoutLifecycleService | None,
+    ) -> tuple[
+        tuple[OAuthProviderRegistration, ...],
+        frozenset[str],
+        tuple[str, ...],
+        "Mapping[str, JWTVerifier[JWTClaims]] | None",
+        frozenset[OAuthResponseMode],
+    ]:
+        registrations = cls._validate_registrations(providers)
+        names = frozenset(registration.provider.name for registration in registrations)
+        frozen_return_to = cls._validate_return_to(allowed_return_to)
+        if redirects is not None and redirects.__class__ is not OAuthRedirectPolicy:
+            message = "OAuth redirect policy is invalid"
             raise ImproperlyConfiguredException(detail=message)
-        register_routes_value = cast("object", register_routes)
-        if register_routes_value.__class__ is not bool:
-            message = "OAuth route registration flag is invalid"
+        transport_value: object = transport
+        if provision_unknown.__class__ is not bool or transport_value not in {None, "session", "tokens"}:
+            message = "OAuth declarative configuration is invalid"
             raise ImproperlyConfiguredException(detail=message)
-        callback_redirect_value = cast("object", callback_redirect)
-        if callback_redirect_value.__class__ is not bool:
-            message = "OAuth callback redirect flag is invalid"
+        if on_oauth_link is not None and not is_async_callback(cast("object", on_oauth_link)):
+            message = "OAuth link hook must be an async callable"
             raise ImproperlyConfiguredException(detail=message)
-        if failure_redirect is not None and not self._same_site_path(failure_redirect):
-            message = "OAuth failure redirect must be a same-site absolute path"
+        frozen_verifiers = cls._validate_logout_verifiers(oidc_logout_verifiers, names=names, oidc_service=oidc_service)
+        service_modes: frozenset[OAuthResponseMode] = frozenset(
+            registration.response_mode for registration in registrations
+        )
+        return registrations, names, frozen_return_to, frozen_verifiers, service_modes
+
+    def bind_runtime(
+        self,
+        *,
+        secret: "SecretKeyRing",
+        store: Store | _SecurityStore,
+        accounts: AccountStore[Any],
+        credentials: CredentialStore,
+        sessions: SessionStore[Any] | None = None,
+        local_auth: "LocalAuthService[Any] | None" = None,
+        step_up: "StepUpService | None" = None,
+        rate_limits: RateLimitGuard | None = None,
+    ) -> "OAuthConfig":
+        """Build and return a runtime-bound copy from a declarative ``OAuthConfig(providers=...)``.
+
+        Args:
+            secret: Application key ring deriving AEAD keys and transaction peppers.
+            store: Shared Litestar store for transactions, front-channel markers, and ``jti`` replay guards.
+            accounts: Consolidated account and security-epoch store.
+            credentials: Consolidated credential store shared across login methods.
+            sessions: Optional durable session store required when ``oidc_logout_verifiers`` is set.
+            local_auth: Local authentication service used to establish sessions or tokens after OAuth login.
+            step_up: Optional step-up service enabling link, unlink, scope upgrade, and reauthentication.
+            rate_limits: Optional rate-limit guard passed to the derived ``OIDCLogoutLifecycleService``.
+
+        Returns:
+            A bound :class:`OAuthConfig` ready to build generated routes.
+
+        Raises:
+            ImproperlyConfiguredException: If already bound or required runtime collaborators are missing.
+        """
+        if self.oauth_service is not None:
+            message = "OAuth runtime is already bound"
             raise ImproperlyConfiguredException(detail=message)
-        resolved_modes = self._normalize_response_modes(response_mode, oauth_service)
-        if docs is not None and docs.__class__ is not RouteDocs:
-            message = "OAuth documentation metadata must be RouteDocs"
+        if local_auth is None:
+            message = "OAuth runtime binding requires local_auth"
             raise ImproperlyConfiguredException(detail=message)
-        self.docs = RouteDocs() if docs is None else docs
-        self.callback_redirect = callback_redirect
-        self.failure_redirect = failure_redirect
-        self.oauth_service = oauth_service
-        self.oidc_service = oidc_service
-        self.route_prefix = normalized_prefix
-        self.register_routes = register_routes
-        self.response_modes = resolved_modes
-        self._route_handlers: dict[tuple[WirePolicy, str], tuple[Router, ...]] = {}
+        security_store = coerce_store(store, label="OAuth store")
+        resolved_redirects = (
+            self.redirects
+            if self.redirects is not None
+            else OAuthRedirectPolicy(
+                callback_uris={
+                    registration.provider.name: frozenset({registration.redirect_uri})
+                    for registration in self.providers
+                },
+                return_to=frozenset(self.allowed_return_to),
+            )
+        )
+        transactions = OAuthTransactionService(
+            store=security_store,
+            protector=secret.aead("oauth-tx"),
+            pepper=secret.pepper("oauth-tx"),
+            redirects=resolved_redirects,
+        )
+        account_service = OAuthAccountService(
+            accounts=accounts,
+            credentials=credentials,
+            protector=secret.aead("oauth-tokens"),
+            provision_unknown=self.provision_unknown,
+            on_oauth_link=self.on_oauth_link,
+        )
+        step_up_authorizer = (
+            StepUpOAuthAuthorizer.from_step_up_service(step_up, epochs=accounts) if step_up is not None else None
+        )
+        from litestar_security.providers.oauth._local import OAuthLocalAuthTransport  # noqa: PLC0415
+
+        token_logout: Callable[[str], Awaitable[None]] | None = None
+        if local_auth.refresh_tokens is not None:
+            refresh_service = local_auth.refresh_tokens
+
+            async def _revoke_tokens(account_id: str) -> None:
+                occurred_at = _aware_utc_now(refresh_service.clock, message="Refresh clock must return aware time")
+                await refresh_service.store.revoke_for_account(
+                    account_id,
+                    event=SecurityEvent(
+                        event_id=new_event_id(),
+                        occurred_at=occurred_at,
+                        operation=REFRESH_REVOKE,
+                        outcome=OUTCOME_REVOKED,
+                        account_id=account_id,
+                        mechanism="oauth:logout",
+                    ),
+                )
+
+            token_logout = _revoke_tokens
+        session_ttl = (
+            timedelta(seconds=local_auth.session_auth.binding.max_age)
+            if local_auth.session_auth is not None
+            else _DEFAULT_SESSION_TTL
+        )
+        local_transport = OAuthLocalAuthTransport(
+            local_auth_service=local_auth,
+            transport=self.transport,
+            token_logout=token_logout,
+            store=security_store,
+            session_ttl=session_ttl,
+        )
+        lifecycle = OAuthLifecycleService(
+            registrations=self.providers,
+            transactions=transactions,
+            accounts=account_service,
+            local=local_transport,
+            step_up=step_up_authorizer,
+        )
+        resolved_oidc = self.oidc_service
+        if self.oidc_logout_verifiers is not None:
+            if sessions is None:
+                message = "OIDC logout requires a SessionStore"
+                raise ImproperlyConfiguredException(detail=message)
+            from litestar_security.providers.oidc._logout import OIDCJWTLogoutTokenConsumer  # noqa: PLC0415
+
+            provider_issuers: dict[str, str] = {}
+            for provider_name in self.oidc_logout_verifiers:
+                matching = next((reg for reg in self.providers if reg.provider.name == provider_name), None)
+                if matching is None or matching.expected_issuer is None:
+                    message = "OIDC logout verifier provider must declare an expected_issuer"
+                    raise ImproperlyConfiguredException(detail=message)
+                provider_issuers[provider_name] = matching.expected_issuer
+            resolved_oidc = OIDCLogoutLifecycleService(
+                provider_issuers=provider_issuers,
+                consumer=OIDCJWTLogoutTokenConsumer(verifiers=self.oidc_logout_verifiers),
+                sessions=sessions,
+                store=security_store,
+                rate_limits=rate_limits,
+            )
+        return OAuthConfig(
+            oauth_service=lifecycle,
+            oidc_service=resolved_oidc,
+            route_prefix=self.route_prefix,
+            register_routes=self.register_routes,
+            callback_redirect=self.callback_redirect,
+            failure_redirect=self.failure_redirect,
+            response_mode=self.response_modes,
+            docs=self.docs,
+        )
 
     def build_route_handlers(
         self, *, wire: "WirePolicy | None" = None, dependency_scope: str = "app"
@@ -1591,6 +1859,9 @@ class OAuthConfig:
         """
         if not self.register_routes:
             return ()
+        if self.oauth_service is None:
+            message = "OAuth configuration must call bind_runtime before building routes"
+            raise ImproperlyConfiguredException(detail=message)
         policy = WirePolicy() if wire is None else wire
         cache_key = (policy, dependency_scope)
         cached = self._route_handlers.get(cache_key)
@@ -1601,10 +1872,62 @@ class OAuthConfig:
         return cached
 
     @staticmethod
+    def _validate_registrations(
+        providers: Sequence[OAuthProviderRegistration] | None,
+    ) -> tuple[OAuthProviderRegistration, ...]:
+        raw: object = providers
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+            message = "OAuth providers are invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        registrations = tuple(cast("Sequence[object]", raw))
+        if not registrations or any(item.__class__ is not OAuthProviderRegistration for item in registrations):
+            message = "OAuth providers are invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        typed = cast("tuple[OAuthProviderRegistration, ...]", registrations)
+        names = tuple(registration.provider.name for registration in typed)
+        if len(names) != len(set(names)):
+            message = "OAuth providers must have unique names"
+            raise ImproperlyConfiguredException(detail=message)
+        return typed
+
+    @staticmethod
+    def _validate_return_to(allowed_return_to: Sequence[str]) -> tuple[str, ...]:
+        raw = cast("object", allowed_return_to)
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+            message = "OAuth allowed_return_to is invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        items = tuple(cast("Sequence[object]", raw))
+        if not items or any(not strict_text(item) for item in items):
+            message = "OAuth allowed_return_to is invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        return cast("tuple[str, ...]", items)
+
+    @staticmethod
+    def _validate_logout_verifiers(
+        verifiers: "Mapping[str, JWTVerifier[JWTClaims]] | None",
+        *,
+        names: frozenset[str],
+        oidc_service: OIDCLogoutLifecycleService | None,
+    ) -> "Mapping[str, JWTVerifier[JWTClaims]] | None":
+        if verifiers is None:
+            return None
+        if oidc_service is not None:
+            message = "OAuth configuration cannot combine oidc_logout_verifiers with oidc_service"
+            raise ImproperlyConfiguredException(detail=message)
+        raw = cast("object", verifiers)
+        if not isinstance(raw, Mapping) or not verifiers:
+            message = "OIDC logout verifiers are invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        if any(not strict_text(name) or name not in names for name in verifiers):
+            message = "OIDC logout verifiers are invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        return FrozenDict(dict(verifiers))
+
+    @staticmethod
     def _normalize_response_modes(
-        response_mode: OAuthResponseMode | Collection[OAuthResponseMode] | None, oauth_service: OAuthLifecycle
+        response_mode: OAuthResponseMode | Collection[OAuthResponseMode] | None,
+        service_modes: frozenset[OAuthResponseMode] | None,
     ) -> frozenset[OAuthResponseMode]:
-        service_modes = oauth_service.response_modes if isinstance(oauth_service, OAuthLifecycleService) else None
         raw_mode = cast("object", response_mode)
         if raw_mode is None:
             resolved: frozenset[OAuthResponseMode] = (
@@ -1612,9 +1935,11 @@ class OAuthConfig:
             )
         elif raw_mode.__class__ is str:
             if raw_mode == "query":
-                resolved = frozenset({"query"})
+                query_modes: frozenset[OAuthResponseMode] = frozenset({"query"})
+                resolved = query_modes
             elif raw_mode == "form_post":
-                resolved = frozenset({"form_post"})
+                form_post_modes: frozenset[OAuthResponseMode] = frozenset({"form_post"})
+                resolved = form_post_modes
             else:
                 message = "OAuth response_mode must be 'query' or 'form_post'"
                 raise ImproperlyConfiguredException(detail=message)
@@ -1658,9 +1983,13 @@ def build_oauth_routes(
     Returns:
         One no-store router.
     """
+    if config.oauth_service is None:
+        message = "OAuth configuration must call bind_runtime before building routes"
+        raise ImproperlyConfiguredException(detail=message)
+    oauth_service = config.oauth_service
 
     def provide_oauth_service() -> OAuthLifecycle:
-        return config.oauth_service
+        return oauth_service
 
     callback_redirects = _CallbackRedirects(enabled=config.callback_redirect, failure_redirect=config.failure_redirect)
 
@@ -1677,7 +2006,7 @@ def build_oauth_routes(
             provide_oidc_service, key="oidc_service", scope=dependency_scope, sync_to_thread=False
         )
 
-    route_handlers: list[type[Controller]] = [_OAuthController]
+    route_handlers: list[type[Controller]] = [OAuthController]
     if "query" in config.response_modes:
         route_handlers.append(_OAuthQueryCallbackController)
     if "form_post" in config.response_modes:
@@ -1744,17 +2073,12 @@ def _oauth_exception_handlers() -> (
     """
 
     def _classified(request: Request[Any, Any, Any], mapped: HTTPException) -> Response[Any]:
-        """Delegate ``mapped`` to an application handler or Litestar's default renderer.
-
-        The explicit ``Response[Any]`` cast on ``create_exception_response`` is
-        redundant to mypy yet required by pyright because Litestar types that
-        helper with an unparameterized ``Response``.
-        """
+        """Delegate ``mapped`` to an application handler or Litestar's default renderer."""
         handlers = resolve_exception_handlers(request.route_handler)
         application_handler = resolve_exception_handler(handlers, mapped)
         if application_handler is not None:
             return cast("Response[Any]", application_handler(request, mapped))
-        return cast("Response[Any]", create_exception_response(request=request, exc=mapped))  # type: ignore[redundant-cast]
+        return create_exception_response(request=request, exc=mapped)
 
     def _invalid_callback(request: Request[Any, Any, Any], exc: InvalidOAuthCallback) -> Response[Any]:
         return _classified(request, NotAuthorizedException(detail=str(exc)))
@@ -1806,7 +2130,7 @@ application's exception handlers.
 """
 
 
-class _OAuthController(Controller):
+class OAuthController(Controller):
     path = "/oauth/{provider:str}"
     tags = (_OAUTH_PROVIDERS_TAG,)
 
@@ -1881,7 +2205,7 @@ class _OAuthController(Controller):
         responses=_OAUTH_AUTHENTICATED_RESPONSES,
         auth=required(),
     )
-    async def reauthenticate(  # noqa: PLR0913,PLR0917 - Litestar injects each explicit trust binding
+    async def reauthenticate(  # noqa: PLR0917
         self,
         provider: FromPath[str],
         purpose: FromPath[str],
@@ -1947,7 +2271,7 @@ class _OAuthController(Controller):
         responses=_OAUTH_AUTHENTICATED_RESPONSES,
         auth=required(),
     )
-    async def unlink(  # noqa: PLR0913 - Litestar injects each route binding explicitly
+    async def unlink(
         self,
         *,
         provider: FromPath[str],
@@ -2045,7 +2369,7 @@ class _OAuthController(Controller):
         request: Request[Any, Any, Any],
         principal: NamedDependency[Principal[Any]],
         oauth_service: NamedDependency[SkipValidation[OAuthLifecycle]],
-    ) -> Response[OAuthOperationSummary] | OAuthOperationSummary:
+    ) -> Response[OAuthOperationSummary]:
         """Complete local logout, then optionally redirect to a validated RP endpoint.
 
         Uses ``Response`` rather than ``litestar.response.Redirect`` so the
@@ -2058,7 +2382,7 @@ class _OAuthController(Controller):
                 status_code=HTTP_302_FOUND,
                 headers={"Location": result.redirect_url},
             )
-        return OAuthOperationSummary(detail=result.detail)
+        return Response(content=OAuthOperationSummary(detail=result.detail), status_code=HTTP_200_OK)
 
     @staticmethod
     def _account_id(principal: Principal[Any]) -> str:
@@ -2098,7 +2422,7 @@ class _OAuthQueryCallbackController(Controller):
         },
         auth=public(),
     )
-    async def callback(  # noqa: PLR0913,PLR0917 - Litestar injects each callback parameter explicitly
+    async def callback(  # noqa: PLR0917
         self,
         provider: FromPath[str],
         request: Request[Any, Any, Any],
@@ -2151,7 +2475,7 @@ class _OAuthFormPostCallbackController(Controller):
     async def callback_form_post(
         self,
         provider: FromPath[str],
-        data: Annotated[OAuthFormPostCallback, Body(media_type=RequestEncodingType.URL_ENCODED)],
+        data: URLEncodedBody[OAuthFormPostCallback],
         request: Request[Any, Any, Any],
         oauth_service: NamedDependency[SkipValidation[OAuthLifecycle]],
         oauth_callback_redirects: NamedDependency[SkipValidation[_CallbackRedirects]],
@@ -2170,7 +2494,7 @@ class _OAuthFormPostCallbackController(Controller):
         )
 
 
-async def _handle_oauth_callback(  # noqa: PLR0913 - each callback input and binding stays explicit
+async def _handle_oauth_callback(
     *,
     provider: str,
     code: str,
@@ -2248,8 +2572,7 @@ def _callback_redirect(destination: str, error: str | None = None) -> Redirect:
 
 
 def _recorded_return_to(request: Request[Any, Any, Any]) -> str | None:
-    state = cast("dict[str, Any] | None", cast("dict[str, Any]", request.scope).get("state"))
-    return None if state is None else cast("str | None", state.get(_CALLBACK_RETURN_TO_STATE_KEY))
+    return cast("str | None", scope_state(request.scope).get(_CALLBACK_RETURN_TO_STATE_KEY))
 
 
 def _callback_failure_reason(exc: Exception) -> str:
@@ -2311,7 +2634,7 @@ class _OIDCLogoutController(Controller):
     async def backchannel_logout(
         self,
         provider: FromPath[str],
-        data: Annotated[OIDCBackchannelLogout, Body(media_type=RequestEncodingType.URL_ENCODED)],
+        data: URLEncodedBody[OIDCBackchannelLogout],
         oidc_service: NamedDependency[SkipValidation[OIDCLogoutLifecycleService]],
     ) -> OAuthOperationSummary:
         """Verify a logout token, consume its jti, and revoke mapped sessions."""

@@ -22,8 +22,7 @@ token may be presented. Set ``protected_resource`` and the plugin publishes it:
    from litestar_security.providers.oauth import ProtectedResourceConfig
 
    config = SecurityConfig(
-       slots=[service_slot],
-       mechanisms=[service_mechanism],
+       bearer=service_token_config,
        protected_resource=ProtectedResourceConfig(
            resource="https://api.example.com",
            authorization_servers=["https://id.example.com"],
@@ -75,10 +74,10 @@ without advertising it in rejected requests, set
 Member names are the specification's, not this application's
 ------------------------------------------------------------
 
-The member names in that document — ``resource``, ``authorization_servers``,
-``bearer_methods_supported`` and the rest — come from :rfc:`9728`. They are read
-by authorization servers and clients that know nothing about this application,
-so they are fixed, and no field-naming policy applies to them.
+The member names in that document (``resource``, ``authorization_servers``,
+``bearer_methods_supported``, and the rest) come from :rfc:`9728`. They are
+read by authorization servers and clients that know nothing about this
+application, so they are fixed, and no field-naming policy applies to them.
 
 Where the document is served
 ----------------------------
@@ -101,7 +100,7 @@ advertised at the root:
 ``route_prefix`` mounts the whole thing somewhere else, for an application
 served under a path. The same prefix appears in the advertised
 ``resource_metadata`` URL. Leave it alone unless the public URL genuinely
-contains that prefix — a client that follows the specification looks at the
+contains that prefix. A client that follows the specification looks at the
 root otherwise.
 
 What is validated at startup
@@ -143,9 +142,10 @@ reading this package's internals.
 A worked example
 ----------------
 
-The application owns the shared objects. It builds one JWKS provider, one
-workload-token boundary over it, and passes the resulting slot and mechanism to
-``SecurityConfig``:
+The application owns the shared objects. It builds one JWKS provider and
+passes ``ServiceTokenConfig`` directly to ``SecurityConfig(bearer=...)`` so
+``SecurityPlugin`` composes the bearer mechanism (named ``"bearer"``) and
+tracks the JWKS provider lifecycle automatically:
 
 .. code-block:: python
 
@@ -174,18 +174,14 @@ workload-token boundary over it, and passes the resulting slot and mechanism to
        fetcher=HttpxJWKSFetcher(),
        fetcher_owned=True,
    )
-   slot, mechanism = ServiceTokenConfig(
-       issuer=ISSUER,
-       audiences=frozenset({"team-api"}),
-       allowed_algorithms=frozenset({"ES256"}),
-       jwks=provider,
-       jwks_uri=JWKS_URI,
-   ).build()
-
    security = SecurityConfig(
-       slots=(slot,),
-       mechanisms=(mechanism,),
-       jwks_providers=(provider,),
+       bearer=ServiceTokenConfig(
+           issuer=ISSUER,
+           audiences=frozenset({"team-api"}),
+           allowed_algorithms=frozenset({"ES256"}),
+           jwks=provider,
+           jwks_uri=JWKS_URI,
+       ),
        protected_resource=ProtectedResourceConfig(
            resource="https://api.example.com",
            authorization_servers=(ISSUER,),
@@ -194,8 +190,11 @@ workload-token boundary over it, and passes the resulting slot and mechanism to
 
    app = Litestar(plugins=[SecurityPlugin(security), CompanionPlugin()])
 
-The companion plugin registers its routes and names the mechanism. It builds no
-verifier, opens no connection to the issuer, and holds no keys:
+The companion plugin registers its routes and names the mechanism using
+``auth=required("bearer")`` (or, on Litestar 3,
+``plugin_configs=[RouteSecurity.required("bearer")]``; do not mix both on the
+same layer). It builds no verifier, opens no connection to the issuer, and
+holds no keys:
 
 .. code-block:: python
 
@@ -204,11 +203,11 @@ verifier, opens no connection to the issuer, and holds no keys:
    from litestar.di import NamedDependency
    from litestar.plugins import InitPlugin
 
-   from litestar_security import SecurityPlugin, required
+   from litestar_security import RouteSecurity, SecurityPlugin
    from litestar_security.context import Principal, SecurityContext
 
 
-   @get("/companion/reports", auth=required("service-jwt"))
+   @get("/companion/reports", plugin_configs=[RouteSecurity.required("bearer")])
    async def companion_reports(
        principal: NamedDependency[Principal[object]],
        security_context: NamedDependency[SecurityContext],
@@ -229,8 +228,8 @@ verifier, opens no connection to the issuer, and holds no keys:
 ``SecurityPlugin.config`` is the configuration object the application passed in,
 by identity, and it is readable from ``app_config.plugins`` during
 ``on_app_init`` or from ``app.plugins.get(SecurityPlugin)`` afterwards. Reading
-it is how a plugin discovers what the application configured — which issuers are
-trusted, which JWKS providers exist, whether ``protected_resource`` is set.
+it is how a plugin discovers what the application configured: which issuers are
+trusted, which JWKS providers exist, and whether ``protected_resource`` is set.
 
 Scopes carried by a token arrive as ``SecurityContext.restrictions``. They
 constrain what an authenticated caller may be granted; they are not themselves a
@@ -245,8 +244,8 @@ Handing the same ``JWKSProvider`` to everything that verifies against an issuer
 is the simplest arrangement, and the one to prefer: one cache, one fetch
 schedule, and refreshes coalesced across every caller.
 
-When two providers genuinely have to exist — different policies, different
-metrics sinks — give them one cache instead:
+When two providers genuinely have to exist (for example, different policies or
+different metrics sinks), give them one cache instead:
 
 .. code-block:: python
 
@@ -279,7 +278,11 @@ What a plugin must not touch
        already configured
      - Take the application's ``JWKSProvider``, or share a ``JWKSCache``.
    * - Rely on ``exclude_from_auth`` for public plugin routes
-     - Declare ``auth=public()`` on public handlers instead. ``exclude_from_auth``
+     - Declare ``plugin_configs=[RouteSecurity.public()]`` (or ``auth=public()``
+       / ``opt={"auth": public()}``) on public handlers, and
+       ``RouteSecurity.required(...)`` on protected handlers. Use
+       ``RouteSecurity.exempt()`` (which sets ``exclude_from_auth=True``; there
+       is no ``exempt=`` field) only for subtree exclusions. ``exclude_from_auth``
        resolves hierarchically across ownership layers and conflicts with
        ``auth=`` on the same layer; subtree exclusions belong to the
        application via ``SecurityConfig.exclude`` or ``exclude_from_auth``

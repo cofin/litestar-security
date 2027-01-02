@@ -13,9 +13,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  prek:
-    name: Ruff and prek
+  lint:
+    name: Lint, type-check, and boundaries
     runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,47 +26,8 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.14
-      - run: uv sync --all-groups --all-extras --python 3.14
+      - run: uv sync --locked --no-dev --group lint --all-extras --python 3.14
       - run: make lint
-
-  mypy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - run: uv python install 3.14
-      - run: uv sync --all-groups --all-extras --python 3.14
-      - run: make mypy
-
-  pyright:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - run: uv python install 3.14
-      - run: uv sync --all-groups --all-extras --python 3.14
-      - run: make pyright
-
-  slotscheck:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - run: uv python install 3.14
-      - run: uv sync --all-groups --all-extras --python 3.14
-      - run: make slotscheck
 
   test_python:
     name: test (python ${{ matrix.python-version }})
@@ -109,7 +72,8 @@ jobs:
           import sys
           from pkgutil import walk_packages
 
-          assert importlib.util.find_spec("uvicorn") is None, "Unexpected optional dependency installed: uvicorn"
+          for optional in ("httpx2", "uvicorn"):
+              assert importlib.util.find_spec(optional) is None, f"Unexpected optional dependency installed: {optional}"
 
           import litestar_security
           from litestar import Litestar, get
@@ -127,12 +91,12 @@ jobs:
 
           app = Litestar(route_handlers=[health], plugins=[SecurityPlugin(SecurityConfig())])
           assert app.routes
-          for optional in ("click", "rich", "rich_click", "uvicorn"):
+          for optional in ("click", "httpx2", "rich", "rich_click", "uvicorn"):
               assert optional not in sys.modules
           PY
 
   test_litestar_main:
-    name: test (litestar@main, python 3.13)
+    name: test (litestar@main, python 3.14)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -142,24 +106,33 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - run: uv python install 3.13
-      - name: Verify bare import on litestar@main without CLI extras
+      - run: uv python install 3.14
+      - name: Verify bare import on litestar@main without optional or CLI extras
         run: |
           uv build --wheel --out-dir /tmp/litestar-main-bare-dist
-          uv venv --python 3.13 /tmp/litestar-main-bare
+          uv venv --python 3.14 /tmp/litestar-main-bare
           wheels=(/tmp/litestar-main-bare-dist/*.whl)
           uv pip install --python /tmp/litestar-main-bare/bin/python --prerelease=if-necessary \
             "litestar @ git+https://github.com/litestar-org/litestar.git@main" "${wheels[0]}"
           cd /tmp
           /tmp/litestar-main-bare/bin/python -I - <<'PY'
+          import importlib
           import importlib.util
           import sys
+          from pkgutil import walk_packages
 
-          for optional in ("click", "rich", "rich_click", "uvicorn"):
+          for optional in ("click", "httpx", "httpx2", "rich", "rich_click", "uvicorn"):
               assert importlib.util.find_spec(optional) is None, f"Unexpected optional dependency installed: {optional}"
 
+          import litestar_security
           from litestar import Litestar, get
           from litestar_security import SecurityConfig, SecurityPlugin, public
+
+          for module in walk_packages(litestar_security.__path__, "litestar_security."):
+              if module.name != "litestar_security.testing" and not any(
+                  part.startswith("_") for part in module.name.split(".")
+              ):
+                  importlib.import_module(module.name)
 
           @get("/health", auth=public(), sync_to_thread=False)
           def health() -> dict[str, str]:
@@ -167,24 +140,34 @@ jobs:
 
           app = Litestar(route_handlers=[health], plugins=[SecurityPlugin(SecurityConfig())])
           assert app.routes
-          assert "litestar_security._v2" not in sys.modules
+          for forbidden in ("click", "httpx", "httpx2", "rich", "rich_click", "uvicorn", "litestar_security._v2"):
+              assert forbidden not in sys.modules
           PY
       - name: Install litestar@main and run suite with deprecation warnings as errors
         run: |
-          uv venv --python 3.13 /tmp/litestar-main-venv
+          uv venv --python 3.14 /tmp/litestar-main-venv
           uv pip install --python /tmp/litestar-main-venv/bin/python --prerelease=if-necessary \
             "litestar[testing,cli] @ git+https://github.com/litestar-org/litestar.git@main" \
-            "httpx<1" \
-            ".[argon2,cli,mfa,oauth,passkeys]" \
-            "pytest" "pytest-xdist" "pytest-benchmark"
+            ".[argon2,cli,httpx,mfa,passkeys]" \
+            "pytest" "pytest-xdist" "slotscheck"
           /tmp/litestar-main-venv/bin/python -m pytest -n auto -m "not performance" \
             -W error::litestar.exceptions.LitestarDeprecationWarning
+          /tmp/litestar-main-venv/bin/slotscheck -m litestar_security
           /tmp/litestar-main-venv/bin/python tools/check_import_boundaries.py
           /tmp/litestar-main-venv/bin/python -I - <<'PY'
+          import importlib
           import sys
+          from pkgutil import walk_packages
 
+          import litestar_security
           from litestar import Litestar, get
           from litestar_security import SecurityConfig, SecurityPlugin, public
+
+          for module in walk_packages(litestar_security.__path__, "litestar_security."):
+              if module.name != "litestar_security.testing" and not any(
+                  part.startswith("_") for part in module.name.split(".")
+              ):
+                  importlib.import_module(module.name)
 
           @get("/health", auth=public(), sync_to_thread=False)
           def health() -> dict[str, str]:
@@ -194,6 +177,21 @@ jobs:
           assert app.routes
           assert "litestar_security._v2" not in sys.modules
           PY
+      - name: Verify opt-in httpx2 parity on litestar@main without httpx
+        run: |
+          uv venv --python 3.14 /tmp/litestar-main-httpx2-venv
+          uv pip install --python /tmp/litestar-main-httpx2-venv/bin/python --prerelease=if-necessary \
+            "litestar @ git+https://github.com/litestar-org/litestar.git@main" \
+            ".[httpx2]" \
+            "pytest"
+          /tmp/litestar-main-httpx2-venv/bin/python -I - <<'PY'
+          import importlib.util
+
+          assert importlib.util.find_spec("httpx") is None, "Unexpected optional dependency installed: httpx"
+          assert importlib.util.find_spec("httpx2") is not None, "Expected httpx2 extra to be installed"
+          PY
+          /tmp/litestar-main-httpx2-venv/bin/python -m pytest src/tests/unit/test_providers/test_http.py \
+            -W error::litestar.exceptions.LitestarDeprecationWarning
 
   codecov:
     needs: test_python
@@ -214,6 +212,8 @@ jobs:
 
   docs:
     runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -222,12 +222,14 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.14
-      - run: uv sync --group docs --all-extras --python 3.14
+      - run: uv sync --locked --no-dev --group docs --all-extras --python 3.14
       - run: make docs
       - run: make docs-linkcheck
 
   build:
     runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -236,7 +238,7 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.14
-      - run: uv sync --group build --python 3.14
+      - run: uv sync --locked --no-dev --group build --python 3.14
       - run: make build
       - name: Install and smoke-test wheel
         run: |
@@ -256,8 +258,8 @@ jobs:
           assert files("litestar_security").joinpath("py.typed").is_file()
           app = Litestar(plugins=[SecurityPlugin(SecurityConfig())])
           assert app is not None
-          assert "click" not in sys.modules
-          assert "rich" not in sys.modules
+          for optional in ("click", "httpx2", "rich", "rich_click", "uvicorn"):
+              assert optional not in sys.modules
           PY
           wheels=(dist/*.whl)
           uv pip install --python /tmp/litestar-security-smoke/bin/python "${wheels[0]}[cli]" "litestar[cli]"

@@ -1,6 +1,5 @@
 """JWT key and keyring tests; key values are coherent with their owning ring."""
 
-import base64
 import json
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -19,6 +18,7 @@ from litestar_security.providers.jwt import (
     VerificationKeySet,
     build_access_token_claims,
 )
+from tests.fixtures.collaborators import build_jwt_config, encode_jwt_segment
 
 _JWT_NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
 
@@ -27,31 +27,8 @@ _JWT_ISSUER = "https://issuer.example"
 _JWT_AUDIENCE = "litestar-security"
 
 
-def _jwt_config(
-    algorithm: str,
-    *,
-    access_token_profile: bool = True,
-    subject_required: bool = True,
-    required_claims: frozenset[str] = frozenset({"iss", "sub", "aud", "exp", "iat"}),
-    maximum_lifetime: timedelta | None = timedelta(hours=1),
-) -> JWTValidationConfig:
-    return JWTValidationConfig(
-        issuer=_JWT_ISSUER,
-        audiences=frozenset({_JWT_AUDIENCE}),
-        algorithms=frozenset({algorithm}),
-        required_claims=required_claims,
-        access_token_profile=access_token_profile,
-        subject_required=subject_required,
-        maximum_lifetime=maximum_lifetime,
-    )
-
-
-def _jwt_segment(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
-
-
 def _compact_jwt(header: bytes, payload: bytes, signature: bytes = b"signature") -> str:
-    return ".".join((_jwt_segment(header), _jwt_segment(payload), _jwt_segment(signature)))
+    return ".".join((encode_jwt_segment(header), encode_jwt_segment(payload), encode_jwt_segment(signature)))
 
 
 @pytest.mark.parametrize("algorithm", ["EdDSA", "ES256", "RS256", "HS256"])
@@ -75,7 +52,7 @@ async def test_local_key_ring_signs_and_verifies_every_supported_algorithm(
     )
 
     token = await ring.build_signer().sign(claims, now=_JWT_NOW)
-    outcome = await ring.build_verifier(_jwt_config(algorithm)).verify(token, now=_JWT_NOW)
+    outcome = await ring.build_verifier(build_jwt_config(algorithm)).verify(token, now=_JWT_NOW)
 
     assert jwt.get_unverified_header(token) == {"alg": algorithm, "kid": f"{algorithm.lower()}-active", "typ": "at+jwt"}
     assert isinstance(outcome, Authenticated)
@@ -110,7 +87,7 @@ async def test_local_key_ring_rotation_accepts_retained_keys_and_rejects_removed
     )
     old_token = await old_ring.build_signer().sign(claims, now=_JWT_NOW)
     new_token = await rotated_ring.build_signer().sign(claims, now=_JWT_NOW)
-    config = _jwt_config("RS256")
+    config = build_jwt_config("RS256")
 
     assert isinstance(await rotated_ring.build_verifier(config).verify(old_token, now=_JWT_NOW), Authenticated)
     assert isinstance(await rotated_ring.build_verifier(config).verify(new_token, now=_JWT_NOW), Authenticated)
@@ -240,10 +217,10 @@ def test_local_key_ring_rejects_unsafe_startup_configuration(  # noqa: C901
             retained = VerificationKey(key_id="retained-ec", algorithm="ES256", key=jwt_key_material["ES256"][1])
             return LocalKeyRing(
                 issuer=_JWT_ISSUER, active_signing_key=valid, verification_keys=(retained,)
-            ).build_verifier(_jwt_config("ES256"))
+            ).build_verifier(build_jwt_config("ES256"))
         return VerificationKeySet(
             issuer=_JWT_ISSUER, keys=(VerificationKey(key_id="rsa-only", algorithm="RS256", key=rsa_public),)
-        ).build_verifier(_jwt_config("ES256"))
+        ).build_verifier(build_jwt_config("ES256"))
 
     with pytest.raises(ImproperlyConfiguredException, match=match):
         build_invalid()

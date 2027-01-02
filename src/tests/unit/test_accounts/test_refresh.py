@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hmac
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
@@ -10,12 +11,15 @@ import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
 import litestar_security.accounts as accounts_module
+import litestar_security.accounts._refresh as refresh_module
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
 from tests.fixtures.accounts import (
     BrokenRefreshScopes,
     RefreshAccessOutcome,
     RefreshEntropy,
+    ScriptedLimiter,
+    rate_limit_guard,
     refresh_idempotency_key,
     refresh_identifier,
     refresh_service,
@@ -235,7 +239,7 @@ async def test_refresh_invalid_store_receipt_fails_closed_and_revokes_family(rec
         )
         store.override_receipt = service.receipts.seal(
             accounts_module.TokenPair(
-                access_token="e30.e30.YQ",  # noqa: S106 - compact public test JWT
+                access_token="e30.e30.YQ",  # noqa: S106
                 refresh_token=service.codec.issue().refresh_token,
                 expires_in=600,
             ),
@@ -569,7 +573,7 @@ async def test_refresh_issue_sanitizes_invalid_and_unavailable_composition(  # n
         "receipt_revoke_false",
     ],
 )
-async def test_refresh_rotate_sanitizes_invalid_and_unavailable_composition(  # noqa: C901,PLR0912,PLR0915
+async def test_refresh_rotate_sanitizes_invalid_and_unavailable_composition(  # noqa: C901, PLR0912, PLR0915
     mode: str,
 ) -> None:
     service, store, accounts, account = refresh_service()
@@ -771,3 +775,51 @@ async def test_refresh_revoke_maps_store_and_clock_failures_to_unavailable() -> 
         await replace(service, clock=lambda: 1 / 0).revoke_for_account(account.account_id, initial.refresh_token),
         VerificationUnavailable,
     )
+
+
+def test_refresh_store_protocol() -> None:
+    _service, store, _accounts, _account = refresh_service()
+    assert isinstance(store, refresh_module.RefreshStore)
+    assert not isinstance(object(), refresh_module.RefreshStore)
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_refresh_rotate_rate_limit_guard_outcomes(*, allowed: bool) -> None:
+    service, _store, _accounts, account = refresh_service()
+    initial = await service.issue(account, now=_JWT_NOW)
+    assert isinstance(initial, accounts_module.TokenPair)
+    decision = accounts_module.RateLimitDecision(allowed=allowed, retry_after=None if allowed else 7)
+    limited = replace(service, rate_limits=rate_limit_guard(ScriptedLimiter(decision)))
+
+    outcome = await limited.rotate(
+        initial.refresh_token, idempotency_key=refresh_idempotency_key(), client_key="192.0.2.1", now=_JWT_NOW
+    )
+
+    if allowed:
+        assert isinstance(outcome, accounts_module.TokenPair)
+    else:
+        assert outcome == accounts_module.RateLimited(retry_after=7)
+
+
+def test_refresh_codec_verify_performs_constant_hmac_work_for_valid_and_malformed_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    real_digest = hmac.digest
+
+    def counting_digest(key: bytes, msg: bytes, digest: object) -> bytes:
+        nonlocal calls
+        calls += 1
+        return real_digest(key, msg, digest)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hmac, "digest", counting_digest)
+    codec = accounts_module.RefreshTokenCodec(pepper=b"p" * 32, entropy=RefreshEntropy())
+    issued = codec.issue()
+    calls = 0
+
+    assert isinstance(codec.verify(issued.refresh_token), accounts_module.RefreshTokenProof)
+    assert calls == 1
+    assert isinstance(codec.verify("not-a-valid-refresh-token"), InvalidCredentials)
+    assert calls == 2
+    assert isinstance(codec.verify("rt_bad.token"), InvalidCredentials)
+    assert calls == 3

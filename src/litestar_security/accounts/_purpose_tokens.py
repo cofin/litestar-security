@@ -2,15 +2,14 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from hmac import compare_digest
-from hmac import digest as hmac_digest
 from secrets import token_bytes
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import exact_str
+from litestar_security._internal import FrozenDict
+from litestar_security._tokens import OpaqueTokenCodec, OpaqueTokenGenerationError
 from litestar_security.accounts._internal import (
     ASCII_CONTROL_LIMIT,
     DIGEST_BYTES,
@@ -18,8 +17,6 @@ from litestar_security.accounts._internal import (
     MINIMUM_PEPPER_BYTES,
     SECRET_BYTES,
     aware_utc_time,
-    decode_random,
-    encode_random,
     strict_context_text,
     strict_text,
     valid_identifier,
@@ -28,7 +25,7 @@ from litestar_security.accounts._internal import (
 from litestar_security.accounts._records import TokenPurpose
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 
 __all__ = (
@@ -44,8 +41,10 @@ __all__ = (
 
 DEFAULT_TOKEN_ATTEMPTS = 5
 MAXIMUM_TOKEN_ATTEMPTS = 100
-_DUMMY_TOKEN_LOOKUP = b"\x00" * LOOKUP_BYTES
-_DUMMY_TOKEN_SECRET = b"\x00" * SECRET_BYTES
+_DOMAIN_PREFIX = "litestar-security:purpose-token:"
+_DOMAIN_SUFFIX = ":v1\x00"
+_ID_SEPARATOR = "_"
+_FIELD_SEPARATOR = "."
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,10 +196,24 @@ class PurposeTokenGenerationError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class PurposeTokenCodec:
-    """Generate and verify strict purpose-bound opaque one-time tokens."""
+    r"""Generate and verify strict purpose-bound opaque one-time tokens.
+
+    Delegates token issuance and constant-work parsing to per-purpose
+    :class:`litestar_security._tokens.OpaqueTokenCodec` instances.
+
+    Breaking ``0.14.0`` invitation-digest format change:
+        Delegating to ``OpaqueTokenCodec`` changes the HMAC-SHA256 digest input
+        from ``purpose + raw_lookup + raw_secret`` to domain-separated
+        ``domain + token_id + b"\x00" + raw_secret`` (where ``domain`` is
+        ``b"litestar-security:purpose-token:<purpose>:v1\x00"``). Ephemeral
+        ``"verify"`` and ``"recovery"`` tokens expire quickly, whereas persisted
+        pre-``0.14.0`` unconsumed invitation digests in ``InvitationStore`` will
+        not verify under ``0.14.0`` and must be re-issued during upgrade.
+    """
 
     pepper: bytes = field(repr=False)
     entropy: "Callable[[int], bytes]" = field(default=token_bytes, repr=False, compare=False)
+    _codecs: "Mapping[TokenPurpose, OpaqueTokenCodec]" = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Require an explicit strong HMAC pepper and callable entropy source."""
@@ -212,8 +225,24 @@ class PurposeTokenCodec:
         if not callable(entropy_value):
             msg = "Purpose token entropy must be callable"
             raise ImproperlyConfiguredException(detail=msg)
+        codecs = {
+            purpose: OpaqueTokenCodec(
+                prefix=purpose.value,
+                domain=f"{_DOMAIN_PREFIX}{purpose.value}{_DOMAIN_SUFFIX}".encode("ascii"),
+                pepper=self.pepper,
+                id_bytes=LOOKUP_BYTES,
+                secret_bytes=SECRET_BYTES,
+                id_separator=_ID_SEPARATOR,
+                secret_separator=_FIELD_SEPARATOR,
+                include_prefix_in_id=True,
+                digest_secret_as_bytes=True,
+                entropy=self.entropy,
+            )
+            for purpose in TokenPurpose
+        }
+        object.__setattr__(self, "_codecs", FrozenDict(codecs))
 
-    def issue(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    def issue(
         self,
         purpose: TokenPurpose,
         *,
@@ -240,6 +269,9 @@ class PurposeTokenCodec:
 
         Returns:
             The storage issue paired with the notification carrying the raw token.
+
+        Raises:
+            PurposeTokenGenerationError: If the entropy source fails closed.
         """
         if purpose.__class__ is not TokenPurpose:
             msg = "Purpose token namespace must be a TokenPurpose"
@@ -251,21 +283,23 @@ class PurposeTokenCodec:
         if maximum_attempts.__class__ is not int or not 1 <= maximum_attempts <= MAXIMUM_TOKEN_ATTEMPTS:
             msg = "Purpose token attempts must be a positive bounded integer"
             raise ValueError(msg)
-        lookup = self._entropy(LOOKUP_BYTES)
-        secret = self._entropy(SECRET_BYTES)
-        lookup_segment = encode_random(lookup)
-        secret_segment = encode_random(secret)
-        token_id = f"{purpose.value}_{lookup_segment}"
-        token = f"{token_id}.{secret_segment}"
+        try:
+            issued = self._codecs[purpose].issue()
+        except OpaqueTokenGenerationError:
+            raise PurposeTokenGenerationError from None
         issue = PendingTokenIssue(
-            token_id=token_id,
-            digest=self._purpose_token_digest(purpose, lookup, secret),
+            token_id=issued.token_id,
+            digest=issued.digest,
             purpose=purpose,
             expires_at=issued_at + lifetime,
             maximum_attempts=maximum_attempts,
         )
         notification = NotificationCommand(
-            template=template, destination=destination, token=token, expires_at=issue.expires_at, return_url=return_url
+            template=template,
+            destination=destination,
+            token=issued.value,
+            expires_at=issue.expires_at,
+            return_url=return_url,
         )
         delivery = object.__new__(PurposeTokenDelivery)
         object.__setattr__(delivery, "issue", issue)
@@ -288,47 +322,10 @@ class PurposeTokenCodec:
         if expected_purpose.__class__ is not TokenPurpose:
             msg = "Expected purpose token namespace must be a TokenPurpose"
             raise ValueError(msg)
-        lookup = _DUMMY_TOKEN_LOOKUP
-        secret = _DUMMY_TOKEN_SECRET
-        token_id = ""
-        valid = False
-        if exact_str(token):
-            expected_prefix = f"{expected_purpose.value}_"
-            left, separator, secret_segment = token.partition(".")
-            purpose_prefix, purpose_separator, lookup_segment = left.partition("_")
-            decoded_lookup = decode_random(lookup_segment, LOOKUP_BYTES)
-            decoded_secret = decode_random(secret_segment, SECRET_BYTES)
-            valid = (
-                separator == "."
-                and "." not in secret_segment
-                and purpose_separator == "_"
-                and compare_digest(purpose_prefix, expected_purpose.value)
-                and left.startswith(expected_prefix)
-                and decoded_lookup is not None
-                and decoded_secret is not None
-            )
-            if decoded_lookup is not None:
-                lookup = decoded_lookup
-            if decoded_secret is not None:
-                secret = decoded_secret
-            if valid:
-                token_id = left
-        digest = self._purpose_token_digest(expected_purpose, lookup, secret)
-        if not valid:
+        parsed = self._codecs[expected_purpose].parse(token)
+        if parsed is None:
             return None
-        return PurposeTokenProof(token_id=token_id, digest=digest, purpose=expected_purpose)
-
-    def _entropy(self, length: int) -> bytes:
-        try:
-            value = self.entropy(length)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
-            raise PurposeTokenGenerationError from None
-        if value.__class__ is not bytes or len(value) != length:
-            raise PurposeTokenGenerationError
-        return value
-
-    def _purpose_token_digest(self, purpose: TokenPurpose, lookup: bytes, secret: bytes) -> bytes:
-        return hmac_digest(self.pepper, purpose.value.encode("ascii") + lookup + secret, "sha256")
+        return PurposeTokenProof(token_id=parsed.token_id, digest=parsed.digest, purpose=expected_purpose)
 
 
 def approved_return_url(value: object) -> bool:

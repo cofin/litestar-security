@@ -1,10 +1,9 @@
 """Public package exports for Litestar Security."""
 
-from typing import TYPE_CHECKING, Any
-
 from litestar_security.__metadata__ import __project__, __version__
+from litestar_security._crypto import AESGCMSecretProtector, ProtectedSecret, SecretKey, SecretKeyRing, SecretProtector
 from litestar_security._docs import ROUTE_TAGS, RouteDocs
-from litestar_security._typing import OAUTH_ROOT_EXPORTS, import_optional_attribute
+from litestar_security._store import DEFAULT_STORE_NAME, BaseSecurityStore
 from litestar_security.authentication import (
     CSRF_REQUIRED_OPT_KEY,
     Authenticated,
@@ -22,24 +21,20 @@ from litestar_security.authentication import (
     MechanismRequirement,
     NoCredentials,
     PresentedCredential,
+    RateLimitRule,
     VerificationUnavailable,
     all_of,
     any_of,
     at_least,
+    cookie_mechanism,
     exclude,
+    header_mechanism,
     mechanism,
     optional,
     public,
     required,
 )
-from litestar_security.config import (
-    BlockingIntegration,
-    ExternalCSRF,
-    MFAConfig,
-    PasskeyConfig,
-    RaisedErrorSchema,
-    SecurityConfig,
-)
+from litestar_security.config import ExternalCSRF, MFAConfig, PasskeyConfig, RaisedErrorSchema, SecurityConfig
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -54,7 +49,6 @@ from litestar_security.context import (
     SessionUnavailableError,
     resolve_authorization,
 )
-from litestar_security.controllers import PublicController, SecureController
 from litestar_security.guards import (
     AssuranceRequirement,
     AssuranceTrait,
@@ -73,70 +67,28 @@ from litestar_security.guards import (
     requires_tenant_role,
 )
 from litestar_security.headers import ContentSecurityPolicy, CSPMode, SecurityHeadersConfig, csp_nonce
-from litestar_security.plugin import CurrentUser, SecurityPlugin, SecurityRouteConfig
-from litestar_security.schema import ProblemDetail, RouteError, WireStruct
+from litestar_security.plugin import CurrentUser, RouteSecurity, SecurityPlugin
+from litestar_security.schema import ProblemDetail, RouteError, WirePolicy, WireStruct
 from litestar_security.websocket import (
     AuthorizationSnapshotRefresher,
-    InMemoryWebSocketConnectTokenStore,
     IssuedWebSocketConnectToken,
     WebSocketBinding,
     WebSocketCloseCodes,
     WebSocketConnectAuthorization,
     WebSocketConnectTokenIssuer,
     WebSocketConnectTokenService,
-    WebSocketConnectTokenStore,
     WebSocketRevocationSource,
     WebSocketSecurityConfig,
     issue_websocket_connect_token,
     websocket_policy_fingerprint,
 )
-
-if TYPE_CHECKING:
-    from litestar_security.providers.oauth import (
-        AESGCMOAuthTransactionProtector,
-        AppleClientSecretSigner,
-        AppleNativeExchange,
-        AppleNativeExchangeOutcome,
-        AppleNativeUser,
-        AppleOAuthProvider,
-        AppleServerNotification,
-        AppleServerNotificationEventType,
-        AppleServerNotificationPayload,
-        AppleServerNotificationVerifier,
-        AppleUserName,
-        AppleUserProfile,
-        GitHubOAuthProvider,
-        OAuthAccountService,
-        OAuthAccountStore,
-        OAuthCallbackOutcome,
-        OAuthConfig,
-        OAuthConfirmation,
-        OAuthFormPostCallback,
-        OAuthLifecycle,
-        OAuthLoginOutcome,
-        OAuthProvider,
-        OAuthReauthenticationOutcome,
-        OAuthReauthenticationProvider,
-        OAuthRevalidationOutcome,
-        OAuthTransactionProtectorKey,
-        OIDCReauthenticationPolicy,
-    )
+from litestar_security.workers import BlockingIntegration
 
 __all__ = (
     "CSRF_REQUIRED_OPT_KEY",
+    "DEFAULT_STORE_NAME",
     "ROUTE_TAGS",
-    "AESGCMOAuthTransactionProtector",
-    "AppleClientSecretSigner",
-    "AppleNativeExchange",
-    "AppleNativeExchangeOutcome",
-    "AppleNativeUser",
-    "AppleOAuthProvider",
-    "AppleServerNotification",
-    "AppleServerNotificationEventType",
-    "AppleServerNotificationPayload",
-    "AppleServerNotificationVerifier",
-    "AppleUserName",
-    "AppleUserProfile",
+    "AESGCMSecretProtector",
     "AssuranceRequirement",
     "AssuranceTrait",
     "Authenticated",
@@ -150,6 +102,7 @@ __all__ = (
     "AuthorizationResolver",
     "AuthorizationSnapshot",
     "AuthorizationSnapshotRefresher",
+    "BaseSecurityStore",
     "BlockingIntegration",
     "CSPMode",
     "ContentSecurityPolicy",
@@ -159,10 +112,8 @@ __all__ = (
     "CredentialVerifier",
     "CurrentUser",
     "ExternalCSRF",
-    "GitHubOAuthProvider",
     "IdentityResolution",
     "IdentityResolver",
-    "InMemoryWebSocketConnectTokenStore",
     "InvalidCredentials",
     "IssuedWebSocketConnectToken",
     "LitestarSessionHandle",
@@ -170,35 +121,24 @@ __all__ = (
     "MechanismRequirement",
     "NoCredentials",
     "NullSessionHandle",
-    "OAuthAccountService",
-    "OAuthAccountStore",
-    "OAuthCallbackOutcome",
-    "OAuthConfig",
-    "OAuthConfirmation",
-    "OAuthFormPostCallback",
-    "OAuthLifecycle",
-    "OAuthLoginOutcome",
-    "OAuthProvider",
-    "OAuthReauthenticationOutcome",
-    "OAuthReauthenticationProvider",
-    "OAuthRevalidationOutcome",
-    "OAuthTransactionProtectorKey",
-    "OIDCReauthenticationPolicy",
     "PasskeyConfig",
     "PresentedCredential",
     "Principal",
     "ProblemDetail",
-    "PublicController",
+    "ProtectedSecret",
     "RaisedErrorSchema",
+    "RateLimitRule",
     "ResourcePermission",
     "RouteDocs",
     "RouteError",
-    "SecureController",
+    "RouteSecurity",
+    "SecretKey",
+    "SecretKeyRing",
+    "SecretProtector",
     "SecurityConfig",
     "SecurityContext",
     "SecurityHeadersConfig",
     "SecurityPlugin",
-    "SecurityRouteConfig",
     "SessionHandle",
     "SessionPersistenceUnavailableError",
     "SessionUnavailableError",
@@ -208,17 +148,19 @@ __all__ = (
     "WebSocketConnectAuthorization",
     "WebSocketConnectTokenIssuer",
     "WebSocketConnectTokenService",
-    "WebSocketConnectTokenStore",
     "WebSocketRevocationSource",
     "WebSocketSecurityConfig",
+    "WirePolicy",
     "WireStruct",
     "__project__",
     "__version__",
     "all_of",
     "any_of",
     "at_least",
+    "cookie_mechanism",
     "csp_nonce",
     "exclude",
+    "header_mechanism",
     "issue_websocket_connect_token",
     "mechanism",
     "optional",
@@ -238,13 +180,3 @@ __all__ = (
     "resolve_authorization",
     "websocket_policy_fingerprint",
 )
-
-_OAUTH_EXPORTS = OAUTH_ROOT_EXPORTS
-
-
-def __getattr__(name: str) -> Any:  # noqa: ANN401 - module lazy-export hooks are dynamically typed
-    """Resolve curated OAuth exports without loading providers at root import."""
-    if name in _OAUTH_EXPORTS:
-        return import_optional_attribute("litestar_security.providers", name, extras="oauth", dependencies=frozenset())
-    message = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(message)

@@ -2,24 +2,18 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from litestar.datastructures import Cookie
 from litestar.middleware.session.client_side import CookieBackendConfig
 
+from litestar_security import SecretKeyRing
 from litestar_security.accounts import (
     LocalAuth,
     LocalAuthConfig,
-    LocalAuthSecrets,
     PasswordVerificationOutcome,
     PasswordVerificationStatus,
-    PurposeTokenCodec,
-    RefreshReceiptKey,
-    RefreshReceiptSealer,
-    RefreshTokenCodec,
     RegistrationPolicy,
     SessionBindingConfig,
 )
@@ -29,20 +23,22 @@ from litestar_security.providers.api_key import APIKeyClaims, APIKeyConfig
 from litestar_security.providers.iap import GoogleIAPClaims, GoogleIAPConfig
 from litestar_security.providers.jwt import LocalKeyRing, SigningKey
 from litestar_security.providers.oauth import (
-    OAuthAuthorization,
-    OAuthCallbackOutcome,
+    GitHubOAuthProvider,
+    OAuthClientAuth,
     OAuthConfig,
-    OAuthLogout,
-    OAuthOperation,
-    OAuthOperationSummary,
+    OAuthProviderRegistration,
+    SecretStr,
 )
-from litestar_security.providers.oidc import ServiceTokenConfig
-from litestar_security.testing import InMemoryLocalAccountStore, InMemorySecurityBackend
+from litestar_security.providers.oidc import (
+    OIDCMetadata,
+    ServiceTokenConfig,
+    google_oidc_provider,
+    keycloak_oidc_provider,
+)
+from litestar_security.testing import FakeOAuthHTTPTransport, InMemorySecurityBackend
 from litestar_security.websocket import WebSocketSecurityConfig
 
 if TYPE_CHECKING:
-    from litestar.connection import Request
-
     from litestar_security.providers.jwks import JWKSProvider
 
 __all__ = (
@@ -51,15 +47,18 @@ __all__ = (
     "build_local_auth",
     "build_oauth_config",
     "build_websocket_config",
-    "example_account_store",
+    "example_backend",
+    "example_secret_keyring",
     "example_session_config",
 )
 
-_PURPOSE_PEPPER = b"p" * 32
-_REFRESH_PEPPER = b"r" * 32
-_RECEIPT_KEY = b"k" * 32
-_BINDING_PEPPER = b"b" * 32
+_MASTER_SECRET = b"e" * 32
+_API_KEY_PEPPER = b"a" * 32
 _IAP_AUDIENCE = "/projects/123/global/backendServices/456"
+_EXAMPLE_ORIGIN = "https://127.0.0.1:8000"
+_KEYCLOAK_BASE_URL = "https://keycloak.example"
+_KEYCLOAK_REALM = "litestar-security-example"
+_CLIENT_PLACEHOLDER = "example-placeholder-value"
 
 
 class _UnavailableJWKS:
@@ -82,69 +81,14 @@ class _ExampleIdentityResolver:
         return Principal(id=cast("str", subject), user=object())
 
 
-class _ExampleOAuthService:
-    def __init__(self, provider_name: str) -> None:
-        self.provider_names = frozenset({provider_name})
+def example_backend() -> InMemorySecurityBackend:
+    """Return an isolated application-owned in-memory security backend."""
+    return InMemorySecurityBackend()
 
-    async def begin(  # noqa: PLR0913 - mirrors the public OAuth service boundary
-        self,
-        *,
-        provider: str,
-        operation: OAuthOperation,
-        account_id: str | None,
-        provider_account_id: str | None,
-        return_to: str,
-        scopes: frozenset[str] | None,
-        step_up_grant: str | None,
-        request: "Request[Any, Any, Any]",
-    ) -> OAuthAuthorization:
-        del operation, account_id, provider_account_id, return_to, scopes, step_up_grant, request
-        return OAuthAuthorization(
-            url=f"https://provider.example/authorize?provider={provider}&code_challenge=example",
-            binding_cookie=Cookie(
-                key="__Host-litestar-security-oauth",
-                value="example-binding",
-                path="/",
-                secure=True,
-                httponly=True,
-                samesite="lax",
-            ),
-        )
 
-    async def complete_callback(
-        self, *, provider: str, code: str, state: str, request: "Request[Any, Any, Any]"
-    ) -> OAuthCallbackOutcome:
-        del code, state, request
-        return cast(
-            "OAuthCallbackOutcome", SimpleNamespace(operation=OAuthOperation.LOGIN, provider=provider, return_to="/")
-        )
-
-    async def cancel_callback(self, *, provider: str, state: str, request: "Request[Any, Any, Any]") -> str:
-        del provider, state, request
-        return "/"
-
-    async def establish_login(self, outcome: object, *, request: "Request[Any, Any, Any]") -> OAuthOperationSummary:
-        del request
-        return OAuthOperationSummary(
-            detail="Authenticated.", provider_account_id=f"{cast('Any', outcome).provider}-account"
-        )
-
-    async def revalidate(self, **kwargs: object) -> OAuthAuthorization:
-        return cast("OAuthAuthorization", await cast("Any", self.begin)(operation=OAuthOperation.REVALIDATE, **kwargs))
-
-    async def reauthenticate(self, **kwargs: object) -> OAuthAuthorization:
-        return cast(
-            "OAuthAuthorization", await cast("Any", self.begin)(operation=OAuthOperation.REAUTHENTICATE, **kwargs)
-        )
-
-    async def unlink(self, **_kwargs: object) -> OAuthOperationSummary:
-        return OAuthOperationSummary(detail="Unlinked.")
-
-    async def revoke(self, **_kwargs: object) -> OAuthOperationSummary:
-        return OAuthOperationSummary(detail="Revoked.")
-
-    async def logout(self, **_kwargs: object) -> OAuthLogout:
-        return OAuthLogout()
+def example_secret_keyring() -> SecretKeyRing:
+    """Return the deterministic development-only secret key ring."""
+    return SecretKeyRing.from_secret(_MASTER_SECRET)
 
 
 def build_iap_config() -> GoogleIAPConfig[object]:
@@ -157,20 +101,81 @@ def build_iap_config() -> GoogleIAPConfig[object]:
 
 
 def build_oauth_config(mode: str) -> OAuthConfig:
-    """Build local-stub OAuth/OIDC routes for one provider mode."""
-    provider_name = {"google-oauth": "google", "github-oauth": "github", "keycloak": "keycloak"}.get(mode)
-    if provider_name is None:
-        message = f"Unsupported OAuth example mode: {mode}"
-        raise ValueError(message)
-    return OAuthConfig(oauth_service=_ExampleOAuthService(provider_name))
+    """Build declarative OAuth/OIDC routes backed by an offline HTTP transport."""
+    transport = FakeOAuthHTTPTransport(())
+    placeholder = SecretStr(_CLIENT_PLACEHOLDER)
+    if mode == "google-oauth":
+        metadata = OIDCMetadata(
+            issuer="https://accounts.google.com",
+            jwks_uri="https://www.googleapis.com/oauth2/v3/certs",
+            authorization_endpoint="https://accounts.google.com/o/oauth2/v2/auth",
+            token_endpoint="https://oauth2.googleapis.com/token",  # noqa: S106
+            end_session_endpoint=None,
+            algorithms=frozenset({"RS256"}),
+            revocation_endpoint="https://oauth2.googleapis.com/revoke",
+        )
+        google_provider = google_oidc_provider(
+            client_id="example-google-client",
+            client_secret=placeholder,
+            metadata=metadata,
+            jwks=cast("JWKSProvider", _UnavailableJWKS()),
+            transport=transport,
+        )
+        registration = OAuthProviderRegistration.oidc(
+            provider=google_provider, redirect_uri=f"{_EXAMPLE_ORIGIN}/auth/oauth/google/callback"
+        )
+        return OAuthConfig(providers=(registration,))
+    if mode == "github-oauth":
+        github_provider = GitHubOAuthProvider(
+            client_id="example-github-client", client_secret=placeholder, transport=transport
+        )
+        registration = OAuthProviderRegistration(
+            provider=github_provider,
+            redirect_uri=f"{_EXAMPLE_ORIGIN}/auth/oauth/github/callback",
+            default_scopes=frozenset({"read:user", "user:email"}),
+            expected_issuer="https://github.com",
+        )
+        return OAuthConfig(providers=(registration,))
+    if mode == "keycloak":
+        issuer = f"{_KEYCLOAK_BASE_URL}/realms/{_KEYCLOAK_REALM}"
+        metadata = OIDCMetadata(
+            issuer=issuer,
+            jwks_uri=f"{issuer}/protocol/openid-connect/certs",
+            authorization_endpoint=f"{issuer}/protocol/openid-connect/auth",
+            token_endpoint=f"{issuer}/protocol/openid-connect/token",
+            end_session_endpoint=f"{issuer}/protocol/openid-connect/logout",
+            algorithms=frozenset({"RS256"}),
+        )
+        keycloak_provider = keycloak_oidc_provider(
+            base_url=_KEYCLOAK_BASE_URL,
+            realm=_KEYCLOAK_REALM,
+            client_id="litestar-security-example",
+            client_secret=None,
+            client_auth=OAuthClientAuth.NONE,
+            metadata=metadata,
+            jwks=cast("JWKSProvider", _UnavailableJWKS()),
+            transport=transport,
+        )
+        registration = OAuthProviderRegistration.oidc(
+            provider=keycloak_provider,
+            redirect_uri=f"{_EXAMPLE_ORIGIN}/auth/oauth/keycloak/callback",
+            post_logout_redirect_uri=f"{_EXAMPLE_ORIGIN}/",
+        )
+        return OAuthConfig(providers=(registration,))
+    message = f"Unsupported OAuth example mode: {mode}"
+    raise ValueError(message)
 
 
-def build_api_tenant_config() -> tuple[APIKeyConfig, ServiceTokenConfig]:
+def build_api_tenant_config(
+    *, backend: InMemorySecurityBackend | None = None
+) -> tuple[APIKeyConfig, ServiceTokenConfig]:
     """Build API-key and userless workload-JWT boundaries for the API example."""
-    backend = InMemorySecurityBackend()
+    resolved_backend = example_backend() if backend is None else backend
     jwks = cast("JWKSProvider", _UnavailableJWKS())
     return (
-        APIKeyConfig(store=backend.api_keys, pepper=b"a" * 32, identity_resolver=_ExampleIdentityResolver()),
+        APIKeyConfig(
+            store=resolved_backend.api_keys, pepper=_API_KEY_PEPPER, identity_resolver=_ExampleIdentityResolver()
+        ),
         ServiceTokenConfig(
             issuer="https://workload.example",
             audiences=frozenset({"tenant-api"}),
@@ -211,15 +216,6 @@ class _ExamplePasswordHasher:
         )
 
 
-def example_account_store() -> InMemoryLocalAccountStore:
-    """Return an application-owned in-memory store.
-
-    Returns:
-        An isolated application-owned in-memory account store.
-    """
-    return InMemorySecurityBackend().accounts
-
-
 def example_session_config() -> CookieBackendConfig:
     """Build the explicit insecure-loopback session configuration.
 
@@ -229,11 +225,15 @@ def example_session_config() -> CookieBackendConfig:
     return CookieBackendConfig(secret=bytes(range(16)), key="example-session", max_age=600, secure=False, httponly=True)
 
 
-def build_local_auth(mode: str) -> LocalAuthConfig[object]:
+def build_local_auth(
+    mode: str, *, backend: InMemorySecurityBackend | None = None, secret: SecretKeyRing | None = None
+) -> LocalAuthConfig[object]:
     """Build one explicit local-auth transport profile.
 
     Args:
         mode: ``local-session``, ``local-token``, or ``local-hybrid``.
+        backend: Optional shared in-memory security backend.
+        secret: Optional shared secret key ring.
 
     Returns:
         The selected local-auth profile.
@@ -241,22 +241,28 @@ def build_local_auth(mode: str) -> LocalAuthConfig[object]:
     Raises:
         ValueError: If ``mode`` is not a local-auth example mode.
     """
-    accounts = example_account_store()
+    resolved_backend = example_backend() if backend is None else backend
+    resolved_secret = example_secret_keyring() if secret is None else secret
     registration = RegistrationPolicy.public(require_verification=False)
-    shared: dict[str, object] = {
-        "accounts": accounts,
-        "password_hasher": _ExamplePasswordHasher(),
-        "registration": registration,
-        "route_prefix": "/auth",
-    }
+    hasher = _ExamplePasswordHasher()
     binding = SessionBindingConfig(
-        pepper=_BINDING_PEPPER, cookie_name="example-binding", secure=False, allow_insecure=True, max_age=600
+        pepper=resolved_secret.pepper("session-binding"),
+        cookie_name="example-binding",
+        secure=False,
+        allow_insecure=True,
+        max_age=600,
     )
     if mode == "local-session":
         return LocalAuth.session(
-            **cast("Any", shared),
-            secrets=LocalAuthSecrets.session(purpose_token_pepper=_PURPOSE_PEPPER),
+            accounts=resolved_backend.accounts,
+            credentials=resolved_backend.credentials,
+            sessions=resolved_backend.sessions,
+            store=resolved_backend.store,
+            secret=resolved_secret,
             binding=binding,
+            password_hasher=hasher,
+            registration=registration,
+            route_prefix="/auth",
         )
     if mode in {"local-token", "local-hybrid"}:
         private_key = Ed25519PrivateKey.generate().private_bytes(
@@ -264,22 +270,36 @@ def build_local_auth(mode: str) -> LocalAuthConfig[object]:
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         )
-        secrets = LocalAuthSecrets(
-            purpose_tokens=PurposeTokenCodec(pepper=_PURPOSE_PEPPER),
-            refresh_codec=RefreshTokenCodec(pepper=_REFRESH_PEPPER),
-            refresh_receipts=RefreshReceiptSealer(active_key=RefreshReceiptKey(key_id="example", key=_RECEIPT_KEY)),
-        )
         key_ring = LocalKeyRing(
             issuer="http://127.0.0.1:8000",
             active_signing_key=SigningKey(key_id="example", algorithm="EdDSA", private_key=private_key),
         )
-        token_audience = "litestar-security-example"  # noqa: S105 - public JWT audience identifier
         if mode == "local-token":
             return LocalAuth.tokens(
-                **cast("Any", shared), secrets=secrets, key_ring=key_ring, token_audience=token_audience
+                accounts=resolved_backend.accounts,
+                credentials=resolved_backend.credentials,
+                refresh_tokens=resolved_backend.refresh_tokens,
+                store=resolved_backend.store,
+                secret=resolved_secret,
+                key_ring=key_ring,
+                token_audience="litestar-security-example",  # noqa: S106
+                password_hasher=hasher,
+                registration=registration,
+                route_prefix="/auth",
             )
         return LocalAuth.hybrid(
-            **cast("Any", shared), secrets=secrets, binding=binding, key_ring=key_ring, token_audience=token_audience
+            accounts=resolved_backend.accounts,
+            credentials=resolved_backend.credentials,
+            sessions=resolved_backend.sessions,
+            refresh_tokens=resolved_backend.refresh_tokens,
+            store=resolved_backend.store,
+            secret=resolved_secret,
+            binding=binding,
+            key_ring=key_ring,
+            token_audience="litestar-security-example",  # noqa: S106
+            password_hasher=hasher,
+            registration=registration,
+            route_prefix="/auth",
         )
     message = f"Unsupported local example mode: {mode}"
     raise ValueError(message)

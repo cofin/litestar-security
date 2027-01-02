@@ -7,14 +7,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
-import httpx2
+import httpx
 import jwt
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException
 
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
-from litestar_security.config import WorkerLimits
 from litestar_security.context import AuthenticationEvidence
+from litestar_security.providers._http import HTTPBackend, HTTPOutcome, HTTPTransportInput
+from litestar_security.providers._internal import AddressResolver
 from litestar_security.providers.jwks import JWKSJWTVerifier
 from litestar_security.providers.jwt import JSONValue, JWTClaims, JWTValidationConfig, VerificationKey
 from litestar_security.providers.oauth import (
@@ -41,6 +42,7 @@ from litestar_security.providers.oidc import (
     keycloak_oidc_provider,
     oidc_provider,
 )
+from litestar_security.workers import WorkerLimits
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier as StubVerifier
 from tests.fixtures.collaborators import RecordingDNSResolver, RecordingMockTransport
 
@@ -107,7 +109,7 @@ async def test_oidc_logout_token_consumer_verifies_events_and_rejects_replay() -
     base_claims = claims(events={"http://schemas.openid.net/event/backchannel-logout": {}}, sid="sid-1")
     raw = dict(base_claims.raw)
     raw.pop("nonce")
-    logout_claims = replace(base_claims, raw=raw, token_id="jti-1")  # noqa: S106 - public JWT identifier
+    logout_claims = replace(base_claims, raw=raw, token_id="jti-1")  # noqa: S106
     verifier = StubVerifier(
         config=JWTValidationConfig(
             issuer=ISSUER,
@@ -135,7 +137,7 @@ async def test_oidc_logout_token_consumer_verifies_events_and_rejects_replay() -
             logout_claims,
             subject=None,
             raw=sid_only_raw,
-            token_id="jti-2",  # noqa: S106 - public JWT identifier
+            token_id="jti-2",  # noqa: S106
         ),
         evidence=AuthenticationEvidence(mechanism="oidc-logout", slot="logout", authenticated_at=NOW),
     )
@@ -146,7 +148,7 @@ async def test_oidc_logout_token_consumer_rejects_invalid_event() -> None:
     base_invalid = claims(events={})
     invalid_raw = dict(base_invalid.raw)
     invalid_raw.pop("nonce")
-    invalid = replace(base_invalid, raw=invalid_raw, token_id="jti")  # noqa: S106 - public JWT identifier
+    invalid = replace(base_invalid, raw=invalid_raw, token_id="jti")  # noqa: S106
     verifier = StubVerifier(
         config=JWTValidationConfig(
             issuer=ISSUER,
@@ -244,7 +246,7 @@ async def test_oidc_logout_consumer_rejects_invalid_claim_matrix(
 def tokens(*, id_token: SecretStr | None = ID_TOKEN) -> ProviderTokenSet:
     return ProviderTokenSet(
         access_token=SecretStr("access-token"),
-        token_type="Bearer",  # noqa: S106 - standardized OAuth token type, not a credential
+        token_type="Bearer",  # noqa: S106
         scopes=frozenset({"openid", "email", "profile"}),
         expires_at=NOW + timedelta(hours=1),
         id_token=id_token,
@@ -451,7 +453,7 @@ def test_oidc_logout_consumer_rejects_non_logout_token_types(token_types: frozen
 
 @pytest.mark.parametrize(("offline_access", "access_type"), [(False, None), (True, "offline")])
 def test_google_constructor_uses_pinned_profile(
-    offline_access: bool,  # noqa: FBT001 - parametrized profile matrix
+    offline_access: bool,  # noqa: FBT001
     access_type: str | None,
 ) -> None:
     google_verifier = verifier(InvalidCredentials())
@@ -505,10 +507,10 @@ async def test_oidc_provider_delegates_lifecycle_and_close() -> None:
     async def resolver(_host: str, _port: int) -> tuple[str, ...]:
         return ("93.184.216.34",)
 
-    async def handler(request: httpx2.Request) -> httpx2.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/revoke":
-            return httpx2.Response(200)
-        return httpx2.Response(
+            return httpx.Response(200)
+        return httpx.Response(
             200,
             json={
                 "access_token": "new-access",
@@ -532,7 +534,7 @@ async def test_oidc_provider_delegates_lifecycle_and_close() -> None:
             allowed_scopes=frozenset({"openid"}),
             required_scopes=frozenset({"openid"}),
         ),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=resolver,
     )
     oidc = OIDCProvider(oauth=base, metadata=metadata(), verifier=verifier(InvalidCredentials()))  # type: ignore[arg-type]
@@ -552,7 +554,7 @@ async def test_oidc_provider_delegates_lifecycle_and_close() -> None:
     assert (await oidc.refresh(SecretStr("refresh"), now=NOW)).refresh_token is not None
     await oidc.revoke(
         SecretStr("access"),
-        token_type_hint="access_token",  # noqa: S106 - standardized OAuth token kind, not a credential
+        token_type_hint="access_token",  # noqa: S106
     )
     await oidc.aclose()
     assert base.closed
@@ -661,7 +663,7 @@ async def test_oidc_optional_claim_fallbacks_and_time_validation() -> None:
         await oidc.resolve_identity(
             tokens(),
             transaction=transaction(),
-            now=datetime(2026, 7, 28),  # noqa: DTZ001 - deliberately exercise naive timestamp rejection
+            now=datetime(2026, 7, 28),  # noqa: DTZ001
         )
 
 
@@ -710,7 +712,7 @@ def _discovery_client(issuer: str = ISSUER) -> tuple[OIDCDiscoveryClient, Record
     }
     body = json.dumps(document, separators=(",", ":")).encode()
     transport = RecordingMockTransport(
-        lambda _request: httpx2.Response(200, content=body, headers={"content-type": "application/json"})
+        lambda _request: httpx.Response(200, content=body, headers={"content-type": "application/json"})
     )
     client = OIDCDiscoveryClient(
         policy=DiscoveryPolicy(allowed_issuers=frozenset({issuer})),
@@ -869,63 +871,55 @@ async def test_discovered_oidc_verifier_rejects_naive_now_before_selecting_jwks_
     assert jwks.calls == []
 
 
+@pytest.mark.parametrize("factory_kind", ["oidc", "google", "keycloak"])
 async def test_sync_oidc_factories_accept_jwks_and_worker_limits(
-    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+    factory_kind: str, jwt_key_material: Mapping[str, tuple[bytes, bytes]]
 ) -> None:
     private_key, public_key = jwt_key_material["ES256"]
     jwks = _DiscoveryJWKS(VerificationKey(key_id="oidc-key", algorithm="ES256", key=public_key))
     limits = WorkerLimits()
-    generic_meta = replace(metadata(issuer=ISSUER), algorithms=frozenset({"ES256"}))
-    google_issuer = "https://accounts.google.com"
-    google_meta = replace(metadata(issuer=google_issuer), algorithms=frozenset({"ES256"}))
-    keycloak_issuer = "https://id.example.com/realms/acme"
-    keycloak_meta = replace(metadata(issuer=keycloak_issuer), algorithms=frozenset({"ES256"}))
-
-    generic = oidc_provider(
-        name="oidc",
-        client_id=CLIENT_ID,
-        client_secret=SecretStr("client-secret"),
-        metadata=generic_meta,
-        jwks=jwks,
-        worker_limits=limits,
-    )
-    google = google_oidc_provider(
-        client_id=CLIENT_ID,
-        client_secret=SecretStr("client-secret"),
-        metadata=google_meta,
-        jwks=jwks,
-        worker_limits=limits,
-    )
-    keycloak = keycloak_oidc_provider(
-        base_url="https://id.example.com",
-        realm="acme",
-        client_id=CLIENT_ID,
-        client_secret=SecretStr("client-secret"),
-        metadata=keycloak_meta,
-        jwks=jwks,
-        worker_limits=limits,
-    )
+    if factory_kind == "oidc":
+        expected_issuer = ISSUER
+        built = oidc_provider(
+            name="oidc",
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("client-secret"),
+            metadata=replace(metadata(issuer=expected_issuer), algorithms=frozenset({"ES256"})),
+            jwks=jwks,
+            worker_limits=limits,
+        )
+    elif factory_kind == "google":
+        expected_issuer = "https://accounts.google.com"
+        built = google_oidc_provider(
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("client-secret"),
+            metadata=replace(metadata(issuer=expected_issuer), algorithms=frozenset({"ES256"})),
+            jwks=jwks,
+            worker_limits=limits,
+        )
+    else:
+        expected_issuer = "https://id.example.com/realms/acme"
+        built = keycloak_oidc_provider(
+            base_url="https://id.example.com",
+            realm="acme",
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("client-secret"),
+            metadata=replace(metadata(issuer=expected_issuer), algorithms=frozenset({"ES256"})),
+            jwks=jwks,
+            worker_limits=limits,
+        )
     try:
-        for built, expected_name, expected_issuer in (
-            (generic, "oidc", ISSUER),
-            (google, "google", google_issuer),
-            (keycloak, "keycloak", keycloak_issuer),
-        ):
-            assert isinstance(built.verifier, JWKSJWTVerifier)
-            assert built.verifier.worker_limits is limits
-            tx = transaction(provider=expected_name, expected_issuer=expected_issuer)
-            identity = await built.resolve_identity(
-                tokens(id_token=SecretStr(_signed_id_token(private_key, issuer=expected_issuer))),
-                transaction=tx,
-                now=NOW,
-            )
-            assert identity.provider == expected_name
-            assert identity.issuer == expected_issuer
-            assert identity.subject == "subject-1"
+        assert isinstance(built.verifier, JWKSJWTVerifier)
+        assert built.verifier.worker_limits is limits
+        tx = transaction(provider=factory_kind, expected_issuer=expected_issuer)
+        identity = await built.resolve_identity(
+            tokens(id_token=SecretStr(_signed_id_token(private_key, issuer=expected_issuer))), transaction=tx, now=NOW
+        )
+        assert identity.provider == factory_kind
+        assert identity.issuer == expected_issuer
+        assert identity.subject == "subject-1"
     finally:
-        await generic.aclose()
-        await google.aclose()
-        await keycloak.aclose()
+        await built.aclose()
 
 
 @pytest.mark.parametrize("mode", ["both", "neither", "verifier_with_worker_limits"])
@@ -964,3 +958,247 @@ def test_sync_oidc_factories_reject_conflicting_verifier_and_jwks_arguments(
             metadata=metadata(issuer="https://id.example.com/realms/acme"),
             **kwargs,  # type: ignore[arg-type]
         )
+
+
+class _RecordingCustomTransport:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str | None]] = []
+        self.closed = False
+
+    async def send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        data: Mapping[str, str] | None = None,
+        json_body: object | None = None,
+        sni_hostname: str | None = None,
+        maximum_bytes: int,
+    ) -> HTTPOutcome:
+        del headers, data, json_body, maximum_bytes
+        self.calls.append((method, url, sni_hostname))
+        if url.endswith("/revoke"):
+            return HTTPOutcome(status_code=200, body=b"", headers={})
+        payload = json.dumps({
+            "access_token": "test-token-placeholder",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": "openid",
+        }).encode()
+        return HTTPOutcome(status_code=200, body=payload, headers={"content-type": "application/json"})
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _build_oidc_via_factory(
+    factory_name: str,
+    *,
+    public_key: bytes,
+    transport: HTTPTransportInput | None = None,
+    resolver: AddressResolver | None = None,
+    http_backend: HTTPBackend | None = None,
+) -> tuple[OIDCProvider, str, str, OIDCDiscoveryClient | None]:
+    jwks = _DiscoveryJWKS(VerificationKey(key_id="oidc-key", algorithm="ES256", key=public_key))
+    if factory_name == "oidc_provider":
+        built = oidc_provider(
+            name="oidc",
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("test-token-placeholder"),
+            metadata=replace(metadata(issuer=ISSUER), algorithms=frozenset({"ES256"})),
+            jwks=jwks,
+            revocation_endpoint=f"{ISSUER}/revoke",
+            transport=transport,
+            resolver=resolver,
+            http_backend=http_backend,
+        )
+        return built, "oidc", ISSUER, None
+    if factory_name == "google_oidc_provider":
+        google_issuer = "https://accounts.google.com"
+        built = google_oidc_provider(
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("test-token-placeholder"),
+            metadata=replace(metadata(issuer=google_issuer), algorithms=frozenset({"ES256"})),
+            jwks=jwks,
+            transport=transport,
+            resolver=resolver,
+            http_backend=http_backend,
+        )
+        return built, "google", google_issuer, None
+    if factory_name == "keycloak_oidc_provider":
+        keycloak_issuer = "https://id.example.com/realms/acme"
+        built = keycloak_oidc_provider(
+            base_url="https://id.example.com",
+            realm="acme",
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("test-token-placeholder"),
+            metadata=replace(metadata(issuer=keycloak_issuer), algorithms=frozenset({"ES256"})),
+            jwks=jwks,
+            transport=transport,
+            resolver=resolver,
+            http_backend=http_backend,
+        )
+        return built, "keycloak", keycloak_issuer, None
+    if factory_name == "discover_oidc_provider":
+        discovery, _discovery_transport = _discovery_client(ISSUER)
+        try:
+            built = await discover_oidc_provider(
+                name="oidc",
+                issuer=ISSUER,
+                client_id=CLIENT_ID,
+                client_secret=SecretStr("test-token-placeholder"),
+                discovery=discovery,
+                jwks=jwks,
+                transport=transport,
+                resolver=resolver,
+                http_backend=http_backend,
+            )
+        except Exception:
+            await discovery.aclose()
+            raise
+        return built, "oidc", ISSUER, discovery
+    google_issuer = "https://accounts.google.com"
+    discovery, _discovery_transport = _discovery_client(google_issuer)
+    try:
+        built = await discover_google_oidc_provider(
+            client_id=CLIENT_ID,
+            client_secret=SecretStr("test-token-placeholder"),
+            discovery=discovery,
+            jwks=jwks,
+            transport=transport,
+            resolver=resolver,
+            http_backend=http_backend,
+        )
+    except Exception:
+        await discovery.aclose()
+        raise
+    return built, "google", google_issuer, discovery
+
+
+@pytest.mark.parametrize(
+    "factory_name",
+    [
+        "oidc_provider",
+        "google_oidc_provider",
+        "keycloak_oidc_provider",
+        "discover_oidc_provider",
+        "discover_google_oidc_provider",
+    ],
+)
+async def test_oidc_factories_forward_transport_resolver_and_http_backend(
+    factory_name: str, jwt_key_material: Mapping[str, tuple[bytes, bytes]]
+) -> None:
+    _private_key, public_key = jwt_key_material["ES256"]
+    custom_transport = _RecordingCustomTransport()
+    resolver_calls: list[tuple[str, int]] = []
+
+    async def resolver(host: str, port: int) -> tuple[str, ...]:
+        resolver_calls.append((host, port))
+        return ("93.184.216.34",)
+
+    built, provider_name, issuer, discovery = await _build_oidc_via_factory(
+        factory_name, public_key=public_key, transport=custom_transport, resolver=resolver
+    )
+    try:
+        tx = transaction(provider=provider_name, expected_issuer=issuer, requested_scopes=frozenset({"openid"}))
+        token_set = await built.exchange_code(code=SecretStr("test-token-placeholder"), transaction=tx, now=NOW)
+    finally:
+        await built.aclose()
+        if discovery is not None:
+            await discovery.aclose()
+
+    parsed = urlsplit(issuer)
+    expected_host = parsed.hostname or ""
+    expected_token_url = f"https://93.184.216.34{parsed.path}/token"
+    assert token_set.access_token.get_secret_value() == "test-token-placeholder"
+    assert resolver_calls == [(expected_host, 443)]
+    assert custom_transport.calls == [("POST", expected_token_url, expected_host)]
+    assert custom_transport.closed is True
+
+    httpx_requests: list[httpx.Request] = []
+    httpx_resolver_calls: list[tuple[str, int]] = []
+
+    async def httpx_resolver(host: str, port: int) -> tuple[str, ...]:
+        httpx_resolver_calls.append((host, port))
+        return ("93.184.216.34",)
+
+    def httpx_handler(request: httpx.Request) -> httpx.Response:
+        httpx_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "test-token-placeholder",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "openid",
+            },
+        )
+
+    httpx_built, _name, _issuer, httpx_discovery = await _build_oidc_via_factory(
+        factory_name,
+        public_key=public_key,
+        transport=httpx.MockTransport(httpx_handler),
+        resolver=httpx_resolver,
+        http_backend="httpx",
+    )
+    try:
+        tx = transaction(provider=provider_name, expected_issuer=issuer, requested_scopes=frozenset({"openid"}))
+        httpx_tokens = await httpx_built.exchange_code(
+            code=SecretStr("test-token-placeholder"), transaction=tx, now=NOW
+        )
+    finally:
+        await httpx_built.aclose()
+        if httpx_discovery is not None:
+            await httpx_discovery.aclose()
+
+    assert httpx_tokens.access_token.get_secret_value() == "test-token-placeholder"
+    assert httpx_resolver_calls == [(expected_host, 443)]
+    assert len(httpx_requests) == 1
+    assert str(httpx_requests[0].url) == expected_token_url
+
+    with pytest.raises(ImproperlyConfiguredException, match=r"httpx\.AsyncBaseTransport cannot be combined"):
+        await _build_oidc_via_factory(
+            factory_name,
+            public_key=public_key,
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200)),
+            resolver=resolver,
+            http_backend="httpx2",
+        )
+    with pytest.raises(ImproperlyConfiguredException, match=r"Custom HTTPTransport cannot be combined"):
+        await _build_oidc_via_factory(
+            factory_name, public_key=public_key, transport=custom_transport, resolver=resolver, http_backend="httpx"
+        )
+
+
+@pytest.mark.parametrize("factory_name", ["oidc_provider", "google_oidc_provider", "discover_google_oidc_provider"])
+async def test_oidc_factories_forward_transport_and_resolver_for_revoke(
+    factory_name: str, jwt_key_material: Mapping[str, tuple[bytes, bytes]]
+) -> None:
+    _private_key, public_key = jwt_key_material["ES256"]
+    custom_transport = _RecordingCustomTransport()
+    resolver_calls: list[tuple[str, int]] = []
+
+    async def resolver(host: str, port: int) -> tuple[str, ...]:
+        resolver_calls.append((host, port))
+        return ("93.184.216.34",)
+
+    built, _provider_name, issuer, discovery = await _build_oidc_via_factory(
+        factory_name, public_key=public_key, transport=custom_transport, resolver=resolver
+    )
+    try:
+        await built.revoke(
+            SecretStr("test-token-placeholder"),
+            token_type_hint="access_token",  # noqa: S106
+        )
+    finally:
+        await built.aclose()
+        if discovery is not None:
+            await discovery.aclose()
+
+    parsed = urlsplit(issuer)
+    expected_host = parsed.hostname or ""
+    expected_revoke_url = f"https://93.184.216.34{parsed.path}/revoke"
+    assert resolver_calls == [(expected_host, 443)]
+    assert custom_transport.calls == [("POST", expected_revoke_url, expected_host)]
+    assert custom_transport.closed is True

@@ -1,6 +1,186 @@
 Changelog
 =========
 
+0.14.0
+------
+
+Breaking Changes
+~~~~~~~~~~~~~~~~
+
+* Replaced ``SecurityRouteConfig`` with
+  :class:`~litestar_security.plugin.RouteSecurity` on Litestar 3's
+  ``ConfigurablePlugin[RouteSecurity]`` contract, supporting
+  ``exclude_from_auth``, ``.exempt()``, ``.public()``, ``.required()``,
+  ``.optional()``, runtime-enforced ``rate_limits``, and ``before_send``-only
+  route ``headers``.
+* Removed ``SecureController`` and ``PublicController``; apply
+  :class:`~litestar_security.plugin.RouteSecurity` through ``plugins=[...]``
+  on routers, controllers, and handlers instead.
+* Replaced mandatory ``httpx2`` runtime dependency with optional extras:
+  ``litestar-security[httpx]`` (default outbound HTTP backend,
+  ``httpx>=0.28.1``) and ``litestar-security[httpx2]`` (opt-in
+  ``httpx2>=2.14.0``). Core ``dependencies`` now contain only
+  ``litestar>=2.25.0`` and ``PyJWT[crypto]>=2.13``.
+* Replaced 11 fragmented short-lived store contracts
+  (``AccessTokenRevocationStore``, ``MFALoginChallengeStore``,
+  ``OAuthTransactionStore``, ``OIDCSessionLogoutStore``,
+  ``RecoveryTokenStore``, ``StepUpStore``, ``VerificationTokenStore``,
+  ``WebAuthnChallengeStore``, ``WebSocketConnectTokenStore``, plus TOTP
+  enrollment state from ``MFAStore`` and rate-limit counters previously keyed
+  by ``RATE_LIMIT_STORE_NAME``) with a single Litestar-native ``Store`` via
+  ``SecurityConfig.store`` (default name
+  :data:`~litestar_security.DEFAULT_STORE_NAME`, ``"litestar_security"``).
+  Multi-worker deployments implement
+  :class:`~litestar_security.BaseSecurityStore` for atomic ``pop``,
+  ``set_if_absent``, and ``increment`` operations without process locks.
+* Replaced ``LoginMethodStore``, ``PasswordCredentialStore``,
+  ``PasskeyStore``, ``MFAStore``, and ``OAuthAccountStore`` with unified
+  :class:`~litestar_security.accounts.CredentialStore` and
+  :class:`~litestar_security.accounts.CredentialState` rows so final-method
+  removal checks run atomically across passwords, passkeys, TOTP, recovery
+  codes, and linked OAuth accounts.
+* Consolidated durable persistence onto three core stores
+  (:class:`~litestar_security.accounts.AccountStore`,
+  :class:`~litestar_security.accounts.CredentialStore`, and
+  :class:`~litestar_security.accounts.SessionStore`) and three optional stores
+  (:class:`~litestar_security.accounts.RefreshStore`,
+  :class:`~litestar_security.providers.api_key.APIKeyStore`, and
+  :class:`~litestar_security.accounts.InvitationStore`). Retired
+  ``AccountLookup``, ``LocalAccountCapabilities``, ``NativeSessionStore``,
+  ``RefreshTokenFamilyStore``, ``RegistrationStore``, ``SecurityEpochStore``,
+  ``SessionRegistry``, and ``UserAuthSessionResolver``.
+* Removed ``NotificationCommand`` parameters from store write methods in favor
+  of async ``LocalAuthConfig.on_notify`` (and ``SecurityConfig.on_notify``)
+  callbacks.
+* Replaced ``SecurityConfig.service_token`` and manual
+  ``CompositeBearerConfig`` / ``extend_composite_bearer`` wiring with unified
+  ``SecurityConfig.bearer`` composed automatically via
+  :func:`~litestar_security.providers.jwt.compose_bearer_sources`.
+* Replaced ``SecurityConfig.wire_rename`` and
+  ``SecurityConfig.wire_forbid_unknown_fields`` with
+  ``SecurityConfig.wire=`` :class:`~litestar_security.schema.WirePolicy`.
+* Removed 26 root OAuth re-exports from ``litestar_security`` (import them from
+  :mod:`litestar_security.providers.oauth` or ``litestar_security.providers``),
+  plus ``OAuthAccountStore``, ``InMemoryWebSocketConnectTokenStore``, and the
+  redundant ``workers.py`` re-exports from ``litestar_security.config``.
+* Replaced ``anyio.CapacityLimiter`` with the loop-safe native ``asyncio``
+  :class:`~litestar_security.workers.WorkerLimiter` and removed direct
+  ``anyio`` imports from 17 modules in ``litestar_security``.
+* Removed the empty ``oauth`` extra from ``pyproject.toml`` and replaced
+  fragmented in-memory stores and conformance helpers in
+  :mod:`litestar_security.testing` with unified store doubles and
+  :func:`~litestar_security.testing.assert_security_store_conformance`.
+
+Added
+~~~~~
+
+* Added Litestar 3 compatibility alongside Litestar 2.25+, with lazy
+  ``_v2.py`` helpers that never load on Litestar 3 and a progressive
+  ``LitestarGroup`` CLI shim in ``litestar_security._cli``.
+* Added backend-neutral outbound HTTP contracts in
+  ``litestar_security.providers``:
+  :class:`~litestar_security.providers.HTTPTransport`,
+  :class:`~litestar_security.providers.HTTPPolicy`,
+  :class:`~litestar_security.providers.HTTPOutcome`, and
+  :class:`~litestar_security.providers.HTTPTransportError`, plus
+  ``HTTPX_INSTALLED`` and ``HTTPX2_INSTALLED`` flags in
+  ``litestar_security.typing`` and ``SecurityConfig.http_client`` propagation.
+* Added :class:`~litestar_security.SecretKeyRing` with HKDF-SHA256
+  domain-separated key derivation and shared AES-256-GCM secret protection.
+* Added :func:`~litestar_security.authentication.header_mechanism` and
+  :func:`~litestar_security.authentication.cookie_mechanism` helpers,
+  ``SecurityConfig`` lifecycle hooks (``on_notify``, ``on_login``,
+  ``on_register``, ``on_oauth_link``), custom ``StepUpFactor`` support on MFA
+  and passkey routes, public
+  :class:`~litestar_security.accounts.controllers.LocalAuthController`, and
+  ``OAuth2Provider.fetch_identity`` in
+  ``litestar_security.providers.oauth._provider``.
+* Added runtime enforcement of
+  :class:`~litestar_security.plugin.RateLimitRule` policies declared on
+  :class:`~litestar_security.plugin.RouteSecurity`.
+* Added :class:`~litestar_security.workers.WorkerLimiter`, ``run_in_worker``,
+  ``run_shielded``, and ``run_with_timeout`` in
+  :mod:`litestar_security.workers` using standard-library ``asyncio``.
+* Added ``zuban>=0.11.0`` alongside ``mypy`` for static type checking,
+  replacing ``pyright``.
+
+Changed
+~~~~~~~
+
+* Shared ``_PinnedHTTPClient`` across JWKS, OIDC, OAuth, and opaque token
+  verifiers with explicit TLS ``verify=True``, connection ``Limits``,
+  closed-client guards, and IP/SNI pinning.
+* Shared provider resources now use refcounted lifespans in
+  :class:`~litestar_security.plugin.SecurityPlugin` so resources initialize on
+  first active app startup and close when the last active app exits.
+* Deferred route compilation in ``_openapi.py`` to late
+  ``_receive_http_handler`` registration so routes added by plugins or late
+  hooks are included consistently.
+* Route header overrides now execute exclusively in ``before_send`` hooks.
+* Migrated package license metadata in ``pyproject.toml`` to PEP 639
+  (``license = "MIT"`` and ``license-files = ["LICENSE"]``).
+* Reduced :mod:`litestar_security.testing` by approximately 48 percent (4,188
+  to 2,176 lines) while keeping full store and backend conformance coverage.
+* Updated runnable examples to use the ``0.14.0`` configuration, store, and
+  route-policy APIs.
+
+Fixed
+~~~~~
+
+* Fixed OAuth logout response annotation (``Response[OAuthOperationSummary]``),
+  switched form-encoded OAuth and back-channel logout callbacks to
+  ``URLEncodedBody[...]``, and used ``scope_state(request.scope)`` for
+  callback return-to tracking.
+* Fixed passkey controller annotations, transport pinning, strict base64url
+  ``400`` responses, and recovery-code ``amr`` recording during local login.
+* Removed ``msgspec`` imports from ``litestar_security.providers``.
+
+Removed
+~~~~~~~
+
+* Removed ``litestar_security.controllers`` (``SecureController``,
+  ``PublicController``), ``litestar_security.providers.jwt._workers``,
+  ``extend_composite_bearer``, ``SecurityRouteConfig``, ``oauth`` extra, and
+  deprecated per-namespace store protocols and memory doubles listed under
+  Breaking Changes.
+
+Migration from 0.13.x
+~~~~~~~~~~~~~~~~~~~~~
+
+* **Route policy**: Replace ``SecurityRouteConfig(...)`` with
+  :class:`~litestar_security.plugin.RouteSecurity` (``.exempt()``,
+  ``.public()``, ``.required()``, ``.optional()``). Replace
+  ``SecureController`` and ``PublicController`` subclasses with standard
+  Litestar ``Controller`` subclasses configured via ``plugins=[RouteSecurity...]``.
+* **HTTP backend extra**: Install ``litestar-security[httpx]`` (or
+  ``litestar-security[httpx2]``) whenever using remote JWKS, OIDC discovery,
+  OAuth clients, or opaque token verifiers.
+* **Short-lived state**: Configure one Litestar ``Store`` via
+  ``SecurityConfig(store=...)`` (or register a store named
+  ``"litestar_security"`` in ``app.stores``). Multi-worker deployments should
+  subclass :class:`~litestar_security.BaseSecurityStore` or implement native
+  ``pop``, ``set_if_absent``, and ``increment`` methods.
+* **Durable stores**: Migrate custom stores onto
+  :class:`~litestar_security.accounts.AccountStore`,
+  :class:`~litestar_security.accounts.CredentialStore`
+  (:class:`~litestar_security.accounts.CredentialState` rows), and
+  :class:`~litestar_security.accounts.SessionStore`, plus optional
+  :class:`~litestar_security.accounts.RefreshStore`,
+  :class:`~litestar_security.providers.api_key.APIKeyStore`, and
+  :class:`~litestar_security.accounts.InvitationStore`. Move email/SMS
+  delivery out of store writes into ``on_notify``.
+* **Config fields**: Replace ``service_token=...`` and manual
+  :class:`~litestar_security.providers.jwt.CompositeBearerConfig` wiring with
+  ``SecurityConfig(bearer=...)``. Replace ``wire_rename`` and
+  ``wire_forbid_unknown_fields`` with ``wire=WirePolicy(...)``.
+* **Imports**: Import OAuth symbols from
+  :mod:`litestar_security.providers.oauth` or ``litestar_security.providers``
+  instead of ``litestar_security``. Import worker primitives from
+  :mod:`litestar_security.workers` instead of ``litestar_security.config``.
+* **Testing**: Replace deleted per-namespace memory stores and conformance
+  functions with ``InMemorySecurityBackend`` and
+  :func:`~litestar_security.testing.assert_security_store_conformance`.
+
 0.13.0
 ------
 
@@ -19,7 +199,7 @@ Added
     :class:`~litestar_security.providers.jwt.OpaqueTokenSlot` in
     ``litestar_security.providers.jwt``.
   * Extended :class:`~litestar_security.providers.jwt.CompositeBearerConfig`
-    and :func:`~litestar_security.providers.jwt.extend_composite_bearer` to
+    and ``extend_composite_bearer`` to
     support mixed JWT + opaque and opaque-only bearer compositions, routing
     valid JWS tokens strictly to JWT slots, rejecting malformed JOSE and JWE
     tokens locally without forwarding to opaque verifiers, checking prefix
@@ -395,14 +575,14 @@ Fixed
   failing the callback, and the new
   ``OAuthEndpointConfig.response_scope_separator`` (``","`` for GitHub, ``" "``
   by default) parses comma-separated granted scopes. Custom
-  :class:`~litestar_security.providers.oauth.OAuthAccountStore` implementations
+  ``OAuthAccountStore`` implementations
   must persist an absent expiry
   (`#100 <https://github.com/cofin/litestar-security/issues/100>`__).
 * :func:`~litestar_security.providers.oauth.encode_provider_tokens` and
   :func:`~litestar_security.providers.oauth.decode_provider_tokens` expose the
   canonical retained-token plaintext so stores no longer hand-write a format
   that can drop fields, and
-  :func:`~litestar_security.testing.assert_oauth_account_store_conformance`
+  ``assert_oauth_account_store_conformance``
   now checks retained-token round-trips (including an absent expiry) and
   version-checked ``replace_tokens`` and ``discard_tokens`` for stores that
   retain tokens
@@ -444,17 +624,17 @@ Added
 * :meth:`~litestar_security.providers.oauth.StepUpOAuthAuthorizer.from_step_up_service`
   constructs an OAuth step-up authorizer over
   :class:`~litestar_security.accounts.StepUpService` and
-  :class:`~litestar_security.accounts.SecurityEpochStore` with default
+  ``SecurityEpochStore`` with default
   ``Authorization``/``Cookie`` transport-binding derivation matching the
   generated step-up controller.
 
 Changed
 ~~~~~~~
 
-* :class:`~litestar_security.accounts.WebAuthnChallengeStore` implementations
+* ``WebAuthnChallengeStore`` implementations
   must persist ``account_id=None`` for discoverable authentication challenges;
   SQL-backed stores need a nullable column.
-  :func:`~litestar_security.testing.assert_webauthn_challenge_store_conformance`
+  ``assert_webauthn_challenge_store_conformance``
   checks the round trip.
 * :class:`~litestar_security.accounts.schemas.PasskeyVerification` is
   constructed with keyword arguments only.
@@ -481,7 +661,7 @@ Fixed
   :class:`~litestar_security.accounts.schemas.LocalMFAChallenge` expose active
   ``totp_method_ids``, and
   :meth:`~litestar_security.accounts.MFALoginService.verify` resolves active
-  TOTP factors through :class:`~litestar_security.accounts.LoginMethodStore`
+  TOTP factors through ``LoginMethodStore``
   via :meth:`~litestar_security.accounts.MFAService.verify_any_totp` when
   ``method_id`` is omitted on ``/login/mfa`` or ``/token/mfa``
   (`#96 <https://github.com/cofin/litestar-security/issues/96>`__).

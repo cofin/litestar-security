@@ -1,17 +1,30 @@
 """Atomic provider-account lifecycle and encrypted token-vault contracts."""
 
 import json
-from collections.abc import Mapping
+from base64 import urlsafe_b64decode
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
-from hashlib import sha256
-from typing import Protocol, cast, runtime_checkable
+from logging import getLogger
+from typing import Any, Literal, TypeAlias, cast
 
-from anyio import Lock
 from litestar.exceptions import ImproperlyConfiguredException
 
-from litestar_security._internal import FrozenDict, is_aware_datetime, strict_text
+from litestar_security._crypto import ProtectedSecret, SecretProtector
+from litestar_security._internal import aware_utc, encode_base64url, exact_bool, is_aware_datetime, strict_text
+from litestar_security._store import _ProcessAsyncLock
+from litestar_security.accounts._internal import new_event_id
+from litestar_security.accounts._purpose_tokens import RegistrationCommand
+from litestar_security.accounts._records import (
+    CredentialState,
+    RegistrationStatus,
+    RevokeLoginMethodStatus,
+    SecurityEvent,
+    lifecycle_event,
+    normalize_identifier,
+)
+from litestar_security.accounts._stores import AccountStore, CredentialStore, is_async_callback
 from litestar_security.providers._internal import reject_non_finite, unique_object, validate_depth
 from litestar_security.providers.oauth._provider import (
     InvalidProviderGrantError,
@@ -20,16 +33,15 @@ from litestar_security.providers.oauth._provider import (
     ProviderIdentity,
     ProviderTokenSet,
 )
-from litestar_security.providers.oauth._transactions import OAuthTransactionProtector, ProtectedOAuthSecret, SecretStr
+from litestar_security.providers.oauth._transactions import SecretStr
 
 __all__ = (
     "AccountLinkError",
     "InvalidProviderGrantError",
     "LinkedProviderAccount",
-    "MemoryOAuthAccountStore",
     "OAuthAccountError",
     "OAuthAccountService",
-    "OAuthAccountStore",
+    "OAuthLinkHook",
     "OAuthLinkProof",
     "OAuthLoginOutcome",
     "OAuthRevocationFailure",
@@ -47,6 +59,14 @@ _PURPOSES = frozenset({"oauth-link", "oauth-unlink", "oauth-scope-upgrade"})
 _VAULT_UNAVAILABLE = "oauth_vault_unavailable"
 _REAUTHORIZATION_REQUIRED = "oauth_reauthorization_required"
 _REFRESH_RACED = "oauth_refresh_raced"
+_REVOCATION_PENDING = "oauth_revocation_pending"
+_OAUTH_KIND: Literal["oauth"] = "oauth"
+_OAUTH_TOKENS_KEY = "tokens"
+_REVOCATION_RETRY_KEY = "revocation_retry"
+_MAX_LOGIN_UPDATE_ATTEMPTS = 2
+_LOGGER = getLogger(__name__)
+
+OAuthLinkHook: TypeAlias = Callable[[str, "LinkedProviderAccount"], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,81 +197,6 @@ class OAuthLinkProof:
         )
 
 
-@runtime_checkable
-class OAuthAccountStore(Protocol):
-    """Atomic behavior-oriented provider account persistence boundary."""
-
-    async def login(  # noqa: PLR0913 - aggregate mutation inputs remain explicit
-        self,
-        identity: ProviderIdentity,
-        grant: ProviderGrant,
-        tokens: ProviderTokenSet,
-        *,
-        provision_unknown: bool,
-        retain_tokens: bool,
-        now: datetime,
-    ) -> OAuthLoginOutcome:
-        """Atomically resolve or provision, link, observe, and retain or discard tokens."""
-        ...  # pragma: no cover
-
-    async def get_tokens(self, provider_account_id: str, *, now: datetime) -> StoredProviderTokens | None:
-        """Return decrypted provider tokens for the owning coordinator."""
-        ...  # pragma: no cover
-
-    async def link(  # noqa: PLR0913 - aggregate mutation inputs remain explicit
-        self,
-        account_id: str,
-        identity: ProviderIdentity,
-        grant: ProviderGrant,
-        tokens: ProviderTokenSet,
-        *,
-        retain_tokens: bool,
-        now: datetime,
-    ) -> LinkedProviderAccount:
-        """Atomically link an identity, grant, and optional retained tokens."""
-        ...  # pragma: no cover
-
-    async def upgrade(  # noqa: PLR0913 - aggregate mutation inputs remain explicit
-        self,
-        account_id: str,
-        provider_account_id: str,
-        identity: ProviderIdentity,
-        grant: ProviderGrant,
-        tokens: ProviderTokenSet,
-        *,
-        retain_tokens: bool,
-        now: datetime,
-    ) -> LinkedProviderAccount:
-        """Atomically replace a grant and its newly exchanged tokens."""
-        ...  # pragma: no cover
-
-    async def unlink(
-        self, account_id: str, provider: str, provider_account_id: str, *, require_remaining: bool, now: datetime
-    ) -> UnlinkOutcome:
-        """Atomically remove the link, grant, and retained tokens while preserving another method."""
-        ...  # pragma: no cover
-
-    async def replace_tokens(
-        self, provider_account_id: str, *, expected_version: int, tokens: ProviderTokenSet, now: datetime
-    ) -> bool:
-        """Compare and replace retained tokens atomically."""
-        ...  # pragma: no cover
-
-    async def discard_tokens(self, provider_account_id: str, *, expected_version: int | None = None) -> bool:
-        """Discard tokens, optionally only at one observed version."""
-        ...  # pragma: no cover
-
-    async def stage_revocation_retry(
-        self, failure: OAuthRevocationFailure, tokens: ProviderTokenSet, *, expected_version: int
-    ) -> bool:
-        """Atomically move active tokens into durable revocation-retry state."""
-        ...  # pragma: no cover
-
-    async def resolve_provider_account(self, account_id: str, provider: str) -> LinkedProviderAccount | None:
-        """Resolve one account-owned provider link without crossing ownership."""
-        ...  # pragma: no cover
-
-
 class OAuthAccountError(RuntimeError):
     """Stable secret-free account lifecycle failure."""
 
@@ -265,475 +210,176 @@ class AccountLinkError(OAuthAccountError):
     """Reject a duplicate cross-account provider identity."""
 
 
-class MemoryOAuthAccountStore:
-    """Atomic in-memory reference store for provider account behavior."""
-
-    __slots__ = ("_identity_index", "_links", "_lock", "_method_counts", "_next_account", "_retry_store", "_vault")
-
-    def __init__(
-        self,
-        *,
-        login_method_counts: Mapping[str, int] | None = None,
-        provider: str = "example",
-        client_id: str = "client",
-        protector: OAuthTransactionProtector | None = None,
-    ) -> None:
-        """Create a store with authoritative total login-method counts.
-
-        Args:
-            login_method_counts: Existing local and provider methods per account.
-            provider: Provider namespace used in token associated data.
-            client_id: OAuth client identifier used in token associated data.
-            protector: Optional encryption port enabling retained tokens.
-        """
-        counts = dict(login_method_counts or {})
-        if any(not strict_text(key) or value.__class__ is not int or value < 0 for key, value in counts.items()):
-            raise ImproperlyConfiguredException(detail="OAuth login method counts are invalid")
-        self._method_counts = counts
-        self._identity_index: dict[tuple[str, str, str], str] = {}
-        self._links: dict[str, LinkedProviderAccount] = {}
-        self._lock = Lock()
-        self._next_account = 1
-        self._vault = (
-            _MemoryTokenVault(provider=provider, client_id=client_id, protector=protector)
-            if protector is not None
-            else None
-        )
-        self._retry_store = _MemoryOAuthRevocationRetryStore(protector) if protector is not None else None
-
-    async def login(  # noqa: PLR0913 - aggregate mutation inputs remain explicit
-        self,
-        identity: ProviderIdentity,
-        grant: ProviderGrant,
-        tokens: ProviderTokenSet,
-        *,
-        provision_unknown: bool,
-        retain_tokens: bool = False,
-        now: datetime,
-    ) -> OAuthLoginOutcome:
-        """Atomically resolve or provision one exact identity.
-
-        Args:
-            identity: Exact provider identity.
-            grant: Provider-observed grant.
-            tokens: Exchanged provider tokens.
-            provision_unknown: Whether an unknown identity may create an account.
-            retain_tokens: Whether the aggregate should retain the token set.
-            now: Aware mutation time.
-
-        Returns:
-            The linked account and whether this call provisioned it.
-
-        Raises:
-            OAuthAccountError: If the identity is unknown and provisioning is disabled.
-        """
-        key = self._identity_key(identity)
-        if grant.__class__ is not ProviderGrant or not is_aware_datetime(now):
-            raise OAuthAccountError
-        async with self._lock:
-            provider_account_id = self._identity_index.get(key)
-            if provider_account_id is not None:
-                linked = replace(self._links[provider_account_id], grant=grant)
-                self._links[provider_account_id] = linked
-                outcome = OAuthLoginOutcome(linked=linked, provisioned=False)
-                await self._retain_or_discard(linked.provider_account_id, tokens, retain_tokens=retain_tokens, now=now)
-                return outcome
-            if not provision_unknown:
-                raise OAuthAccountError
-            account_id = f"account-{self._next_account}"
-            self._next_account += 1
-            digest = sha256("\0".join(key).encode()).hexdigest()
-            linked = LinkedProviderAccount(
-                provider_account_id=f"oauth_{digest}",
-                account_id=account_id,
-                provider=identity.provider,
-                issuer=identity.issuer,
-                subject=identity.subject,
-                grant=grant,
-                linked_at=now,
-            )
-            self._identity_index[key] = linked.provider_account_id
-            self._links[linked.provider_account_id] = linked
-            self._method_counts[account_id] = 1
-            try:
-                await self._retain_or_discard(linked.provider_account_id, tokens, retain_tokens=retain_tokens, now=now)
-            except Exception:
-                del self._identity_index[key]
-                del self._links[linked.provider_account_id]
-                del self._method_counts[account_id]
-                self._next_account -= 1
-                raise
-            return OAuthLoginOutcome(linked=linked, provisioned=True)
-
-    async def get_tokens(self, provider_account_id: str, *, now: datetime) -> StoredProviderTokens | None:
-        """Return retained tokens when configured."""
-        return None if self._vault is None else await self._vault.get_for_refresh(provider_account_id, now=now)
-
-    async def replace_tokens(
-        self, provider_account_id: str, *, expected_version: int, tokens: ProviderTokenSet, now: datetime
-    ) -> bool:
-        """Compare and replace retained tokens."""
-        return (
-            False
-            if self._vault is None
-            else await self._vault.replace(
-                provider_account_id, expected_version=expected_version, tokens=tokens, now=now
-            )
-        )
-
-    async def discard_tokens(self, provider_account_id: str, *, expected_version: int | None = None) -> bool:
-        """Discard retained tokens at an optional observed version."""
-        if self._vault is None:
-            return False
-        if expected_version is not None:
-            stored = await self._vault.get_for_refresh(provider_account_id, now=datetime.now().astimezone())
-            if stored is None or stored.reference.version != expected_version:
-                return False
-        await self._vault.delete(provider_account_id)
-        return True
-
-    async def stage_revocation_retry(
-        self, failure: OAuthRevocationFailure, tokens: ProviderTokenSet, *, expected_version: int
-    ) -> bool:
-        """Discard active tokens only when their observed version still matches."""
-        if self._vault is None or self._retry_store is None:
-            return False
-        stored = await self._vault.get_for_refresh(failure.provider_account_id, now=failure.occurred_at)
-        if stored is None or stored.reference.version != expected_version:
-            return False
-        await self._retry_store.schedule(failure, tokens)
-        return await self.discard_tokens(failure.provider_account_id, expected_version=expected_version)
-
-    async def resolve_provider_account(self, account_id: str, provider: str) -> LinkedProviderAccount | None:
-        """Resolve one exact account-owned provider link."""
-        if not strict_text(account_id) or not strict_text(provider):
-            raise OAuthAccountError
-        async with self._lock:
-            matches = [
-                linked
-                for linked in self._links.values()
-                if linked.account_id == account_id and linked.provider == provider
-            ]
-        if len(matches) > 1:
-            raise OAuthAccountError
-        return matches[0] if matches else None
-
-    async def link(  # noqa: PLR0913 - aggregate mutation inputs remain explicit
-        self,
-        account_id: str,
-        identity: ProviderIdentity,
-        grant: ProviderGrant,
-        tokens: ProviderTokenSet,
-        *,
-        retain_tokens: bool = False,
-        now: datetime,
-    ) -> LinkedProviderAccount:
-        """Commit an exact identity and its token policy under one aggregate lock."""
-        if not strict_text(account_id) or not is_aware_datetime(now):
-            raise OAuthAccountError
-        key = self._identity_key(identity)
-        async with self._lock:
-            existing_id = self._identity_index.get(key)
-            if existing_id is not None:
-                existing = self._links[existing_id]
-                if existing.account_id != account_id:
-                    raise AccountLinkError
-                linked = replace(existing, grant=grant)
-            else:
-                if any(
-                    link.account_id == account_id and link.provider == identity.provider
-                    for link in self._links.values()
-                ):
-                    raise AccountLinkError
-                digest = sha256("\0".join(key).encode()).hexdigest()
-                linked = LinkedProviderAccount(
-                    provider_account_id=f"oauth_{digest}",
-                    account_id=account_id,
-                    provider=identity.provider,
-                    issuer=identity.issuer,
-                    subject=identity.subject,
-                    grant=grant,
-                    linked_at=now,
-                )
-            await self._retain_or_discard(linked.provider_account_id, tokens, retain_tokens=retain_tokens, now=now)
-            self._identity_index[key] = linked.provider_account_id
-            self._links[linked.provider_account_id] = linked
-            if existing_id is None:
-                self._method_counts[account_id] = self._method_counts.get(account_id, 0) + 1
-            return linked
-
-    async def upgrade(  # noqa: PLR0913 - aggregate mutation inputs remain explicit
-        self,
-        account_id: str,
-        provider_account_id: str,
-        identity: ProviderIdentity,
-        grant: ProviderGrant,
-        tokens: ProviderTokenSet,
-        *,
-        retain_tokens: bool,
-        now: datetime,
-    ) -> LinkedProviderAccount:
-        """Commit one grant and the exchanged token policy together."""
-        async with self._lock:
-            linked = self._links.get(provider_account_id)
-            if (
-                linked is None
-                or linked.account_id != account_id
-                or self._identity_key(identity) != (linked.provider, linked.issuer, linked.subject)
-            ):
-                raise OAuthAccountError
-            updated = replace(linked, grant=grant)
-            await self._retain_or_discard(provider_account_id, tokens, retain_tokens=retain_tokens, now=now)
-            self._links[provider_account_id] = updated
-            return updated
-
-    async def unlink(
-        self, account_id: str, provider: str, provider_account_id: str, *, require_remaining: bool, now: datetime
-    ) -> UnlinkOutcome:
-        """Remove one owned link and all retained credentials under the aggregate lock."""
-        if not strict_text(account_id) or not strict_text(provider_account_id) or not is_aware_datetime(now):
-            raise OAuthAccountError
-        async with self._lock:
-            linked = self._links.get(provider_account_id)
-            if linked is None or linked.account_id != account_id or linked.provider != provider:
-                return UnlinkOutcome(UnlinkStatus.NOT_FOUND)
-            count = self._method_counts.get(account_id, 0)
-            if require_remaining and count <= 1:
-                return UnlinkOutcome(UnlinkStatus.FINAL_METHOD)
-            if self._vault is not None:
-                await self._vault.delete(provider_account_id)
-            del self._links[provider_account_id]
-            del self._identity_index[(linked.provider, linked.issuer, linked.subject)]
-            self._method_counts[account_id] = max(0, count - 1)
-            return UnlinkOutcome(UnlinkStatus.UNLINKED, provider_account_id)
-
-    async def _retain_or_discard(
-        self, provider_account_id: str, tokens: ProviderTokenSet, *, retain_tokens: bool, now: datetime
-    ) -> None:
-        if retain_tokens:
-            if self._vault is None:
-                raise OAuthAccountError(_VAULT_UNAVAILABLE)
-            await self._vault.put(provider_account_id, tokens, now=now)
-        elif self._vault is not None:
-            await self._vault.delete(provider_account_id)
-
-    @staticmethod
-    def _identity_key(identity: ProviderIdentity) -> tuple[str, str, str]:
-        if identity.__class__ is not ProviderIdentity:
-            raise OAuthAccountError
-        return identity.provider, identity.issuer, identity.subject
-
-
-@dataclass(slots=True)
-class _VaultRecord:
-    protected: ProtectedOAuthSecret
-    reference: ProviderTokenReference
-
-
-class _MemoryTokenVault:
-    """Encrypted in-memory reference vault with optimistic versioning."""
-
-    __slots__ = ("_lock", "_protector", "_records", "client_id", "provider")
-
-    def __init__(self, *, provider: str, client_id: str, protector: OAuthTransactionProtector) -> None:
-        """Create a vault bound to one provider client.
-
-        Args:
-            provider: Stable provider name.
-            client_id: Registered provider client.
-            protector: Application-owned encryption boundary.
-        """
-        protector_value = cast("object", protector)
-        if (
-            not strict_text(provider)
-            or not strict_text(client_id)
-            or not isinstance(protector_value, OAuthTransactionProtector)
-        ):
-            raise ImproperlyConfiguredException(detail="OAuth token vault configuration is invalid")
-        self.provider = provider
-        self.client_id = client_id
-        self._protector = protector
-        self._records: dict[str, _VaultRecord] = {}
-        self._lock = Lock()
-
-    async def put(self, provider_account_id: str, tokens: ProviderTokenSet, *, now: datetime) -> ProviderTokenReference:
-        """Encrypt and store a token set with a new version."""
-        self._validate_vault_input(provider_account_id, tokens, now)
-        async with self._lock:
-            previous = self._records.get(provider_account_id)
-            version = 1 if previous is None else previous.reference.version + 1
-            record = await self._protect(provider_account_id, version, tokens)
-            self._records[provider_account_id] = record
-            return record.reference
-
-    async def get_for_refresh(self, provider_account_id: str, *, now: datetime) -> StoredProviderTokens | None:
-        """Decrypt current tokens for the refresh service only."""
-        if not strict_text(provider_account_id) or not is_aware_datetime(now):
-            raise OAuthAccountError
-        async with self._lock:
-            record = self._records.get(provider_account_id)
-        if record is None:
-            return None
-        try:
-            body = await self._protector.unprotect(
-                record.protected,
-                associated_data=self._associated_data(provider_account_id, record.protected.key_version),
-            )
-            tokens = decode_provider_tokens(body)
-        except Exception as exc:
-            raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
-        return StoredProviderTokens(reference=record.reference, tokens=tokens)
-
-    async def replace(
-        self, provider_account_id: str, *, expected_version: int, tokens: ProviderTokenSet, now: datetime
-    ) -> bool:
-        """Encrypt then atomically compare-and-swap a rotated token set."""
-        self._validate_vault_input(provider_account_id, tokens, now)
-        if expected_version.__class__ is not int or expected_version < 1:
-            raise OAuthAccountError
-        replacement = await self._protect(provider_account_id, expected_version + 1, tokens)
-        async with self._lock:
-            current = self._records.get(provider_account_id)
-            if current is None or current.reference.version != expected_version:
-                return False
-            self._records[provider_account_id] = replacement
-            return True
-
-    async def delete(self, provider_account_id: str) -> None:
-        """Delete retained credentials idempotently."""
-        if not strict_text(provider_account_id):
-            raise OAuthAccountError
-        async with self._lock:
-            self._records.pop(provider_account_id, None)
-
-    async def _protect(self, provider_account_id: str, version: int, tokens: ProviderTokenSet) -> _VaultRecord:
-        key_version = self._protector.active_key_version
-        try:
-            protected = await self._protector.protect(
-                encode_provider_tokens(tokens), associated_data=self._associated_data(provider_account_id, key_version)
-            )
-        except Exception as exc:
-            raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
-        reference = ProviderTokenReference(
-            provider_account_id=provider_account_id, version=version, scopes=tokens.scopes, expires_at=tokens.expires_at
-        )
-        return _VaultRecord(protected=protected, reference=reference)
-
-    def _associated_data(self, provider_account_id: str, key_version: str) -> bytes:
-        return f"oauth-vault-v1\0{self.provider}\0{self.client_id}\0{provider_account_id}\0{key_version}".encode()
-
-    @staticmethod
-    def _validate_vault_input(provider_account_id: str, tokens: ProviderTokenSet, now: datetime) -> None:
-        if (
-            not strict_text(provider_account_id)
-            or tokens.__class__ is not ProviderTokenSet
-            or not is_aware_datetime(now)
-        ):
-            raise OAuthAccountError
-
-
-@dataclass(frozen=True, slots=True)
-class _OAuthRevocationRetryRecord:
-    """One encrypted retry payload paired with secret-free metadata."""
-
-    failure: OAuthRevocationFailure
-    protected: ProtectedOAuthSecret = field(repr=False)
-
-
-class _MemoryOAuthRevocationRetryStore:
-    """Lock-protected encrypted reference persistence for OAuth revocation retries."""
-
-    __slots__ = ("_lock", "_protector", "_records")
-
-    def __init__(self, protector: OAuthTransactionProtector) -> None:
-        """Initialize an isolated retry store with the caller's AEAD protector.
-
-        Args:
-            protector: Protector used to encrypt each provider-account token set.
-
-        Raises:
-            ImproperlyConfiguredException: If ``protector`` does not implement the transaction protection protocol.
-        """
-        protector_value = cast("object", protector)
-        if not isinstance(protector_value, OAuthTransactionProtector):
-            raise ImproperlyConfiguredException(detail="OAuth revocation retry store configuration is invalid")
-        self._protector = protector
-        self._records: dict[str, _OAuthRevocationRetryRecord] = {}
-        self._lock = Lock()
-
-    @property
-    def failures(self) -> Mapping[str, OAuthRevocationFailure]:
-        """Return immutable, secret-free metadata for the current retry records.
-
-        Returns:
-            A copy of the current metadata indexed by provider account id.
-        """
-        return FrozenDict({
-            provider_account_id: record.failure for provider_account_id, record in self._records.items()
-        })
-
-    async def schedule(self, failure: OAuthRevocationFailure, tokens: ProviderTokenSet) -> None:
-        """Encrypt and atomically replace retry material for one provider account.
-
-        Args:
-            failure: Secret-free upstream revocation failure metadata.
-            tokens: The token set to retain only in encrypted form.
-
-        Raises:
-            OAuthAccountError: If encryption cannot preserve retry material.
-        """
-        provider_account_id = failure.provider_account_id
-        if not strict_text(provider_account_id) or tokens.__class__ is not ProviderTokenSet:
-            raise OAuthAccountError
-        key_version = self._protector.active_key_version
-        try:
-            protected = await self._protector.protect(
-                encode_provider_tokens(tokens), associated_data=self._associated_data(provider_account_id, key_version)
-            )
-        except Exception as exc:
-            raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
-        async with self._lock:
-            self._records[provider_account_id] = _OAuthRevocationRetryRecord(failure, protected)
-
-    @staticmethod
-    def _associated_data(provider_account_id: str, key_version: str) -> bytes:
-        """Return provider-account-bound associated data for retry material.
-
-        Args:
-            provider_account_id: Exact provider account owning the retry material.
-            key_version: Version of the key that protects the token set.
-
-        Returns:
-            Stable domain-separated associated data.
-        """
-        return f"oauth-revocation-retry-v1\0{provider_account_id}\0{key_version}".encode()
-
-
 @dataclass(slots=True)
 class _RefreshLock:
-    lock: Lock = field(default_factory=Lock)
+    lock: _ProcessAsyncLock = field(default_factory=_ProcessAsyncLock)
     references: int = 0
 
 
+def _default_provider_account_id() -> str:
+    return f"oauth_{new_event_id()}"
+
+
+def _oauth_lookup_key(provider: str, issuer: str, subject: str) -> str:
+    return f"oauth:{provider}\x00{issuer}\x00{subject}"
+
+
+def _oauth_token_associated_data(provider_account_id: str, provider: str, issuer: str, key_version: str) -> bytes:
+    return f"oauth-tokens-v1\0{provider_account_id}\0{provider}\0{issuer}\0{key_version}".encode()
+
+
+def _oauth_retry_associated_data(provider_account_id: str, key_version: str) -> bytes:
+    return f"oauth-revocation-retry-v1\0{provider_account_id}\0{key_version}".encode()
+
+
+def _encode_protected_secret(protected: ProtectedSecret) -> dict[str, str]:
+    return {"ciphertext": encode_base64url(protected.ciphertext), "key_version": protected.key_version}
+
+
+def _decode_protected_secret(value: object) -> ProtectedSecret:
+    if not isinstance(value, Mapping):
+        raise TypeError
+    record = cast("Mapping[str, object]", value)
+    encoded = record.get("ciphertext")
+    key_version = record.get("key_version")
+    if not isinstance(encoded, str) or not isinstance(key_version, str):
+        raise TypeError
+    padded = f"{encoded}{'=' * (-len(encoded) % 4)}"
+    return ProtectedSecret(ciphertext=urlsafe_b64decode(padded.encode("ascii")), key_version=key_version)
+
+
+def _decode_token_entry(entry: object) -> tuple[ProtectedSecret, int, frozenset[str], datetime | None]:
+    if not isinstance(entry, Mapping):
+        raise TypeError
+    values = cast("Mapping[str, object]", entry)
+    version = values["version"]
+    scopes = values["scopes"]
+    expires_raw = values["expires_at"]
+    if (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or version < 1
+        or not isinstance(scopes, list)
+        or any(not strict_text(scope) for scope in cast("list[object]", scopes))
+        or (expires_raw is not None and not isinstance(expires_raw, str))
+    ):
+        raise TypeError
+    expires_at = aware_utc(datetime.fromisoformat(expires_raw)) if isinstance(expires_raw, str) else None
+    protected = _decode_protected_secret(values["envelope"])
+    return protected, version, frozenset(cast("list[str]", scopes)), expires_at
+
+
+def _decode_identity_fields(data: Mapping[str, object]) -> tuple[str, str, str]:
+    provider = data.get("provider")
+    issuer = data.get("issuer")
+    subject = data.get("subject")
+    if not strict_text(provider) or not strict_text(issuer) or not strict_text(subject):
+        raise OAuthAccountError
+    return provider, issuer, subject
+
+
+def _decode_linked_account(record: CredentialState) -> LinkedProviderAccount:
+    if record.kind != _OAUTH_KIND:
+        raise OAuthAccountError
+    provider, issuer, subject = _decode_identity_fields(record.data)
+    raw_scopes = record.data.get("scopes")
+    raw_expires = record.data.get("grant_expires_at")
+    if not isinstance(raw_scopes, list) or any(not strict_text(scope) for scope in cast("list[object]", raw_scopes)):
+        raise OAuthAccountError
+    if raw_expires is not None and not isinstance(raw_expires, str):
+        raise OAuthAccountError
+    try:
+        expires_at = aware_utc(datetime.fromisoformat(raw_expires)) if isinstance(raw_expires, str) else None
+        grant = ProviderGrant(scopes=frozenset(cast("list[str]", raw_scopes)), expires_at=expires_at)
+        return LinkedProviderAccount(
+            provider_account_id=record.credential_id,
+            account_id=record.account_id,
+            provider=provider,
+            issuer=issuer,
+            subject=subject,
+            grant=grant,
+            linked_at=record.created_at,
+        )
+    except ValueError as exc:
+        raise OAuthAccountError from exc
+
+
+def _current_token_version(data: Mapping[str, object]) -> int:
+    entry = data.get(_OAUTH_TOKENS_KEY)
+    if not isinstance(entry, Mapping):
+        return 0
+    version = cast("Mapping[str, object]", entry).get("version")
+    return version if isinstance(version, int) and not isinstance(version, bool) and version >= 1 else 0
+
+
+def _apply_grant_fields(data: dict[str, object], grant: ProviderGrant) -> None:
+    data["scopes"] = sorted(grant.scopes)
+    data["grant_expires_at"] = grant.expires_at.isoformat() if grant.expires_at is not None else None
+
+
 class OAuthAccountService:
-    """Coordinate exact login/link/scope/vault behavior over atomic ports."""
+    """Coordinate exact login, link, scope upgrade, refresh, and revocation over unified stores."""
 
-    __slots__ = ("_refresh_locks", "_refresh_locks_guard", "provision_unknown", "store")
+    __slots__ = (
+        "_refresh_locks",
+        "_refresh_locks_guard",
+        "accounts",
+        "credentials",
+        "event_ids",
+        "identifiers",
+        "on_oauth_link",
+        "protector",
+        "provision_unknown",
+    )
 
-    def __init__(self, *, store: OAuthAccountStore, provision_unknown: bool = False) -> None:
-        """Create the account lifecycle service.
+    def __init__(
+        self,
+        accounts: AccountStore[Any],
+        credentials: CredentialStore,
+        *,
+        protector: SecretProtector | None = None,
+        provision_unknown: bool = False,
+        on_oauth_link: OAuthLinkHook | None = None,
+        identifiers: Callable[[], str] = _default_provider_account_id,
+        event_ids: Callable[[], str] = new_event_id,
+    ) -> None:
+        """Create the account lifecycle service backed by unified account and credential stores.
 
         Args:
-            store: Atomic provider-account store.
-            provision_unknown: Whether the aggregate store may provision an unknown identity.
+            accounts: Consolidated account and security-epoch store.
+            credentials: Consolidated credential store shared across login methods.
+            protector: Optional AEAD secret protector required when retaining tokens.
+            provision_unknown: Whether unknown OAuth identities may provision new accounts.
+            on_oauth_link: Optional async hook invoked post-commit when an account is linked.
+            identifiers: Factory producing unique provider-account identifiers.
+            event_ids: Factory producing unique security event identifiers.
+
+        Raises:
+            ImproperlyConfiguredException: If any port, flag, or callback is invalid.
         """
-        store_value = cast("object", store)
-        if not isinstance(store_value, OAuthAccountStore) or provision_unknown.__class__ is not bool:
+        accounts_value = cast("object", accounts)
+        credentials_value = cast("object", credentials)
+        protector_value = cast("object", protector)
+        hook_value = cast("object", on_oauth_link)
+        if (
+            not isinstance(accounts_value, AccountStore)
+            or not isinstance(credentials_value, CredentialStore)
+            or (protector_value is not None and not isinstance(protector_value, SecretProtector))
+            or not exact_bool(provision_unknown)
+            or (hook_value is not None and not is_async_callback(hook_value))
+            or not callable(identifiers)
+            or not callable(event_ids)
+        ):
             raise ImproperlyConfiguredException(detail="OAuth account service configuration is invalid")
-        self.store = store
+        self.accounts = accounts
+        self.credentials = credentials
+        self.protector = protector
         self.provision_unknown = provision_unknown
+        self.on_oauth_link = on_oauth_link
+        self.identifiers = identifiers
+        self.event_ids = event_ids
         self._refresh_locks: dict[str, _RefreshLock] = {}
-        self._refresh_locks_guard = Lock()
+        self._refresh_locks_guard = _ProcessAsyncLock()
 
     async def login(
         self,
@@ -744,12 +390,55 @@ class OAuthAccountService:
         retain_tokens: bool = False,
         now: datetime,
     ) -> OAuthLoginOutcome:
-        """Delegate the complete login mutation to the aggregate store."""
-        return await self.store.login(
-            identity, grant, tokens, provision_unknown=self.provision_unknown, retain_tokens=retain_tokens, now=now
-        )
+        """Resolve an existing OAuth link or provision a new account and credential.
 
-    async def link(  # noqa: PLR0913 - coordinator keeps validation inputs explicit
+        Args:
+            identity: Verified provider identity.
+            grant: Provider-observed scope grant.
+            tokens: Newly exchanged provider token set.
+            retain_tokens: Whether to store AEAD-encrypted tokens in the credential record.
+            now: Timezone-aware mutation timestamp.
+
+        Returns:
+            The linked provider account and whether this call provisioned a new account.
+
+        Raises:
+            OAuthAccountError: If inputs are invalid, provisioning is disabled, or vault is missing.
+            AccountLinkError: If a concurrent writer already registered the same lookup key.
+        """
+        self._validate_mutation_inputs(identity, grant, tokens, retain_tokens=retain_tokens, now=now)
+        lookup_key = _oauth_lookup_key(identity.provider, identity.issuer, identity.subject)
+        existing = await self.credentials.get_by_lookup(_OAUTH_KIND, lookup_key)
+        if existing is not None:
+            linked = await self._update_existing_login(
+                existing, lookup_key, identity, grant, tokens, retain_tokens=retain_tokens, now=now
+            )
+            return OAuthLoginOutcome(linked=linked, provisioned=False)
+        if not self.provision_unknown:
+            raise OAuthAccountError
+        if retain_tokens and self.protector is None:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE)
+        account_id = await self._provision_account(identity, now=now)
+        provider_account_id = self._new_provider_account_id()
+        data = await self._new_credential_data(
+            provider_account_id, identity, grant, tokens, retain_tokens=retain_tokens
+        )
+        record = CredentialState(
+            credential_id=provider_account_id,
+            account_id=account_id,
+            kind=_OAUTH_KIND,
+            data=data,
+            version=0,
+            created_at=now,
+            lookup_key=lookup_key,
+            display_name=identity.display_name,
+        )
+        event = self._event(now, operation="oauth.login", outcome="provisioned", account_id=account_id)
+        if not await self.credentials.create(record, event=event):
+            raise AccountLinkError
+        return OAuthLoginOutcome(linked=_decode_linked_account(record), provisioned=True)
+
+    async def link(
         self,
         proof: OAuthLinkProof,
         identity: ProviderIdentity,
@@ -759,29 +448,148 @@ class OAuthAccountService:
         retain_tokens: bool = False,
         now: datetime,
     ) -> LinkedProviderAccount:
-        """Link after exact fresh purpose and epoch validation."""
+        """Link a provider identity to an existing account after step-up proof validation.
+
+        Invokes ``on_oauth_link`` after the credential write commits. Hook failures
+        are logged without exception details and do not reverse the committed link.
+
+        Args:
+            proof: Consumed ``oauth-link`` proof bound to account and security epoch.
+            identity: Verified provider identity to link.
+            grant: Provider-observed scope grant.
+            tokens: Exchanged provider token set.
+            retain_tokens: Whether to store AEAD-encrypted tokens in the credential record.
+            now: Timezone-aware mutation timestamp.
+
+        Returns:
+            The committed linked provider account.
+
+        Raises:
+            OAuthAccountError: If proof or inputs are invalid or vault is unavailable.
+            AccountLinkError: If another account owns the lookup key or provider link exists.
+        """
         if not proof.valid_for("oauth-link"):
             raise OAuthAccountError
-        return await self.store.link(proof.account_id, identity, grant, tokens, retain_tokens=retain_tokens, now=now)
+        self._validate_mutation_inputs(identity, grant, tokens, retain_tokens=retain_tokens, now=now)
+        lookup_key = _oauth_lookup_key(identity.provider, identity.issuer, identity.subject)
+        existing = await self.credentials.get_by_lookup(_OAUTH_KIND, lookup_key)
+        if existing is not None:
+            if existing.account_id != proof.account_id:
+                raise AccountLinkError
+            self._verify_matching_identity(existing, identity)
+            updated = await self._build_updated_record(existing, grant, tokens, retain_tokens=retain_tokens, now=now)
+            event = self._event(now, operation="oauth.link", outcome="updated", account_id=proof.account_id)
+            if not await self.credentials.compare_and_update(
+                proof.account_id,
+                _OAUTH_KIND,
+                existing.credential_id,
+                expected_version=existing.version,
+                updated=updated,
+                event=event,
+            ):
+                raise AccountLinkError
+            linked = _decode_linked_account(updated)
+        else:
+            account_records = await self.credentials.list_for_account(proof.account_id, kind=_OAUTH_KIND)
+            if any(rec.data.get("provider") == identity.provider for rec in account_records):
+                raise AccountLinkError
+            provider_account_id = self._new_provider_account_id()
+            data = await self._new_credential_data(
+                provider_account_id, identity, grant, tokens, retain_tokens=retain_tokens
+            )
+            record = CredentialState(
+                credential_id=provider_account_id,
+                account_id=proof.account_id,
+                kind=_OAUTH_KIND,
+                data=data,
+                version=0,
+                created_at=now,
+                lookup_key=lookup_key,
+                display_name=identity.display_name,
+            )
+            event = self._event(now, operation="oauth.link", outcome="linked", account_id=proof.account_id)
+            if not await self.credentials.create(record, event=event):
+                raise AccountLinkError
+            linked = _decode_linked_account(record)
+        await self._invoke_link_hook(proof.account_id, linked)
+        return linked
 
     async def unlink(
         self, proof: OAuthLinkProof, provider: str, provider_account_id: str, *, now: datetime
     ) -> UnlinkOutcome:
-        """Atomically preserve a remaining login method, then discard tokens."""
-        if not proof.valid_for("oauth-unlink"):
-            raise OAuthAccountError
-        return await self.store.unlink(proof.account_id, provider, provider_account_id, require_remaining=True, now=now)
+        """Atomically remove an OAuth link while preserving another viable login method.
 
-    @staticmethod
-    def missing_scopes(
-        *, current: frozenset[str], requested: frozenset[str], allowed: frozenset[str]
-    ) -> frozenset[str]:
-        """Return only allowlisted scopes absent from the current grant."""
-        if not requested.issubset(allowed):
-            raise OAuthAccountError
-        return requested.difference(current)
+        Args:
+            proof: Consumed ``oauth-unlink`` proof bound to account and security epoch.
+            provider: Expected provider namespace owning the credential.
+            provider_account_id: Exact provider-account credential identifier.
+            now: Timezone-aware mutation timestamp.
 
-    async def apply_scope_upgrade(  # noqa: PLR0913 - coordinator keeps validation inputs explicit
+        Returns:
+            Mapped unlink status and removed identifier when unlinked.
+        """
+        if (
+            not proof.valid_for("oauth-unlink")
+            or not strict_text(provider)
+            or not strict_text(provider_account_id)
+            or not is_aware_datetime(now)
+        ):
+            raise OAuthAccountError
+        existing = await self.credentials.get(proof.account_id, _OAUTH_KIND, provider_account_id)
+        if existing is None or existing.data.get("provider") != provider:
+            return UnlinkOutcome(UnlinkStatus.NOT_FOUND)
+        event = self._event(now, operation="oauth.unlink", outcome="unlinked", account_id=proof.account_id)
+        outcome = await self.credentials.remove(
+            proof.account_id, _OAUTH_KIND, provider_account_id, require_remaining=True, event=event
+        )
+        if outcome.status is RevokeLoginMethodStatus.REVOKED:
+            return UnlinkOutcome(UnlinkStatus.UNLINKED, provider_account_id)
+        if outcome.status is RevokeLoginMethodStatus.FINAL_METHOD:
+            return UnlinkOutcome(UnlinkStatus.FINAL_METHOD)
+        return UnlinkOutcome(UnlinkStatus.NOT_FOUND)
+
+    async def resolve_provider_account(self, account_id: str, provider: str) -> LinkedProviderAccount | None:
+        """Resolve one account-owned OAuth link for ``provider``.
+
+        Args:
+            account_id: Application account identifier.
+            provider: Provider namespace to match.
+
+        Returns:
+            The decoded linked provider account, or ``None`` when absent.
+
+        Raises:
+            OAuthAccountError: If inputs are invalid or multiple links exist for ``provider``.
+        """
+        if not strict_text(account_id) or not strict_text(provider):
+            raise OAuthAccountError
+        records = await self.credentials.list_for_account(account_id, kind=_OAUTH_KIND)
+        matches = [rec for rec in records if rec.data.get("provider") == provider]
+        if len(matches) > 1:
+            raise OAuthAccountError
+        return _decode_linked_account(matches[0]) if matches else None
+
+    async def get_tokens(self, provider_account_id: str, *, now: datetime) -> StoredProviderTokens | None:
+        """Decrypt retained provider tokens for ``provider_account_id``.
+
+        Args:
+            provider_account_id: Unique OAuth credential identifier.
+            now: Timezone-aware lookup timestamp.
+
+        Returns:
+            Versioned decrypted tokens, or ``None`` when the link or token envelope is absent.
+
+        Raises:
+            OAuthAccountError: If inputs are invalid or token decryption fails.
+        """
+        if not strict_text(provider_account_id) or not is_aware_datetime(now):
+            raise OAuthAccountError
+        record = await self.credentials.get_by_id(_OAUTH_KIND, provider_account_id)
+        if record is None:
+            return None
+        return await self._unprotect_token_record(record)
+
+    async def apply_scope_upgrade(
         self,
         proof: OAuthLinkProof,
         provider_account_id: str,
@@ -794,21 +602,48 @@ class OAuthAccountService:
         now: datetime,
     ) -> LinkedProviderAccount:
         """Record only the provider's actual grant after step-up."""
-        if not proof.valid_for("oauth-scope-upgrade") or not required_scopes.issubset(grant.scopes):
+        if (
+            not proof.valid_for("oauth-scope-upgrade")
+            or not strict_text(provider_account_id)
+            or required_scopes.__class__ is not frozenset
+            or not required_scopes.issubset(grant.scopes)
+        ):
             raise OAuthAccountError
-        return await self.store.upgrade(
-            proof.account_id, provider_account_id, identity, grant, tokens, retain_tokens=retain_tokens, now=now
-        )
+        self._validate_mutation_inputs(identity, grant, tokens, retain_tokens=retain_tokens, now=now)
+        existing = await self.credentials.get(proof.account_id, _OAUTH_KIND, provider_account_id)
+        if existing is None:
+            raise OAuthAccountError
+        self._verify_matching_identity(existing, identity)
+        updated = await self._build_updated_record(existing, grant, tokens, retain_tokens=retain_tokens, now=now)
+        event = self._event(now, operation="oauth.scope_upgrade", outcome="upgraded", account_id=proof.account_id)
+        if not await self.credentials.compare_and_update(
+            proof.account_id,
+            _OAUTH_KIND,
+            provider_account_id,
+            expected_version=existing.version,
+            updated=updated,
+            event=event,
+        ):
+            raise OAuthAccountError
+        return _decode_linked_account(updated)
 
     async def refresh(self, provider_account_id: str, provider: OAuthProvider, *, now: datetime) -> ProviderTokenSet:
         """Single-flight refresh and optimistic rotation for one provider account."""
-        observed = await self.store.get_tokens(provider_account_id, now=now)
+        if not strict_text(provider_account_id) or not is_aware_datetime(now):
+            raise OAuthAccountError
+        observed_record = await self.credentials.get_by_id(_OAUTH_KIND, provider_account_id)
+        if observed_record is None:
+            raise OAuthAccountError(_REAUTHORIZATION_REQUIRED)
+        observed = await self._unprotect_token_record(observed_record)
         if observed is None or observed.tokens.refresh_token is None:
             raise OAuthAccountError(_REAUTHORIZATION_REQUIRED)
         entry = await self._acquire_refresh_lock(provider_account_id)
         try:
             async with entry.lock:
-                stored = await self.store.get_tokens(provider_account_id, now=now)
+                current_record = await self.credentials.get_by_id(_OAUTH_KIND, provider_account_id)
+                if current_record is None:
+                    raise OAuthAccountError(_REAUTHORIZATION_REQUIRED)
+                stored = await self._unprotect_token_record(current_record)
                 if stored is None or stored.tokens.refresh_token is None:
                     raise OAuthAccountError(_REAUTHORIZATION_REQUIRED)
                 if stored.reference.version != observed.reference.version:
@@ -818,10 +653,10 @@ class OAuthAccountService:
                         stored.tokens.refresh_token, current_scopes=stored.tokens.scopes, now=now
                     )
                 except InvalidProviderGrantError:
-                    await self.store.discard_tokens(provider_account_id, expected_version=stored.reference.version)
+                    await self._discard_tokens(current_record, now=now)
                     raise OAuthAccountError(_REAUTHORIZATION_REQUIRED) from None
-                if not await self.store.replace_tokens(
-                    provider_account_id, expected_version=stored.reference.version, tokens=refreshed, now=now
+                if not await self._replace_tokens(
+                    current_record, refreshed, token_version=stored.reference.version + 1, now=now
                 ):
                     raise OAuthAccountError(_REFRESH_RACED)
                 return refreshed
@@ -830,33 +665,290 @@ class OAuthAccountService:
 
     async def revoke(self, provider_account_id: str, provider: OAuthProvider, *, now: datetime) -> None:
         """Revoke retained credentials without losing material needed for retry."""
-        stored = await self.store.get_tokens(provider_account_id, now=now)
+        if not strict_text(provider_account_id) or not is_aware_datetime(now):
+            raise OAuthAccountError
+        current_record = await self.credentials.get_by_id(_OAUTH_KIND, provider_account_id)
+        if current_record is None:
+            return
+        stored = await self._unprotect_token_record(current_record)
+        if stored is None:
+            return
         failed: set[str] = set()
-        if stored is not None:
-            if stored.tokens.refresh_token is not None:
-                try:
-                    await provider.revoke(
-                        stored.tokens.refresh_token,
-                        token_type_hint="refresh_token",  # noqa: S106 - standardized OAuth token kind
-                    )
-                except Exception:  # noqa: BLE001 - attempt every credential and sanitize provider failure
-                    failed.add("refresh_token")
+        if stored.tokens.refresh_token is not None:
             try:
                 await provider.revoke(
-                    stored.tokens.access_token,
-                    token_type_hint="access_token",  # noqa: S106 - standardized OAuth token kind
+                    stored.tokens.refresh_token,
+                    token_type_hint="refresh_token",  # noqa: S106
                 )
-            except Exception:  # noqa: BLE001 - attempt every credential and sanitize provider failure
-                failed.add("access_token")
-            if failed:
-                await self.store.stage_revocation_retry(
-                    OAuthRevocationFailure(provider_account_id, frozenset(failed), now),
-                    stored.tokens,
-                    expected_version=stored.reference.version,
-                )
-                msg = "oauth_revocation_pending"
-                raise OAuthAccountError(msg)
-            await self.store.discard_tokens(provider_account_id, expected_version=stored.reference.version)
+            except Exception:  # noqa: BLE001
+                failed.add("refresh_token")
+        try:
+            await provider.revoke(
+                stored.tokens.access_token,
+                token_type_hint="access_token",  # noqa: S106
+            )
+        except Exception:  # noqa: BLE001
+            failed.add("access_token")
+        if failed:
+            await self._stage_revocation_retry(current_record, stored.tokens, frozenset(failed), now=now)
+            raise OAuthAccountError(_REVOCATION_PENDING)
+        await self._discard_tokens(current_record, now=now)
+
+    async def _update_existing_login(
+        self,
+        existing: CredentialState,
+        lookup_key: str,
+        identity: ProviderIdentity,
+        grant: ProviderGrant,
+        tokens: ProviderTokenSet,
+        *,
+        retain_tokens: bool,
+        now: datetime,
+    ) -> LinkedProviderAccount:
+        current = existing
+        for attempt in range(_MAX_LOGIN_UPDATE_ATTEMPTS):
+            self._verify_matching_identity(current, identity)
+            updated = await self._build_updated_record(current, grant, tokens, retain_tokens=retain_tokens, now=now)
+            event = self._event(now, operation="oauth.login", outcome="authenticated", account_id=current.account_id)
+            if await self.credentials.compare_and_update(
+                current.account_id,
+                _OAUTH_KIND,
+                current.credential_id,
+                expected_version=current.version,
+                updated=updated,
+                event=event,
+            ):
+                return _decode_linked_account(updated)
+            if attempt + 1 >= _MAX_LOGIN_UPDATE_ATTEMPTS:
+                break
+            refreshed = await self.credentials.get_by_lookup(_OAUTH_KIND, lookup_key)
+            if refreshed is None:
+                break
+            current = refreshed
+        raise OAuthAccountError
+
+    async def _provision_account(self, identity: ProviderIdentity, *, now: datetime) -> str:
+        synthetic_identifier = f"oauth:{identity.provider}:{identity.subject}"
+        primary_identifier = (
+            normalize_identifier(identity.email) if identity.email is not None else synthetic_identifier
+        )
+        event = self._event(now, operation="oauth.login", outcome="account_created")
+        outcome = await self.accounts.create_account(
+            RegistrationCommand(normalized_identifier=primary_identifier, display_name=identity.display_name),
+            verified=identity.email_verified,
+            now=now,
+            event=event,
+        )
+        if outcome.status is RegistrationStatus.DUPLICATE and primary_identifier != synthetic_identifier:
+            retry_event = self._event(now, operation="oauth.login", outcome="account_created")
+            outcome = await self.accounts.create_account(
+                RegistrationCommand(normalized_identifier=synthetic_identifier, display_name=identity.display_name),
+                verified=identity.email_verified,
+                now=now,
+                event=retry_event,
+            )
+        if outcome.status is not RegistrationStatus.CREATED or outcome.account is None:
+            raise OAuthAccountError
+        return outcome.account.account_id
+
+    async def _new_credential_data(
+        self,
+        provider_account_id: str,
+        identity: ProviderIdentity,
+        grant: ProviderGrant,
+        tokens: ProviderTokenSet,
+        *,
+        retain_tokens: bool,
+    ) -> dict[str, object]:
+        data: dict[str, object] = {
+            "provider": identity.provider,
+            "issuer": identity.issuer,
+            "subject": identity.subject,
+        }
+        _apply_grant_fields(data, grant)
+        if retain_tokens:
+            data[_OAUTH_TOKENS_KEY] = await self._protect_token_payload(
+                provider_account_id, identity.provider, identity.issuer, tokens, version=1
+            )
+        return data
+
+    async def _build_updated_record(
+        self,
+        existing: CredentialState,
+        grant: ProviderGrant,
+        tokens: ProviderTokenSet,
+        *,
+        retain_tokens: bool,
+        now: datetime,
+    ) -> CredentialState:
+        provider, issuer, _subject = _decode_identity_fields(existing.data)
+        updated_data = dict(existing.data)
+        _apply_grant_fields(updated_data, grant)
+        if retain_tokens:
+            next_version = _current_token_version(existing.data) + 1
+            updated_data[_OAUTH_TOKENS_KEY] = await self._protect_token_payload(
+                existing.credential_id, provider, issuer, tokens, version=next_version
+            )
+        else:
+            updated_data.pop(_OAUTH_TOKENS_KEY, None)
+        return replace(existing, data=updated_data, version=existing.version + 1, updated_at=now)
+
+    async def _protect_token_payload(
+        self, provider_account_id: str, provider: str, issuer: str, tokens: ProviderTokenSet, *, version: int
+    ) -> dict[str, object]:
+        if self.protector is None:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE)
+        key_version = self.protector.active_key_version
+        associated_data = _oauth_token_associated_data(provider_account_id, provider, issuer, key_version)
+        try:
+            protected = await self.protector.protect(encode_provider_tokens(tokens), associated_data=associated_data)
+        except Exception as exc:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
+        return {
+            "envelope": _encode_protected_secret(protected),
+            "version": version,
+            "scopes": sorted(tokens.scopes),
+            "expires_at": tokens.expires_at.isoformat() if tokens.expires_at is not None else None,
+        }
+
+    async def _unprotect_token_record(self, record: CredentialState) -> StoredProviderTokens | None:
+        if record.kind != _OAUTH_KIND:
+            raise OAuthAccountError
+        entry = record.data.get(_OAUTH_TOKENS_KEY)
+        if entry is None:
+            return None
+        if self.protector is None:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE)
+        provider, issuer, _subject = _decode_identity_fields(record.data)
+        try:
+            protected, version, scopes, expires_at = _decode_token_entry(entry)
+            associated_data = _oauth_token_associated_data(
+                record.credential_id, provider, issuer, protected.key_version
+            )
+            plaintext = await self.protector.unprotect(protected, associated_data=associated_data)
+            tokens = decode_provider_tokens(plaintext)
+        except Exception as exc:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
+        reference = ProviderTokenReference(
+            provider_account_id=record.credential_id, version=version, scopes=scopes, expires_at=expires_at
+        )
+        return StoredProviderTokens(reference=reference, tokens=tokens)
+
+    async def _replace_tokens(
+        self, current_record: CredentialState, tokens: ProviderTokenSet, *, token_version: int, now: datetime
+    ) -> bool:
+        provider, issuer, _subject = _decode_identity_fields(current_record.data)
+        updated_data = dict(current_record.data)
+        updated_data[_OAUTH_TOKENS_KEY] = await self._protect_token_payload(
+            current_record.credential_id, provider, issuer, tokens, version=token_version
+        )
+        updated = replace(current_record, data=updated_data, version=current_record.version + 1, updated_at=now)
+        event = self._event(
+            now, operation="oauth.token_refresh", outcome="rotated", account_id=current_record.account_id
+        )
+        return await self.credentials.compare_and_update(
+            current_record.account_id,
+            _OAUTH_KIND,
+            current_record.credential_id,
+            expected_version=current_record.version,
+            updated=updated,
+            event=event,
+        )
+
+    async def _discard_tokens(self, current_record: CredentialState, *, now: datetime) -> bool:
+        updated_data = dict(current_record.data)
+        updated_data.pop(_OAUTH_TOKENS_KEY, None)
+        updated = replace(current_record, data=updated_data, version=current_record.version + 1, updated_at=now)
+        event = self._event(
+            now, operation="oauth.token_discard", outcome="discarded", account_id=current_record.account_id
+        )
+        return await self.credentials.compare_and_update(
+            current_record.account_id,
+            _OAUTH_KIND,
+            current_record.credential_id,
+            expected_version=current_record.version,
+            updated=updated,
+            event=event,
+        )
+
+    async def _stage_revocation_retry(
+        self,
+        current_record: CredentialState,
+        tokens: ProviderTokenSet,
+        failed_token_types: frozenset[str],
+        *,
+        now: datetime,
+    ) -> bool:
+        if self.protector is None:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE)
+        key_version = self.protector.active_key_version
+        associated_data = _oauth_retry_associated_data(current_record.credential_id, key_version)
+        try:
+            protected = await self.protector.protect(encode_provider_tokens(tokens), associated_data=associated_data)
+        except Exception as exc:
+            raise OAuthAccountError(_VAULT_UNAVAILABLE) from exc
+        updated_data = dict(current_record.data)
+        updated_data.pop(_OAUTH_TOKENS_KEY, None)
+        updated_data[_REVOCATION_RETRY_KEY] = {
+            "envelope": _encode_protected_secret(protected),
+            "failed_token_types": sorted(failed_token_types),
+            "occurred_at": now.isoformat(),
+        }
+        updated = replace(current_record, data=updated_data, version=current_record.version + 1, updated_at=now)
+        event = self._event(now, operation="oauth.revoke", outcome="retry_staged", account_id=current_record.account_id)
+        return await self.credentials.compare_and_update(
+            current_record.account_id,
+            _OAUTH_KIND,
+            current_record.credential_id,
+            expected_version=current_record.version,
+            updated=updated,
+            event=event,
+        )
+
+    async def _invoke_link_hook(self, account_id: str, linked: LinkedProviderAccount) -> None:
+        if self.on_oauth_link is None:
+            return
+        try:
+            await self.on_oauth_link(account_id, linked)
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("OAuth link hook failed for provider %s", linked.provider)  # noqa: TRY400
+
+    def _new_provider_account_id(self) -> str:
+        identifier = self.identifiers()
+        if not strict_text(identifier):
+            raise OAuthAccountError
+        return identifier
+
+    def _event(self, now: datetime, *, operation: str, outcome: str, account_id: str | None = None) -> SecurityEvent:
+        try:
+            return lifecycle_event(
+                self.event_ids, now, operation=operation, outcome=outcome, account_id=account_id, mechanism="oauth"
+            )
+        except ValueError as exc:
+            raise OAuthAccountError from exc
+
+    @staticmethod
+    def _validate_mutation_inputs(
+        identity: ProviderIdentity,
+        grant: ProviderGrant,
+        tokens: ProviderTokenSet,
+        *,
+        retain_tokens: bool,
+        now: datetime,
+    ) -> None:
+        if (
+            identity.__class__ is not ProviderIdentity
+            or grant.__class__ is not ProviderGrant
+            or tokens.__class__ is not ProviderTokenSet
+            or not exact_bool(retain_tokens)
+            or not is_aware_datetime(now)
+        ):
+            raise OAuthAccountError
+
+    @staticmethod
+    def _verify_matching_identity(record: CredentialState, identity: ProviderIdentity) -> None:
+        if _decode_identity_fields(record.data) != (identity.provider, identity.issuer, identity.subject):
+            raise OAuthAccountError
 
     async def _acquire_refresh_lock(self, provider_account_id: str) -> _RefreshLock:
         async with self._refresh_locks_guard:
@@ -913,7 +1005,7 @@ def decode_provider_tokens(payload: bytes) -> ProviderTokenSet:
         document = json.loads(payload, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
         validate_depth(document, maximum=_MAXIMUM_VAULT_DOCUMENT_DEPTH)
         if not isinstance(document, dict):
-            raise TypeError  # noqa: TRY301 - every malformed shape collapses to one ValueError below
+            raise TypeError  # noqa: TRY301
         values = cast("dict[str, object]", document)
         scopes = values["scopes"]
         expires_at = values["expires_at"]
@@ -922,7 +1014,7 @@ def decode_provider_tokens(payload: bytes) -> ProviderTokenSet:
             or any(not strict_text(scope) for scope in cast("list[object]", scopes))
             or (expires_at is not None and not isinstance(expires_at, str))
         ):
-            raise TypeError  # noqa: TRY301 - every malformed shape collapses to one ValueError below
+            raise TypeError  # noqa: TRY301
         refresh_token = values.get("refresh_token")
         id_token = values.get("id_token")
         return ProviderTokenSet(

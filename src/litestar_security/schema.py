@@ -108,6 +108,22 @@ class WireStruct(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     here whatever an application configures.
     """
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset()
+    """Struct field names whose non-``None`` values are redacted in ``repr()``."""
+
+    def __repr__(self) -> str:
+        """Render the struct, redacting declared secret fields."""
+        if not self._redacted_fields:
+            return super().__repr__()
+        parts: list[str] = []
+        for name in self.__struct_fields__:
+            value = getattr(self, name)
+            if name in self._redacted_fields:
+                parts.append(f"{name}=None" if value is None else f"{name}=<redacted>")
+            else:
+                parts.append(f"{name}={value!r}")
+        return f"{type(self).__name__}({', '.join(parts)})"
+
 
 class RouteError(WireStruct, frozen=True, forbid_unknown_fields=False):
     """The body a generated route sends when it *raises* rather than returns.

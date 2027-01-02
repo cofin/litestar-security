@@ -1,18 +1,24 @@
 """Unit tests for purpose-bound account lifecycle tokens."""
 
+import json
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.memory import MemoryStore
 
+import litestar_security._tokens as tokens_module
 import litestar_security.accounts as accounts_module
-import litestar_security.accounts._purpose_tokens as purpose_tokens_module
-from litestar_security.authentication import VerificationUnavailable
-from tests.fixtures.accounts import CredentialCleanup as _CredentialCleanup
-from tests.fixtures.accounts import LifecycleStore as _LifecycleStore
+from litestar_security._store import BaseSecurityStore, resolve_security_store
+from litestar_security.accounts._internal import LOOKUP_BYTES, SESSION_ID_BYTES, encode_random
+from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
+from litestar_security.testing import InMemorySecurityBackend
 from tests.fixtures.accounts import PasswordHasher as _PasswordHasher
 
 _ACCOUNT_NOW = datetime(2026, 7, 27, tzinfo=timezone.utc)
+_EXPECTED_HASH = "hashed:correct horse battery staple"
+_OLD_HASH = "hashed:old"
 
 
 def test_registration_policy_requires_an_explicit_mode() -> None:
@@ -76,14 +82,14 @@ def test_purpose_token_codec_generates_strict_redacted_and_bindable_material() -
 def test_purpose_token_codec_rejects_malformed_runtime_values(token: object, monkeypatch: pytest.MonkeyPatch) -> None:
     codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
     calls = 0
-    original = purpose_tokens_module.hmac_digest
+    original = tokens_module.hmac.digest
 
     def tracked(key: bytes, message: bytes, digest: str) -> bytes:
         nonlocal calls
         calls += 1
         return original(key, message, digest)
 
-    monkeypatch.setattr(purpose_tokens_module, "hmac_digest", tracked)
+    monkeypatch.setattr(tokens_module.hmac, "digest", tracked)
 
     assert codec.proof(token, expected_purpose=accounts_module.TokenPurpose.VERIFICATION) is None
     assert calls == 1
@@ -152,7 +158,7 @@ def test_purpose_token_codec_rejects_invalid_issue_arguments(
         {"purpose": "verification"},
         {"maximum_attempts": 0},
         {"maximum_attempts": True},
-        {"expires_at": datetime(2026, 7, 27)},  # noqa: DTZ001 - explicit rejection input
+        {"expires_at": datetime(2026, 7, 27)},  # noqa: DTZ001
     ],
 )
 def test_pending_token_issue_rejects_invalid_storage_shapes(kwargs: dict[str, object]) -> None:
@@ -171,7 +177,7 @@ def test_pending_token_issue_rejects_invalid_storage_shapes(kwargs: dict[str, ob
 
 def test_bound_token_and_proof_reject_invalid_identifiers_or_digests() -> None:
     pending = accounts_module.PendingTokenIssue(
-        token_id="verification_aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106 - non-secret lookup ID
+        token_id="verification_aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106
         digest=b"d" * 32,
         purpose=accounts_module.TokenPurpose.VERIFICATION,
         expires_at=_ACCOUNT_NOW + timedelta(hours=1),
@@ -186,7 +192,7 @@ def test_bound_token_and_proof_reject_invalid_identifiers_or_digests() -> None:
         )
 
     recovery = accounts_module.PendingTokenIssue(
-        token_id="recovery_aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106 - non-secret lookup ID
+        token_id="recovery_aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106
         digest=b"d" * 32,
         purpose=accounts_module.TokenPurpose.RECOVERY,
         expires_at=_ACCOUNT_NOW + timedelta(hours=1),
@@ -236,7 +242,7 @@ def test_purpose_token_delivery_cannot_be_publicly_constructed_with_mismatched_m
             "template": "verify",
             "destination": "user",
             "token": "token",
-            "expires_at": datetime(2026, 7, 27),  # noqa: DTZ001 - explicit rejection input
+            "expires_at": datetime(2026, 7, 27),  # noqa: DTZ001
         },
         {
             "template": "verify",
@@ -268,20 +274,312 @@ def test_notification_destination_rejects_control_characters() -> None:
         accounts_module.NotificationCommand(
             template="local.recovery",
             destination="victim@example.com\r\nBcc: attacker@example.com",
-            token="opaque-token",  # noqa: S106 - opaque test fixture, not a credential
+            token="opaque-token",  # noqa: S106
             expires_at=_JWT_NOW + timedelta(minutes=30),
         )
 
 
-def _lifecycle_account(*, active: bool = True, verified: bool = False) -> "accounts_module.LocalAccountState[object]":
-    return accounts_module.LocalAccountState(
-        account_id="account-1",
-        normalized_identifier="user@example.com",
-        display_name="User",
-        active=active,
-        verified=verified,
-        security_epoch=1,
-    )
+class _OrderedSecurityStore(BaseSecurityStore):
+    def __init__(self, inner: MemoryStore, order: list[str], *, fail_put: bool = False, fail_pop: bool = False) -> None:
+        self._inner = inner
+        self._order = order
+        self._fail_put = fail_put
+        self._fail_pop = fail_pop
+        self.puts: list[tuple[str, str, bytes, timedelta, bool]] = []
+        self.gets: list[tuple[str, str]] = []
+        self.pops: list[tuple[str, str]] = []
+
+    @staticmethod
+    def _split_entry_key(key: str) -> tuple[str, str]:
+        _store_name, namespace, entry_key = key.split(":", 2)
+        return namespace, entry_key
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        await self._inner.set(key, value, expires_in=expires_in)
+
+    async def set_if_absent(self, key: str, value: bytes, *, expires_in: timedelta) -> bool:
+        namespace, entry_key = self._split_entry_key(key)
+        self._order.append("store.put")
+        self.puts.append((namespace, entry_key, value[8:], expires_in, False))
+        if self._fail_put:
+            raise RuntimeError
+        if await self._inner.get(key) is not None:
+            return False
+        await self._inner.set(key, value, expires_in=expires_in)
+        return True
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        namespace, entry_key = self._split_entry_key(key)
+        self._order.append("store.get")
+        self.gets.append((namespace, entry_key))
+        return await self._inner.get(key, renew_for=renew_for)
+
+    async def delete(self, key: str) -> None:
+        await self._inner.delete(key)
+
+    async def delete_all(self) -> None:
+        await self._inner.delete_all()
+
+    async def exists(self, key: str) -> bool:
+        return await self._inner.exists(key)
+
+    async def expires_in(self, key: str) -> int | None:
+        return await self._inner.expires_in(key)
+
+    async def pop(self, key: str) -> bytes | None:
+        namespace, entry_key = self._split_entry_key(key)
+        self._order.append("store.pop")
+        self.pops.append((namespace, entry_key))
+        if self._fail_pop:
+            raise RuntimeError
+        raw = await self._inner.get(key)
+        if raw is None:
+            return None
+        await self._inner.delete(key)
+        return raw
+
+
+class _OrderedAccountStore:
+    def __init__(
+        self,
+        inner: accounts_module.AccountStore[object],
+        order: list[str],
+        *,
+        bump_override: accounts_module.PasswordChangeOutcome | None = None,
+    ) -> None:
+        self._inner = inner
+        self._order = order
+        self._bump_override = bump_override
+
+    async def find_for_login(self, normalized_identifier: str) -> accounts_module.LocalAccountState[object] | None:
+        return await self._inner.find_for_login(normalized_identifier)
+
+    async def get_by_id(self, account_id: str) -> accounts_module.LocalAccountState[object] | None:
+        return await self._inner.get_by_id(account_id)
+
+    async def current_epoch(self, account_id: str) -> int | None:
+        return await self._inner.current_epoch(account_id)
+
+    async def create_account(
+        self,
+        command: accounts_module.RegistrationCommand,
+        *,
+        verified: bool,
+        now: datetime,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RegistrationOutcome[object]:
+        return await self._inner.create_account(command, verified=verified, now=now, event=event)
+
+    async def mark_verified(
+        self, account_id: str, *, now: datetime, event: accounts_module.SecurityEvent
+    ) -> accounts_module.VerificationOutcome:
+        return await self._inner.mark_verified(account_id, now=now, event=event)
+
+    async def bump_epoch(
+        self, account_id: str, *, expected_epoch: int, event: accounts_module.SecurityEvent
+    ) -> accounts_module.PasswordChangeOutcome:
+        self._order.append("accounts.bump_epoch")
+        if self._bump_override is not None:
+            return self._bump_override
+        return await self._inner.bump_epoch(account_id, expected_epoch=expected_epoch, event=event)
+
+
+class _OrderedCredentialStore:
+    def __init__(
+        self,
+        inner: accounts_module.CredentialStore,
+        order: list[str],
+        *,
+        create_result: bool = True,
+        fail_create: bool = False,
+    ) -> None:
+        self._inner = inner
+        self._order = order
+        self._create_result = create_result
+        self._fail_create = fail_create
+
+    async def get(
+        self, account_id: str, kind: accounts_module.CredentialKind, credential_id: str
+    ) -> accounts_module.CredentialState | None:
+        return await self._inner.get(account_id, kind, credential_id)
+
+    async def get_by_id(
+        self, kind: accounts_module.CredentialKind, credential_id: str
+    ) -> accounts_module.CredentialState | None:
+        return await self._inner.get_by_id(kind, credential_id)
+
+    async def get_by_lookup(
+        self, kind: accounts_module.CredentialKind, lookup_key: str
+    ) -> accounts_module.CredentialState | None:
+        return await self._inner.get_by_lookup(kind, lookup_key)
+
+    async def list_for_account(
+        self, account_id: str, *, kind: accounts_module.CredentialKind | None = None
+    ) -> tuple[accounts_module.CredentialState, ...]:
+        return tuple(await self._inner.list_for_account(account_id, kind=kind))
+
+    async def create(
+        self,
+        record: accounts_module.CredentialState,
+        *,
+        event: accounts_module.SecurityEvent,
+        replace_existing: bool = False,
+        additional: tuple[accounts_module.CredentialState, ...] = (),
+        replace_additional: bool = False,
+    ) -> bool:
+        self._order.append("credentials.create")
+        if self._fail_create:
+            raise RuntimeError
+        if not self._create_result:
+            return False
+        return await self._inner.create(
+            record,
+            event=event,
+            replace_existing=replace_existing,
+            additional=additional,
+            replace_additional=replace_additional,
+        )
+
+    async def compare_and_update(
+        self,
+        account_id: str,
+        kind: accounts_module.CredentialKind,
+        credential_id: str,
+        *,
+        expected_version: int,
+        updated: accounts_module.CredentialState,
+        event: accounts_module.SecurityEvent | None = None,
+    ) -> bool:
+        return await self._inner.compare_and_update(
+            account_id, kind, credential_id, expected_version=expected_version, updated=updated, event=event
+        )
+
+    async def remove(
+        self,
+        account_id: str,
+        kind: accounts_module.CredentialKind,
+        credential_id: str,
+        *,
+        require_remaining: bool = True,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RevokeLoginMethodOutcome:
+        return await self._inner.remove(
+            account_id, kind, credential_id, require_remaining=require_remaining, event=event
+        )
+
+
+class _SpySessionStore:
+    def __init__(self, inner: accounts_module.SessionStore[object], order: list[str]) -> None:
+        self._inner = inner
+        self._order = order
+        self.revoked_all: list[str] = []
+        self.revoked_others: list[tuple[str, str]] = []
+        self.rebound: list[tuple[str, accounts_module.CreateSessionCommand]] = []
+
+    async def create(
+        self, command: accounts_module.CreateSessionCommand, *, event: accounts_module.SecurityEvent
+    ) -> accounts_module.UserAuthSession:
+        return await self._inner.create(command, event=event)
+
+    async def get(self, session_id: str) -> accounts_module.UserAuthSession | None:
+        return await self._inner.get(session_id)
+
+    async def touch(self, session_id: str, *, now: datetime) -> accounts_module.UserAuthSession | None:
+        return await self._inner.touch(session_id, now=now)
+
+    async def list_for_account(self, account_id: str) -> tuple[accounts_module.UserAuthSession, ...]:
+        return tuple(await self._inner.list_for_account(account_id))
+
+    async def revoke_session_for_account(
+        self, account_id: str, session_id: str, *, event: accounts_module.SecurityEvent
+    ) -> bool:
+        return await self._inner.revoke_session_for_account(account_id, session_id, event=event)
+
+    async def revoke_sessions_for_account(self, account_id: str, *, event: accounts_module.SecurityEvent) -> int:
+        self._order.append("sessions.revoke_all")
+        self.revoked_all.append(account_id)
+        return await self._inner.revoke_sessions_for_account(account_id, event=event)
+
+    async def revoke_other_sessions(
+        self, account_id: str, session_id: str, *, event: accounts_module.SecurityEvent
+    ) -> int:
+        self._order.append("sessions.revoke_others")
+        self.revoked_others.append((account_id, session_id))
+        return await self._inner.revoke_other_sessions(account_id, session_id, event=event)
+
+    async def rebind(
+        self,
+        prior_session_id: str,
+        command: accounts_module.CreateSessionCommand,
+        *,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.UserAuthSession | None:
+        self._order.append("sessions.rebind")
+        self.rebound.append((prior_session_id, command))
+        return await self._inner.rebind(prior_session_id, command, event=event)
+
+    async def revoke_by_external_sid(
+        self,
+        *,
+        provider: str,
+        issuer: str,
+        subject: str | None = None,
+        external_sid: str | None = None,
+        event: accounts_module.SecurityEvent,
+    ) -> int:
+        return await self._inner.revoke_by_external_sid(
+            provider=provider, issuer=issuer, subject=subject, external_sid=external_sid, event=event
+        )
+
+
+class _SpyRefreshStore:
+    def __init__(self, inner: accounts_module.RefreshStore, order: list[str], *, fail_revoke: bool = False) -> None:
+        self._inner = inner
+        self._order = order
+        self._fail_revoke = fail_revoke
+        self.revoked: list[str] = []
+
+    async def create_family(
+        self, command: accounts_module.CreateRefreshFamilyCommand, *, event: accounts_module.SecurityEvent
+    ) -> bool:
+        return await self._inner.create_family(command, event=event)
+
+    async def prepare_rotation(
+        self,
+        proof: accounts_module.RefreshTokenProof,
+        idempotency_digest: bytes | None,
+        *,
+        now: datetime,
+        event: accounts_module.SecurityEvent,
+    ) -> (
+        accounts_module.RefreshFamilyContext
+        | accounts_module.RefreshReceiptReplay
+        | accounts_module.RefreshPreflightOutcome
+    ):
+        return await self._inner.prepare_rotation(proof, idempotency_digest, now=now, event=event)
+
+    async def rotate(
+        self, command: accounts_module.RotateRefreshCommand, *, now: datetime, event: accounts_module.SecurityEvent
+    ) -> accounts_module.RefreshRotationOutcome:
+        return await self._inner.rotate(command, now=now, event=event)
+
+    async def revoke_family(self, family_id: str, *, event: accounts_module.SecurityEvent) -> bool:
+        return await self._inner.revoke_family(family_id, event=event)
+
+    async def revoke_token(self, token_id: str, token_digest: bytes, *, event: accounts_module.SecurityEvent) -> bool:
+        return await self._inner.revoke_token(token_id, token_digest, event=event)
+
+    async def revoke_token_for_account(
+        self, account_id: str, token_id: str, token_digest: bytes, *, event: accounts_module.SecurityEvent
+    ) -> bool:
+        return await self._inner.revoke_token_for_account(account_id, token_id, token_digest, event=event)
+
+    async def revoke_for_account(self, account_id: str, *, event: accounts_module.SecurityEvent) -> int:
+        self._order.append("refresh.revoke_all")
+        self.revoked.append(account_id)
+        if self._fail_revoke:
+            raise RuntimeError
+        return await self._inner.revoke_for_account(account_id, event=event)
 
 
 def _lifecycle_token(
@@ -296,446 +594,578 @@ def _unavailable_password_check(_password: str) -> bool:
     raise OSError
 
 
-@pytest.mark.parametrize(
-    ("registration_status", "require_verification"),
-    [
-        (accounts_module.RegistrationStatus.CREATED, True),
-        (accounts_module.RegistrationStatus.DUPLICATE, True),
-        (accounts_module.RegistrationStatus.CREATED, False),
-        (accounts_module.RegistrationStatus.DUPLICATE, False),
-    ],
-)
-async def test_registration_service_collapses_created_and_duplicate_atomic_results(
-    registration_status: accounts_module.RegistrationStatus, *, require_verification: bool
-) -> None:
-    store = _LifecycleStore(registration_status=registration_status)
-    hasher = _PasswordHasher()
-    service = accounts_module.RegistrationService(
-        accounts=store,
-        hasher=hasher,
-        tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
-        registration=accounts_module.RegistrationPolicy.public(require_verification=require_verification),
-        verification_return_url="https://app.example/verified",
-        event_ids=lambda: "event-1",
+def _notify_recorder(
+    notifications: list[accounts_module.NotificationCommand], *, fail: bool = False
+) -> Callable[[accounts_module.NotificationCommand], Awaitable[None]]:
+    async def notify(command: accounts_module.NotificationCommand) -> None:
+        notifications.append(command)
+        if fail:
+            message = "secret-provider-detail"
+            raise RuntimeError(message)
+
+    return notify
+
+
+def _session_id(label: str) -> str:
+    raw = label.encode("ascii").ljust(SESSION_ID_BYTES, b"x")[:SESSION_ID_BYTES]
+    return encode_random(raw)
+
+
+def _seed_session_command(
+    session_id: str, *, account_id: str = "account-1", epoch: int = 1
+) -> accounts_module.CreateSessionCommand:
+    valid_session_id = _session_id(session_id)
+    binding_raw = session_id.encode("ascii").ljust(LOOKUP_BYTES, b"b")[:LOOKUP_BYTES]
+    return accounts_module.CreateSessionCommand(
+        session_id=valid_session_id,
+        binding_id=f"sb_{encode_random(binding_raw)}",
+        binding_digest=b"b" * 32,
+        account_id=account_id,
+        security_epoch=epoch,
+        created_at=_JWT_NOW,
+        authenticated_at=_JWT_NOW,
+        expires_at=_JWT_NOW + timedelta(hours=1),
     )
 
-    outcome = await service.register(
-        " User@EXAMPLE.COM ", "correct horse battery staple", display_name="User", now=_JWT_NOW
-    )
 
-    assert outcome == accounts_module.LifecycleAccepted()
-    assert hasher.hash_calls == ["correct horse battery staple"]
-    assert len(store.registrations) == 1
-    command, password_hash, invitation_digest, verification, now, event = store.registrations[0]
-    assert command == accounts_module.RegistrationCommand(normalized_identifier="user@example.com", display_name="User")
-    assert password_hash == "hashed:correct horse battery staple"  # noqa: S105 - fake hasher output
-    assert invitation_digest is None
-    assert now == _JWT_NOW
-    assert (event.event_id, event.operation, event.outcome) == ("event-1", "local.registration", "created")
-    assert (verification is not None) is require_verification
-    if verification is not None:
-        assert verification.issue.purpose is accounts_module.TokenPurpose.VERIFICATION
-        assert verification.issue.expires_at == _JWT_NOW + timedelta(hours=24)
-        assert verification.notification.expires_at == verification.issue.expires_at
-        assert "correct horse battery staple" not in repr(verification)
-
-
-@pytest.mark.parametrize(
-    ("case", "expected_type", "store_status"),
-    [
-        ("missing", accounts_module.InvalidInvitation, accounts_module.RegistrationStatus.CREATED),
-        ("purpose_swap", accounts_module.InvalidInvitation, accounts_module.RegistrationStatus.CREATED),
-        ("replay", accounts_module.InvalidInvitation, accounts_module.RegistrationStatus.INVALID_INVITATION),
-        ("expired", accounts_module.InvalidInvitation, accounts_module.RegistrationStatus.INVALID_INVITATION),
-        ("accepted", accounts_module.LifecycleAccepted, accounts_module.RegistrationStatus.CREATED),
-    ],
-)
-async def test_invite_registration_passes_only_one_purpose_bound_digest_to_atomic_store(
-    case: str, expected_type: type[object], store_status: accounts_module.RegistrationStatus
-) -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
-    purpose = (
-        accounts_module.TokenPurpose.RECOVERY if case == "purpose_swap" else accounts_module.TokenPurpose.INVITATION
-    )
-    issued = _lifecycle_token(codec, purpose, timedelta(hours=1))
-    invitation = None if case == "missing" else issued.notification.token
-    store = _LifecycleStore(registration_status=store_status)
-    hasher = _PasswordHasher()
-    service = accounts_module.RegistrationService(
-        accounts=store, hasher=hasher, tokens=codec, registration=accounts_module.RegistrationPolicy.invite_only()
-    )
-
-    outcome = await service.register(
-        "user@example.com", "correct horse battery staple", invitation_token=invitation, now=_JWT_NOW
-    )
-
-    assert isinstance(outcome, expected_type)
-    if case in {"missing", "purpose_swap"}:
-        assert store.registrations == []
-        assert hasher.hash_calls == []
-    else:
-        assert len(store.registrations) == 1
-        stored_digest = store.registrations[0][2]
-        proof = codec.proof(issued.notification.token, expected_purpose=accounts_module.TokenPurpose.INVITATION)
-        assert proof is not None
-        assert stored_digest == proof.digest
-        assert issued.notification.token not in repr(store.registrations[0])
-
-
-@pytest.mark.parametrize("failure", ["password", "policy", "store", "identifier", "empty_identifier", "event"])
-async def test_registration_service_returns_secret_free_domain_failures(failure: str) -> None:
-    store = _LifecycleStore(fail=failure == "store")
-    hasher = _PasswordHasher(unavailable=failure == "password")
-    service = accounts_module.RegistrationService(
-        accounts=store,
-        hasher=hasher,
-        tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
-        registration=accounts_module.RegistrationPolicy.public(),
-        password_policy=accounts_module.PasswordPolicy(
-            compromised=_unavailable_password_check if failure == "policy" else None
-        ),
-        normalizer=(
-            (lambda _value: (_ for _ in ()).throw(ValueError))
-            if failure == "identifier"
-            else (lambda _value: "")
-            if failure == "empty_identifier"
-            else accounts_module.normalize_identifier
-        ),
-        event_ids=(lambda: " ") if failure == "event" else (lambda: "event-1"),
-    )
-
-    outcome = await service.register("user@example.com", "correct horse battery staple", now=_JWT_NOW)
-
-    assert isinstance(
-        outcome,
-        (
-            accounts_module.LifecycleRejected
-            if failure in {"identifier", "empty_identifier"}
-            else VerificationUnavailable
-        ),
-    )
-    assert "correct horse battery staple" not in repr(outcome)
-
-
-async def test_registration_service_returns_password_policy_without_hash_or_store_call() -> None:
-    store = _LifecycleStore()
-    hasher = _PasswordHasher()
-    service = accounts_module.RegistrationService(
-        accounts=store,
-        hasher=hasher,
-        tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
-        registration=accounts_module.RegistrationPolicy.public(),
-    )
-
-    outcome = await service.register("user@example.com", "short", now=_JWT_NOW)
-
-    assert outcome == accounts_module.PasswordPolicyDecision(
-        frozenset({accounts_module.PasswordPolicyViolation.TOO_SHORT})
-    )
-    assert hasher.hash_calls == []
-    assert store.registrations == []
-
-
-@pytest.mark.parametrize(
-    ("account", "fail", "issue_count"),
-    [
-        (None, False, 0),
-        (_lifecycle_account(verified=True), False, 0),
-        (_lifecycle_account(active=False), False, 0),
-        (_lifecycle_account(), False, 1),
-        (_lifecycle_account(), True, 1),
-    ],
-)
-async def test_verification_resend_is_generic_across_account_and_store_states(
-    account: "accounts_module.LocalAccountState[object] | None",
+def _recovery_fixture(
     *,
-    fail: bool,
-    issue_count: int,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    store = _LifecycleStore(account=account, fail=fail)
-    service = accounts_module.VerificationTokenService(
-        accounts=store,
-        store=store,
-        tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
-        return_url="https://app.example/verified",
-        event_ids=lambda: "event-1",
+    account_present: bool = True,
+    active: bool = True,
+    credential_create_result: bool = True,
+    fail_credential_create: bool = False,
+    fail_store_put: bool = False,
+    fail_store_pop: bool = False,
+    fail_refresh_revoke: bool = False,
+    bump_override: accounts_module.PasswordChangeOutcome | None = None,
+) -> tuple[
+    InMemorySecurityBackend,
+    accounts_module.PurposeTokenCodec,
+    _OrderedSecurityStore,
+    _OrderedAccountStore,
+    _OrderedCredentialStore,
+    _SpySessionStore,
+    _SpyRefreshStore,
+    list[str],
+]:
+    order: list[str] = []
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
+    if account_present:
+        backend.accounts.seed_account(
+            account_id="account-1",
+            normalized_identifier="user@example.com",
+            active=active,
+            verified=True,
+            security_epoch=1,
+        )
+    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
+    store = _OrderedSecurityStore(backend.store, order, fail_put=fail_store_put, fail_pop=fail_store_pop)
+    accounts = _OrderedAccountStore(backend.accounts, order, bump_override=bump_override)
+    credentials = _OrderedCredentialStore(
+        backend.credentials, order, create_result=credential_create_result, fail_create=fail_credential_create
     )
+    sessions = _SpySessionStore(backend.sessions, order)
+    refresh = _SpyRefreshStore(backend.refresh_tokens, order, fail_revoke=fail_refresh_revoke)
+    return backend, codec, store, accounts, credentials, sessions, refresh, order
 
-    outcome = await service.resend(" User@EXAMPLE.COM ", now=_JWT_NOW)
 
-    assert outcome == accounts_module.LifecycleAccepted()
-    assert len(store.issues) == issue_count
-    if issue_count:
-        issue, notification, event = store.issues[0]
-        assert issue.purpose is accounts_module.TokenPurpose.VERIFICATION
-        assert issue.expires_at == _JWT_NOW + timedelta(hours=24)
-        assert (event.operation, event.account_id) == ("local.verification.issue", "account-1")
-        assert "user@example.com" not in repr(notification)
-        assert notification.token not in repr(notification)
-    if fail:
-        assert "Verification token request failed" in caplog.text
+def _event() -> accounts_module.SecurityEvent:
+    return accounts_module.SecurityEvent(event_id="seed-1", occurred_at=_JWT_NOW, operation="seed", outcome="created")
 
 
 @pytest.mark.parametrize(
-    "status",
+    ("case", "expects_put", "expects_get"),
     [
-        accounts_module.VerificationStatus.CONSUMED,
-        accounts_module.VerificationStatus.INVALID,
-        accounts_module.VerificationStatus.EXPIRED,
-        accounts_module.VerificationStatus.USED,
+        ("absent", False, True),
+        ("inactive", False, True),
+        ("active", True, False),
+        ("notify_fail", True, False),
+        ("store_fail", True, False),
     ],
 )
-async def test_verification_consume_delegates_replay_and_expiry_atomically(
-    status: accounts_module.VerificationStatus,
+async def test_recovery_request_uses_store_parity_probe_and_swallows_errors(
+    case: str, *, expects_put: bool, expects_get: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
-    issued = _lifecycle_token(codec, accounts_module.TokenPurpose.VERIFICATION, timedelta(hours=24))
-    store = _LifecycleStore(consume_status=status)
-    service = accounts_module.VerificationTokenService(accounts=store, store=store, tokens=codec)
-
-    outcome = await service.consume(issued.notification.token, now=_JWT_NOW)
-
-    assert isinstance(outcome, accounts_module.VerificationOutcome)
-    assert outcome.status is status
-    assert len(store.consumptions) == 1
-    token_id, digest, now, event = store.consumptions[0]
-    assert (token_id, digest, now) == (issued.issue.token_id, issued.issue.digest, _JWT_NOW)
-    assert event.operation == "local.verification.consume"
-
-
-async def test_verification_consume_rejects_purpose_swap_without_store_access() -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
-    recovery = _lifecycle_token(codec, accounts_module.TokenPurpose.RECOVERY, timedelta(minutes=30))
-    store = _LifecycleStore()
-    service = accounts_module.VerificationTokenService(accounts=store, store=store, tokens=codec)
-
-    outcome = await service.consume(recovery.notification.token, now=_JWT_NOW)
-
-    assert outcome == accounts_module.VerificationOutcome(accounts_module.VerificationStatus.INVALID)
-    assert store.consumptions == []
-
-
-async def test_verification_consume_maps_atomic_store_failure_to_unavailable() -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
-    issued = _lifecycle_token(codec, accounts_module.TokenPurpose.VERIFICATION, timedelta(hours=24))
-    store = _LifecycleStore(fail=True)
-    service = accounts_module.VerificationTokenService(accounts=store, store=store, tokens=codec)
-
-    outcome = await service.consume(issued.notification.token, now=_JWT_NOW)
-
-    assert isinstance(outcome, VerificationUnavailable)
-    assert len(store.consumptions) == 1
-
-
-@pytest.mark.parametrize(
-    ("account", "fail", "issue_count"),
-    [
-        (None, False, 0),
-        (_lifecycle_account(active=False), False, 0),
-        (_lifecycle_account(), False, 1),
-        (_lifecycle_account(), True, 1),
-    ],
-)
-async def test_recovery_request_is_generic_and_emits_only_atomic_outbox_commands(
-    account: "accounts_module.LocalAccountState[object] | None",
-    *,
-    fail: bool,
-    issue_count: int,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    store = _LifecycleStore(account=account, fail=fail)
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
+    _backend, codec, store, accounts, credentials, sessions, refresh, _order = _recovery_fixture(
+        account_present=case != "absent", active=case != "inactive", fail_store_put=case == "store_fail"
+    )
+    notifications: list[accounts_module.NotificationCommand] = []
     service = accounts_module.RecoveryTokenService(
-        accounts=store,
+        accounts=accounts,
+        credentials=credentials,
         store=store,
         tokens=codec,
         hasher=_PasswordHasher(),
+        on_notify=_notify_recorder(notifications, fail=case == "notify_fail"),
+        sessions=sessions,
+        refresh_tokens=refresh,
         return_url="https://app.example/reset",
-        event_ids=lambda: "event-1",
+        clock=lambda: _JWT_NOW,
     )
 
     outcome = await service.request(" User@EXAMPLE.COM ", now=_JWT_NOW)
 
     assert outcome == accounts_module.LifecycleAccepted()
-    assert len(store.issues) == issue_count
-    if issue_count:
-        issue, notification, event = store.issues[0]
-        assert issue.purpose is accounts_module.TokenPurpose.RECOVERY
-        assert issue.issued_security_epoch == 1
-        assert issue.expires_at == _JWT_NOW + timedelta(minutes=30)
-        assert codec.proof(
-            notification.token, expected_purpose=accounts_module.TokenPurpose.RECOVERY
-        ) == accounts_module.PurposeTokenProof(issue.token_id, issue.digest, accounts_module.TokenPurpose.RECOVERY)
-        assert (event.operation, event.account_id) == ("local.recovery.issue", "account-1")
-    if fail:
+    assert len(store.puts) == (1 if expects_put else 0)
+    assert len(store.gets) == (1 if expects_get else 0)
+    if expects_get:
+        assert store.gets[0][0] == "recovery"
+        assert notifications == []
+    if case == "active":
+        namespace, key, payload, ttl, overwrite = store.puts[0]
+        assert (namespace, ttl, overwrite) == ("recovery", timedelta(minutes=30), False)
+        decoded = json.loads(payload)
+        assert decoded["issued_security_epoch"] == 1
+        assert decoded["account_id"] == "account-1"
+        assert len(notifications) == 1
+        proof = codec.proof(notifications[0].token, expected_purpose=accounts_module.TokenPurpose.RECOVERY)
+        assert proof is not None
+        assert key == proof.token_id
+    if case == "notify_fail":
+        assert "Lifecycle notification delivery failed" in caplog.text
+        assert "secret-provider-detail" not in caplog.text
+    if case == "store_fail":
         assert "Recovery token request failed" in caplog.text
 
 
 async def test_recovery_request_with_control_character_destination_stays_generic_and_does_not_emit() -> None:
-    store = _LifecycleStore(account=_lifecycle_account())
+    _backend, codec, store, accounts, credentials, _sessions, _refresh, _order = _recovery_fixture()
+    notifications: list[accounts_module.NotificationCommand] = []
     service = accounts_module.RecoveryTokenService(
-        accounts=store,
+        accounts=accounts,
+        credentials=credentials,
         store=store,
-        tokens=accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
+        tokens=codec,
         hasher=_PasswordHasher(),
-        event_ids=lambda: "event-1",
+        on_notify=_notify_recorder(notifications),
+        clock=lambda: _JWT_NOW,
     )
 
     outcome = await service.request("victim@example.com\r\nBcc: attacker@example.com", now=_JWT_NOW)
 
     assert outcome == accounts_module.LifecycleAccepted()
-    assert store.issues == []
+    assert store.puts == []
+    assert notifications == []
 
 
-@pytest.mark.parametrize(
-    "status",
-    [
-        accounts_module.PasswordResetStatus.RESET,
-        accounts_module.PasswordResetStatus.INVALID,
-        accounts_module.PasswordResetStatus.EXPIRED,
-        accounts_module.PasswordResetStatus.USED,
-        accounts_module.PasswordResetStatus.CONFLICT,
-    ],
-)
-async def test_recovery_reset_delegates_replay_expiry_and_epoch_mutation_atomically(
-    status: accounts_module.PasswordResetStatus,
-) -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
-    issued = _lifecycle_token(codec, accounts_module.TokenPurpose.RECOVERY, timedelta(minutes=30))
-    store = _LifecycleStore(reset_status=status)
-    hasher = _PasswordHasher()
-    cleanup = _CredentialCleanup()
+async def test_recovery_reset_pops_before_bump_epoch_updates_password_and_revokes_transports() -> None:
+    backend, codec, store, accounts, credentials, sessions, refresh, order = _recovery_fixture()
+    await backend.sessions.create(_seed_session_command("session-1"), event=_event())
+    await backend.credentials.create(
+        accounts_module.CredentialState(
+            credential_id="password",
+            account_id="account-1",
+            kind="password",
+            data={"password_hash": "hashed:old"},
+            created_at=_JWT_NOW,
+        ),
+        event=_event(),
+    )
+    notifications: list[accounts_module.NotificationCommand] = []
     service = accounts_module.RecoveryTokenService(
-        accounts=store, store=store, tokens=codec, hasher=hasher, sessions=cleanup, refresh_tokens=cleanup
-    )
-
-    outcome = await service.reset(
-        issued.notification.token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
-    )
-
-    assert isinstance(outcome, accounts_module.PasswordResetOutcome)
-    assert outcome.status is status
-    assert hasher.hash_calls == ["correct horse battery staple"]
-    assert len(store.resets) == 1
-    token_id, digest, password_hash, now, event = store.resets[0]
-    assert (token_id, digest, password_hash, now) == (
-        issued.issue.token_id,
-        issued.issue.digest,
-        "hashed:correct horse battery staple",
-        _JWT_NOW + timedelta(minutes=1),
-    )
-    assert event.operation == "local.recovery.consume"
-    expected_cleanup = ["account-1"] if status is accounts_module.PasswordResetStatus.RESET else []
-    assert [account_id for account_id, _event in cleanup.session_revocations] == expected_cleanup
-    assert [account_id for account_id, _event in cleanup.refresh_revocations] == expected_cleanup
-
-
-@pytest.mark.parametrize("transport", ["sessions", "refresh", "refresh_failure"])
-async def test_recovery_reset_cleans_each_configured_transport_independently(
-    transport: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
-    issued = _lifecycle_token(codec, accounts_module.TokenPurpose.RECOVERY, timedelta(minutes=30))
-    store = _LifecycleStore()
-    cleanup = _CredentialCleanup(failures=frozenset({"refresh"}) if transport == "refresh_failure" else frozenset())
-    service = accounts_module.RecoveryTokenService(
-        accounts=store,
+        accounts=accounts,
+        credentials=credentials,
         store=store,
         tokens=codec,
         hasher=_PasswordHasher(),
-        sessions=cleanup if transport == "sessions" else None,
-        refresh_tokens=cleanup if transport != "sessions" else None,
+        on_notify=_notify_recorder(notifications),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
     )
+    await service.request("user@example.com", now=_JWT_NOW)
+    order.clear()
 
     outcome = await service.reset(
-        issued.notification.token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
+        notifications[0].token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
     )
 
     assert outcome == accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.RESET, "account-1", 2)
-    assert len(cleanup.session_revocations) == (1 if transport == "sessions" else 0)
-    assert len(cleanup.refresh_revocations) == (0 if transport == "sessions" else 1)
-    if transport == "refresh_failure":
-        assert "Password refresh cleanup failed" in caplog.text
+    assert order == [
+        "store.pop",
+        "accounts.bump_epoch",
+        "credentials.create",
+        "sessions.revoke_all",
+        "refresh.revoke_all",
+    ]
+    updated = await backend.credentials.get("account-1", "password", "password")
+    assert updated is not None
+    assert updated.data["password_hash"] == _EXPECTED_HASH
+    assert await backend.sessions.get(_session_id("session-1")) is None
+    assert sessions.revoked_all == ["account-1"]
+    assert refresh.revoked == ["account-1"]
 
 
-@pytest.mark.parametrize("case", ["purpose_swap", "policy", "policy_failure", "store_failure"])
-async def test_recovery_reset_rejects_invalid_inputs_without_splitting_atomic_consumption(case: str) -> None:
-    codec = accounts_module.PurposeTokenCodec(pepper=b"p" * 32)
+async def test_recovery_reset_rejects_stale_epoch_without_overwriting_password_or_revoking() -> None:
+    backend, codec, store, accounts, credentials, sessions, refresh, _order = _recovery_fixture()
+    await backend.credentials.create(
+        accounts_module.CredentialState(
+            credential_id="password",
+            account_id="account-1",
+            kind="password",
+            data={"password_hash": "hashed:old"},
+            created_at=_JWT_NOW,
+        ),
+        event=_event(),
+    )
+    notifications: list[accounts_module.NotificationCommand] = []
+    service = accounts_module.RecoveryTokenService(
+        accounts=accounts,
+        credentials=credentials,
+        store=store,
+        tokens=codec,
+        hasher=_PasswordHasher(),
+        on_notify=_notify_recorder(notifications),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+    await service.request("user@example.com", now=_JWT_NOW)
+    await backend.accounts.bump_epoch("account-1", expected_epoch=1, event=_event())
+
+    outcome = await service.reset(
+        notifications[0].token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
+    )
+
+    assert outcome == accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.CONFLICT)
+    stored = await backend.credentials.get("account-1", "password", "password")
+    assert stored is not None
+    assert stored.data["password_hash"] == _OLD_HASH
+    assert sessions.revoked_all == []
+    assert refresh.revoked == []
+
+
+@pytest.mark.parametrize(
+    ("bump_status", "expected_status"),
+    [
+        (accounts_module.PasswordChangeStatus.EPOCH_EXHAUSTED, accounts_module.PasswordResetStatus.EPOCH_EXHAUSTED),
+        (accounts_module.PasswordChangeStatus.NOT_FOUND, accounts_module.PasswordResetStatus.INVALID),
+    ],
+)
+async def test_recovery_reset_maps_epoch_exhausted_and_not_found_without_credential_write(
+    bump_status: accounts_module.PasswordChangeStatus, expected_status: accounts_module.PasswordResetStatus
+) -> None:
+    _backend, codec, store, accounts, credentials, sessions, refresh, order = _recovery_fixture(
+        bump_override=accounts_module.PasswordChangeOutcome(bump_status)
+    )
+    notifications: list[accounts_module.NotificationCommand] = []
+    service = accounts_module.RecoveryTokenService(
+        accounts=accounts,
+        credentials=credentials,
+        store=store,
+        tokens=codec,
+        hasher=_PasswordHasher(),
+        on_notify=_notify_recorder(notifications),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+    await service.request("user@example.com", now=_JWT_NOW)
+    order.clear()
+
+    outcome = await service.reset(
+        notifications[0].token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
+    )
+
+    assert outcome == accounts_module.PasswordResetOutcome(expected_status)
+    assert order == ["store.pop", "accounts.bump_epoch"]
+    assert sessions.revoked_all == []
+    assert refresh.revoked == []
+
+
+@pytest.mark.parametrize("failure", ["credential_false", "credential_raise"])
+async def test_recovery_reset_returns_unavailable_and_still_revokes_when_credential_write_fails(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    backend, codec, store, accounts, credentials, sessions, refresh, _order = _recovery_fixture(
+        credential_create_result=failure != "credential_false", fail_credential_create=failure == "credential_raise"
+    )
+    notifications: list[accounts_module.NotificationCommand] = []
+    service = accounts_module.RecoveryTokenService(
+        accounts=accounts,
+        credentials=credentials,
+        store=store,
+        tokens=codec,
+        hasher=_PasswordHasher(),
+        on_notify=_notify_recorder(notifications),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+    await service.request("user@example.com", now=_JWT_NOW)
+
+    outcome = await service.reset(
+        notifications[0].token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
+    )
+
+    assert isinstance(outcome, VerificationUnavailable)
+    assert await backend.accounts.current_epoch("account-1") == 2
+    assert sessions.revoked_all == ["account-1"]
+    assert refresh.revoked == ["account-1"]
+    if failure == "credential_raise":
+        assert "Recovery password credential update failed" in caplog.text
+
+
+async def test_recovery_reset_decrements_attempts_and_burns_on_exhaustion() -> None:
+    backend, codec, store, accounts, credentials, _sessions, _refresh, _order = _recovery_fixture()
+    notifications: list[accounts_module.NotificationCommand] = []
+    service = accounts_module.RecoveryTokenService(
+        accounts=accounts,
+        credentials=credentials,
+        store=store,
+        tokens=codec,
+        hasher=_PasswordHasher(),
+        on_notify=_notify_recorder(notifications),
+        maximum_attempts=2,
+        clock=lambda: _JWT_NOW,
+    )
+    security_store = resolve_security_store(backend.store, clock=lambda: _JWT_NOW)
+    await service.request("user@example.com", now=_JWT_NOW)
+    valid_token = notifications[0].token
+    token_id = valid_token.split(".", 1)[0]
+    wrong_token = f"{token_id}.{'A' * 43}"
+
+    assert await service.reset(wrong_token, "correct horse battery staple", now=_JWT_NOW) == (
+        accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.INVALID)
+    )
+    remaining_raw = await security_store.get("recovery", token_id)
+    assert remaining_raw is not None
+    assert json.loads(remaining_raw)["attempts_remaining"] == 1
+    assert await service.reset(wrong_token, "correct horse battery staple", now=_JWT_NOW) == (
+        accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.INVALID)
+    )
+    assert await security_store.get("recovery", token_id) is None
+    assert await service.reset(valid_token, "correct horse battery staple", now=_JWT_NOW) == (
+        accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.INVALID)
+    )
+
+
+async def test_recovery_reset_logs_refresh_cleanup_failure_without_failing_reset(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _backend, codec, store, accounts, credentials, sessions, refresh, _order = _recovery_fixture(
+        fail_refresh_revoke=True
+    )
+    notifications: list[accounts_module.NotificationCommand] = []
+    service = accounts_module.RecoveryTokenService(
+        accounts=accounts,
+        credentials=credentials,
+        store=store,
+        tokens=codec,
+        hasher=_PasswordHasher(),
+        on_notify=_notify_recorder(notifications),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+    await service.request("user@example.com", now=_JWT_NOW)
+
+    outcome = await service.reset(
+        notifications[0].token, "correct horse battery staple", now=_JWT_NOW + timedelta(minutes=1)
+    )
+
+    assert outcome == accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.RESET, "account-1", 2)
+    assert "Password refresh cleanup failed" in caplog.text
+
+
+@pytest.mark.parametrize("case", ["purpose_swap", "policy", "policy_failure", "pop_failure"])
+async def test_recovery_reset_rejects_invalid_inputs_before_epoch_bump(case: str) -> None:
+    _backend, codec, store, accounts, credentials, _sessions, _refresh, order = _recovery_fixture(
+        fail_store_pop=case == "pop_failure"
+    )
     purpose = (
         accounts_module.TokenPurpose.VERIFICATION if case == "purpose_swap" else accounts_module.TokenPurpose.RECOVERY
     )
     issued = _lifecycle_token(codec, purpose, timedelta(minutes=30))
-    store = _LifecycleStore(fail=case == "store_failure")
-    hasher = _PasswordHasher()
     service = accounts_module.RecoveryTokenService(
-        accounts=store,
+        accounts=accounts,
+        credentials=credentials,
         store=store,
         tokens=codec,
-        hasher=hasher,
+        hasher=_PasswordHasher(),
         password_policy=accounts_module.PasswordPolicy(
             compromised=_unavailable_password_check if case == "policy_failure" else None
         ),
+        clock=lambda: _JWT_NOW,
     )
     password = "short" if case == "policy" else "correct horse battery staple"
 
     outcome = await service.reset(issued.notification.token, password, now=_JWT_NOW)
 
+    assert "accounts.bump_epoch" not in order
     if case == "purpose_swap":
         assert outcome == accounts_module.PasswordResetOutcome(accounts_module.PasswordResetStatus.INVALID)
-        assert hasher.hash_calls == []
-        assert store.resets == []
     elif case == "policy":
         assert outcome == accounts_module.PasswordPolicyDecision(
             frozenset({accounts_module.PasswordPolicyViolation.TOO_SHORT})
         )
-        assert hasher.hash_calls == []
-        assert store.resets == []
-    elif case == "store_failure":
-        assert isinstance(outcome, VerificationUnavailable)
-        assert hasher.hash_calls == ["correct horse battery staple"]
-        assert len(store.resets) == 1
     else:
         assert isinstance(outcome, VerificationUnavailable)
-        assert hasher.hash_calls == []
-        assert store.resets == []
+
+
+async def test_password_change_bumps_epoch_updates_credential_and_rebinds_session() -> None:
+    backend, _codec, _ephemeral, accounts, credentials, sessions, refresh, order = _recovery_fixture()
+    await backend.sessions.create(_seed_session_command("session-old"), event=_event())
+    await backend.sessions.create(_seed_session_command("session-other"), event=_event())
+    replacement = _seed_session_command("session-new", epoch=1)
+    proof = accounts_module.PasswordReauthenticationProof(
+        account_id="account-1",
+        security_epoch=1,
+        authenticated_at=_JWT_NOW - timedelta(minutes=1),
+        expires_at=_JWT_NOW + timedelta(minutes=4),
+    )
+    service = accounts_module.PasswordChangeService(
+        accounts=accounts,
+        credentials=credentials,
+        hasher=_PasswordHasher(),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+
+    outcome = await service.change(
+        "account-1",
+        "correct horse battery staple",
+        proof=proof,
+        current_session_id=_session_id("session-old"),
+        replacement_session=replacement,
+        now=_JWT_NOW,
+    )
+
+    assert outcome == accounts_module.PasswordChangeOutcome(accounts_module.PasswordChangeStatus.CHANGED, 2)
+    assert order == [
+        "accounts.bump_epoch",
+        "credentials.create",
+        "refresh.revoke_all",
+        "sessions.revoke_others",
+        "sessions.rebind",
+    ]
+    stored = await backend.credentials.get("account-1", "password", "password")
+    assert stored is not None
+    assert stored.data["password_hash"] == _EXPECTED_HASH
+    assert await backend.sessions.get(_session_id("session-old")) is None
+    assert await backend.sessions.get(_session_id("session-other")) is None
+    rebound = await backend.sessions.get(_session_id("session-new"))
+    assert rebound is not None
+    assert rebound.security_epoch == 2
+
+
+@pytest.mark.parametrize("mode", ["change", "force_reset"])
+@pytest.mark.parametrize("failure", ["credential_false", "credential_raise"])
+async def test_password_change_and_force_reset_skip_rebind_when_credential_write_fails(mode: str, failure: str) -> None:
+    backend, _codec, _ephemeral, accounts, credentials, sessions, refresh, order = _recovery_fixture(
+        credential_create_result=failure != "credential_false", fail_credential_create=failure == "credential_raise"
+    )
+    await backend.sessions.create(_seed_session_command("session-old"), event=_event())
+    service = accounts_module.PasswordChangeService(
+        accounts=accounts,
+        credentials=credentials,
+        hasher=_PasswordHasher(),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+    if mode == "change":
+        proof = accounts_module.PasswordReauthenticationProof(
+            account_id="account-1",
+            security_epoch=1,
+            authenticated_at=_JWT_NOW - timedelta(minutes=1),
+            expires_at=_JWT_NOW + timedelta(minutes=4),
+        )
+        outcome = await service.change(
+            "account-1",
+            "correct horse battery staple",
+            proof=proof,
+            current_session_id=_session_id("session-old"),
+            replacement_session=_seed_session_command("session-new"),
+            now=_JWT_NOW,
+        )
+    else:
+        outcome = await service.force_reset("account-1", "correct horse battery staple", expected_epoch=1, now=_JWT_NOW)
+
+    assert isinstance(outcome, VerificationUnavailable)
+    assert order == ["accounts.bump_epoch", "credentials.create"]
+    assert sessions.rebound == []
+    assert sessions.revoked_all == []
+    assert refresh.revoked == []
+
+
+async def test_password_change_compromise_and_force_reset_revoke_all_transports() -> None:
+    backend, _codec, _ephemeral, accounts, credentials, sessions, refresh, _order = _recovery_fixture()
+    await backend.sessions.create(_seed_session_command("session-1"), event=_event())
+    service = accounts_module.PasswordChangeService(
+        accounts=accounts,
+        credentials=credentials,
+        hasher=_PasswordHasher(),
+        sessions=sessions,
+        refresh_tokens=refresh,
+        clock=lambda: _JWT_NOW,
+    )
+
+    outcome = await service.force_reset("account-1", "correct horse battery staple", expected_epoch=1, now=_JWT_NOW)
+
+    assert outcome == accounts_module.PasswordChangeOutcome(accounts_module.PasswordChangeStatus.CHANGED, 2)
+    assert sessions.revoked_all == ["account-1"]
+    assert refresh.revoked == ["account-1"]
+    assert await backend.sessions.get(_session_id("session-1")) is None
+
+    bad_proof = accounts_module.PasswordReauthenticationProof(
+        account_id="other-account",
+        security_epoch=2,
+        authenticated_at=_JWT_NOW - timedelta(minutes=1),
+        expires_at=_JWT_NOW + timedelta(minutes=4),
+    )
+    assert isinstance(
+        await service.change("account-1", "another valid password", proof=bad_proof, now=_JWT_NOW), InvalidCredentials
+    )
 
 
 @pytest.mark.parametrize(
     ("service_name", "invalid_field"),
     [
-        ("registration", "accounts"),
-        ("registration", "hasher"),
-        ("registration", "tokens"),
-        ("registration", "registration"),
-        ("verification", "accounts"),
-        ("verification", "store"),
-        ("verification", "tokens"),
         ("recovery", "accounts"),
+        ("recovery", "credentials"),
         ("recovery", "store"),
         ("recovery", "tokens"),
         ("recovery", "hasher"),
+        ("recovery", "on_notify"),
         ("recovery", "password_policy"),
         ("recovery", "sessions"),
         ("recovery", "refresh_tokens"),
+        ("password_change", "accounts"),
+        ("password_change", "credentials"),
+        ("password_change", "hasher"),
+        ("password_change", "password_policy"),
+        ("password_change", "sessions"),
+        ("password_change", "refresh_tokens"),
     ],
 )
-def test_lifecycle_services_reject_invalid_structural_dependencies(service_name: str, invalid_field: str) -> None:
-    store = _LifecycleStore()
-    common: dict[str, object] = {"accounts": store, "tokens": accounts_module.PurposeTokenCodec(pepper=b"p" * 32)}
-    if service_name == "registration":
-        factory = accounts_module.RegistrationService
-        common.update(hasher=_PasswordHasher(), registration=accounts_module.RegistrationPolicy.public())
-    elif service_name == "verification":
-        factory = accounts_module.VerificationTokenService
-        common["store"] = store
+def test_recovery_and_password_change_reject_invalid_dependencies(service_name: str, invalid_field: str) -> None:
+    _backend, codec, store, accounts, credentials, sessions, refresh, _order = _recovery_fixture()
+    if service_name == "recovery":
+        kwargs: dict[str, object] = {
+            "accounts": accounts,
+            "credentials": credentials,
+            "store": store,
+            "tokens": codec,
+            "hasher": _PasswordHasher(),
+            "sessions": sessions,
+            "refresh_tokens": refresh,
+        }
+        factory: type[object] = accounts_module.RecoveryTokenService
     else:
-        factory = accounts_module.RecoveryTokenService
-        common.update(store=store, hasher=_PasswordHasher())
-    common[invalid_field] = object()
+        kwargs = {
+            "accounts": accounts,
+            "credentials": credentials,
+            "hasher": _PasswordHasher(),
+            "sessions": sessions,
+            "refresh_tokens": refresh,
+        }
+        factory = accounts_module.PasswordChangeService
+    kwargs[invalid_field] = (lambda _notification: None) if invalid_field == "on_notify" else object()
 
     with pytest.raises(ImproperlyConfiguredException):
-        factory(**common)  # type: ignore[arg-type]
+        factory(**kwargs)
 
 
 @pytest.mark.parametrize(
@@ -750,13 +1180,16 @@ def test_lifecycle_services_reject_invalid_structural_dependencies(service_name:
         ("event_ids", None),
     ],
 )
-def test_lifecycle_services_reject_invalid_shared_configuration(field: str, value: object) -> None:
+def test_recovery_service_rejects_invalid_shared_configuration(field: str, value: object) -> None:
+    _backend, codec, store, accounts, credentials, _sessions, _refresh, _order = _recovery_fixture()
     values: dict[str, object] = {
-        "accounts": _LifecycleStore(),
-        "store": _LifecycleStore(),
-        "tokens": accounts_module.PurposeTokenCodec(pepper=b"p" * 32),
+        "accounts": accounts,
+        "credentials": credentials,
+        "store": store,
+        "tokens": codec,
+        "hasher": _PasswordHasher(),
     }
     values["maximum_attempts" if field == "attempts" else field] = value
 
     with pytest.raises(ImproperlyConfiguredException):
-        accounts_module.VerificationTokenService(**values)  # type: ignore[arg-type]
+        accounts_module.RecoveryTokenService(**values)

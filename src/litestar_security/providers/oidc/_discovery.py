@@ -8,21 +8,25 @@ import json
 from dataclasses import dataclass
 from typing import cast
 
-import httpx2
 from litestar.status_codes import HTTP_200_OK, HTTP_300_MULTIPLE_CHOICES, HTTP_400_BAD_REQUEST
 
+from litestar_security.providers._http import (
+    HTTPBackend,
+    HTTPPolicy,
+    HTTPTransportError,
+    HTTPTransportInput,
+    HTTPTransportReason,
+    _PinnedHTTPClient,
+)
 from litestar_security.providers._internal import (
     AddressResolutionError,
-    AddressResolutionReason,
     AddressResolver,
-    BoundedBodyError,
     positive_finite,
     raise_config,
-    read_bounded_body,
     resolve_addresses,
     resolve_public_addresses,
 )
-from litestar_security.providers.oidc._internal import JSONObject, OIDCDiscoveryError, load_document, raise_discovery
+from litestar_security.providers.oidc._internal import JSONObject, load_document, raise_discovery
 from litestar_security.providers.oidc._urls import NormalizedURL, normalize_url, optional_url_value
 
 __all__ = ("DiscoveryPolicy", "OIDCDiscoveryClient", "OIDCMetadata")
@@ -43,11 +47,17 @@ _POOL_CONNECTIONS = 10
 _SUPPORTED_SIGNING_ALGORITHMS = frozenset({"EdDSA", "ES256", "HS256", "RS256"})
 
 
-_DISCOVERY_RESOLUTION_ERRORS: dict[AddressResolutionReason, str] = {
+_DISCOVERY_TRANSPORT_ERRORS: dict[HTTPTransportReason, str] = {
+    "closed": "OIDC discovery client is closed",
+    "invalid_url": "OIDC discovery request URL is invalid",
     "unavailable": "OIDC discovery host resolution unavailable",
     "empty": "OIDC discovery host resolution returned no addresses",
     "invalid": "OIDC discovery host resolution returned an invalid address",
     "non_public": "OIDC discovery host resolved outside the public network boundary",
+    "non_loopback": "OIDC discovery host resolved outside the loopback network boundary",
+    "unsupported_encoding": "OIDC discovery response encoding is not allowed",
+    "too_large": "OIDC discovery response exceeds the configured limit",
+    "transport_error": "OIDC discovery request unavailable",
 }
 
 
@@ -69,9 +79,7 @@ class DiscoveryPolicy:
         """Normalize configured trust anchors and reject unsafe bounds."""
         allowed_ports = frozenset(self.allowed_ports)
         if not allowed_ports or any(
-            isinstance(port, bool)
-            or not isinstance(port, int)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            or not 1 <= port <= _MAXIMUM_TCP_PORT
+            isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= _MAXIMUM_TCP_PORT
             for port in allowed_ports
         ):
             raise_config("OIDC discovery allowed_ports must contain valid TCP ports")
@@ -79,9 +87,7 @@ class DiscoveryPolicy:
             not positive_finite(self.connect_timeout)
             or not positive_finite(self.read_timeout)
             or isinstance(self.maximum_document_bytes, bool)
-            or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-                self.maximum_document_bytes, int
-            )
+            or not isinstance(self.maximum_document_bytes, int)
             or not 1 <= self.maximum_document_bytes <= _MAXIMUM_CONFIGURED_DOCUMENT_BYTES
         ):
             raise_config("OIDC discovery timeout and document limits must be positive and bounded")
@@ -132,24 +138,23 @@ class OIDCMetadata:
 class OIDCDiscoveryClient:
     """Async-native bounded discovery client for an exact issuer allowlist."""
 
-    __slots__ = ("_client", "_closed", "_resolver", "algorithms", "policy")
+    __slots__ = ("_http", "_resolver", "algorithms", "policy")
 
     def __init__(
         self,
         policy: DiscoveryPolicy,
         algorithms: frozenset[str],
         *,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        transport: HTTPTransportInput | None = None,
         resolver: AddressResolver | None = None,
+        http_backend: HTTPBackend | None = None,
     ) -> None:
         """Create one owned client with redirects and proxy environment disabled."""
         algorithms = frozenset(algorithms)
         if (
             not algorithms
             or any(
-                not isinstance(algorithm, str)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-                or not algorithm
-                or algorithm != algorithm.strip()
+                not isinstance(algorithm, str) or not algorithm or algorithm != algorithm.strip()
                 for algorithm in algorithms
             )
             or not algorithms.issubset(_SUPPORTED_SIGNING_ALGORITHMS)
@@ -158,18 +163,22 @@ class OIDCDiscoveryClient:
         self.policy = policy
         self.algorithms = algorithms
         self._resolver = resolver or resolve_addresses
-        self._closed = False
-        self._client = httpx2.AsyncClient(
-            follow_redirects=False,
-            limits=httpx2.Limits(max_connections=_POOL_CONNECTIONS, max_keepalive_connections=_POOL_CONNECTIONS),
-            timeout=httpx2.Timeout(
-                connect=policy.connect_timeout,
-                read=policy.read_timeout,
-                write=policy.read_timeout,
-                pool=policy.connect_timeout,
-            ),
+        http_policy = HTTPPolicy(
+            connect_timeout=policy.connect_timeout,
+            read_timeout=policy.read_timeout,
+            write_timeout=policy.read_timeout,
+            pool_timeout=policy.connect_timeout,
+            maximum_connections=_POOL_CONNECTIONS,
+            maximum_response_bytes=policy.maximum_document_bytes,
+        )
+        self._http = _PinnedHTTPClient(
+            policy=http_policy,
+            allow_private_hosts=policy.allow_private_hosts,
+            allow_loopback_http=False,
+            require_https=policy.require_https,
             transport=transport,
-            trust_env=False,
+            resolver=self._resolver,
+            http_backend=http_backend,
         )
 
     async def discover(self, issuer: str, *, discovery_url: str | None = None) -> OIDCMetadata:
@@ -189,7 +198,7 @@ class OIDCDiscoveryClient:
             OIDCDiscoveryError: If the client is closed, the issuer is not a
                 configured anchor, or the document fails validation.
         """
-        if self._closed:
+        if self._http.closed:
             raise_discovery("OIDC discovery client is closed")
         try:
             normalized_issuer = normalize_url(
@@ -205,17 +214,18 @@ class OIDCDiscoveryClient:
 
         requested_url = self._discovery_url(normalized_issuer, discovery_url)
         resolved: dict[tuple[str, int], tuple[str, ...]] = {}
-        await self._validate_addresses(normalized_issuer, resolved)
-        document = await self._fetch_document(requested_url)
+        document = await self._fetch_document(requested_url, resolved)
         return await self._parse_metadata(document, normalized_issuer, resolved)
+
+    async def aopen(self) -> None:
+        """Re-open the owned HTTP client when previously closed."""
+        await self._http.aopen()
 
     async def aclose(self) -> None:
         """Close the owned HTTP client idempotently."""
-        if not self._closed:
-            self._closed = True
-            await self._client.aclose()
+        await self._http.aclose()
 
-    async def __aenter__(self) -> "OIDCDiscoveryClient":  # noqa: PYI034 - the fluent builder returns its own concrete type
+    async def __aenter__(self) -> "OIDCDiscoveryClient":  # noqa: PYI034
         """Enter the owned-client context."""
         return self
 
@@ -239,19 +249,22 @@ class OIDCDiscoveryClient:
             raise_config("OIDC discovery URL override must share the issuer origin")
         return normalized.value
 
-    async def _fetch_document(self, url: str) -> JSONObject:
+    async def _fetch_document(self, url: str, resolved: dict[tuple[str, int], tuple[str, ...]]) -> JSONObject:
         try:
-            async with self._client.stream(
-                "GET", url, headers={"Accept": "application/json", "Accept-Encoding": "identity"}
-            ) as response:
-                self._validate_document_response(response, self.policy.maximum_document_bytes)
-                body = await self._read_bounded_body(response, self.policy.maximum_document_bytes)
-        except OIDCDiscoveryError:
-            raise
-        except httpx2.HTTPError:
-            raise_discovery("OIDC discovery request unavailable")
+            outcome = await self._http.exchange(
+                "GET", url, headers={"Accept": "application/json"}, resolved_cache=resolved
+            )
+        except HTTPTransportError as exc:
+            raise_discovery(_DISCOVERY_TRANSPORT_ERRORS[exc.reason])
+        if HTTP_300_MULTIPLE_CHOICES <= outcome.status_code < HTTP_400_BAD_REQUEST:
+            raise_discovery("OIDC discovery redirects are not allowed")
+        if outcome.status_code != HTTP_200_OK:
+            raise_discovery("OIDC discovery request failed")
+        content_type = outcome.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
+        if content_type != "application/json":
+            raise_discovery("OIDC discovery response must be JSON")
         try:
-            return load_document(body)
+            return load_document(outcome.body)
         except (RecursionError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             raise_discovery("OIDC discovery response is invalid")
 
@@ -355,29 +368,4 @@ class OIDCDiscoveryClient:
         try:
             resolved[key] = await resolve_public_addresses(url.host, url.port, resolver=self._resolver)
         except AddressResolutionError as exc:
-            raise_discovery(_DISCOVERY_RESOLUTION_ERRORS[exc.reason])
-
-    @staticmethod
-    def _validate_document_response(response: httpx2.Response, maximum_document_bytes: int) -> None:
-        if HTTP_300_MULTIPLE_CHOICES <= response.status_code < HTTP_400_BAD_REQUEST:
-            raise_discovery("OIDC discovery redirects are not allowed")
-        if response.status_code != HTTP_200_OK:
-            raise_discovery("OIDC discovery request failed")
-        content_type = response.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
-        if content_type != "application/json":
-            raise_discovery("OIDC discovery response must be JSON")
-        content_encoding = response.headers.get("content-encoding", "identity").strip().lower()
-        if content_encoding != "identity":
-            raise_discovery("OIDC discovery response encoding is not allowed")
-        content_length = response.headers.get("content-length")
-        if content_length is not None and (
-            not content_length.isdecimal() or int(content_length) > maximum_document_bytes
-        ):
-            raise_discovery("OIDC discovery response exceeds the configured limit")
-
-    @staticmethod
-    async def _read_bounded_body(response: httpx2.Response, maximum_document_bytes: int) -> bytes:
-        try:
-            return await read_bounded_body(response, maximum_document_bytes)
-        except BoundedBodyError:
-            raise_discovery("OIDC discovery response exceeds the configured limit")
+            raise_discovery(_DISCOVERY_TRANSPORT_ERRORS[exc.reason])

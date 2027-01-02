@@ -1,6 +1,5 @@
 """Unit contracts for composite bearer extraction and configuration."""
 
-import base64
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -26,13 +25,16 @@ from litestar_security.providers.jwt import (
     BearerSlotSelector,
     BearerTokenSlot,
     CompositeBearerConfig,
+    JWTClaims,
     JWTValidationConfig,
     OpaqueTokenClaims,
     OpaqueTokenSlot,
     PyJWTVerifier,
-    extend_composite_bearer,
+    VerificationKey,
+    compose_bearer_sources,
 )
-from tests.fixtures.collaborators import AsyncRecordingJWTVerifier
+from litestar_security.providers.oidc import ServiceTokenConfig
+from tests.fixtures.collaborators import AsyncRecordingJWTVerifier, encode_jwt_segment
 from tests.fixtures.collaborators import ProviderPrincipalResolver as _Resolver
 from tests.fixtures.collaborators import build_recording_jwt_verifier as _recording_jwt_verifier
 
@@ -45,12 +47,8 @@ _JWT_AUDIENCE = "litestar-security"
 _MISSING = object()
 
 
-def _jwt_segment(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
-
-
 def _compact_jwt(header: bytes, payload: bytes, signature: bytes = b"signature") -> str:
-    return ".".join((_jwt_segment(header), _jwt_segment(payload), _jwt_segment(signature)))
+    return ".".join((encode_jwt_segment(header), encode_jwt_segment(payload), encode_jwt_segment(signature)))
 
 
 def _routing_token(*, issuer: str, audiences: str | list[str]) -> str:
@@ -731,13 +729,14 @@ def test_composite_bearer_build_validates_jwt_and_opaque_resolvers() -> None:
         opaque_only.build(opaque_resolver=cast("Any", object()))
 
 
-async def test_mixed_composite_bearer_routes_jwt_and_opaque_without_cross_forwarding() -> None:
+def _build_mixed_composite_mechanism() -> tuple[
+    Any, AsyncRecordingJWTVerifier, _RecordingOpaqueVerifier, _RecordingOpaqueVerifier
+]:
     jwt_verifier = _recording_jwt_verifier(InvalidCredentials())
     google_verifier = _RecordingOpaqueVerifier(_opaque_authenticated("google-1"))
     catch_all_verifier = _RecordingOpaqueVerifier(_opaque_authenticated("fallback-1"))
     jwt_resolver = _Resolver()
     opaque_resolver = _OpaquePrincipalResolver()
-
     _, mechanism = CompositeBearerConfig(
         mechanism_name="bearer",
         slots=(
@@ -750,35 +749,27 @@ async def test_mixed_composite_bearer_routes_jwt_and_opaque_without_cross_forwar
             OpaqueTokenSlot(name="other-opaque", verifier=catch_all_verifier),
         ),
     ).build(jwt_resolver, opaque_resolver=opaque_resolver, clock=lambda: _JWT_NOW)
+    return mechanism, jwt_verifier, google_verifier, catch_all_verifier
+
+
+async def test_mixed_composite_bearer_routes_jwt_and_opaque_without_cross_forwarding() -> None:
+    mechanism, _, google_verifier, catch_all_verifier = _build_mixed_composite_mechanism()
 
     assert mechanism.security_scheme == SecurityScheme(type="http", scheme="bearer")
 
     unknown_jwt = _routing_token(issuer="https://other.example", audiences=_JWT_AUDIENCE)
-    unknown_jwt_outcome = await mechanism.authenticator.authenticate(unknown_jwt, SimpleNamespace())  # type: ignore[arg-type]
+    unknown_jwt_outcome = await mechanism.authenticator.authenticate(unknown_jwt, SimpleNamespace())
     assert unknown_jwt_outcome == InvalidCredentials(code="unknown_or_ambiguous_bearer_slot")
 
-    malformed_head = _jwt_segment(b'{"alg":"RS256"}')
-    jwe_head = _jwt_segment(b'{"alg":"dir","enc":"A256GCM"}')
-    malformed_jws = f"{malformed_head}.not-valid"
-    jwe_token = f"{jwe_head}..iv.ct.tag"
     empty_head_dot = ".segment"
-    bad_opaque_bytes = "opaque.bad token"
-    for rejected in (malformed_jws, jwe_token, bad_opaque_bytes):
-        assert isinstance(
-            await mechanism.authenticator.authenticate(rejected, SimpleNamespace()),  # type: ignore[arg-type]
-            InvalidCredentials,
-        )
-    assert google_verifier.calls == []
-    assert catch_all_verifier.calls == []
-
-    google_outcome = await mechanism.authenticator.authenticate("opaque.c.b0Example", SimpleNamespace())  # type: ignore[arg-type]
+    google_outcome = await mechanism.authenticator.authenticate("opaque.c.b0Example", SimpleNamespace())
     assert isinstance(google_outcome, Authenticated)
     assert google_outcome.claims.bearer_slot == "google"
     assert google_outcome.evidence.mechanism == "bearer"
     assert google_outcome.evidence.slot == "google"
     assert await mechanism.resolver.resolve(google_outcome.claims) == Principal(id="opaque:google-1")
 
-    fallback_outcome = await mechanism.authenticator.authenticate(empty_head_dot, SimpleNamespace())  # type: ignore[arg-type]
+    fallback_outcome = await mechanism.authenticator.authenticate(empty_head_dot, SimpleNamespace())
     assert isinstance(fallback_outcome, Authenticated)
     assert fallback_outcome.claims.bearer_slot == "other-opaque"
     assert len(google_verifier.calls) == 1
@@ -786,6 +777,26 @@ async def test_mixed_composite_bearer_routes_jwt_and_opaque_without_cross_forwar
 
     jwt_claims_outcome = await mechanism.resolver.resolve(cast("Any", "jwt-user"))
     assert jwt_claims_outcome == Principal(id="jwt-user")
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        encode_jwt_segment(b'{"alg":"RS256"}') + ".not-valid",
+        encode_jwt_segment(b'{"alg":"dir","enc":"A256GCM"}') + "..iv.ct.tag",
+        "opaque.bad token",
+    ],
+    ids=["malformed-jws", "jwe-token", "whitespace-opaque"],
+)
+async def test_mixed_composite_bearer_rejects_malformed_tokens_without_calling_verifiers(rejected: str) -> None:
+    mechanism, jwt_verifier, google_verifier, catch_all_verifier = _build_mixed_composite_mechanism()
+
+    outcome = await mechanism.authenticator.authenticate(rejected, SimpleNamespace())
+
+    assert isinstance(outcome, InvalidCredentials)
+    assert jwt_verifier.calls == []
+    assert google_verifier.calls == []
+    assert catch_all_verifier.calls == []
 
 
 async def test_opaque_only_composite_handles_prefix_miss_no_credentials_and_unavailable() -> None:
@@ -809,7 +820,7 @@ async def test_opaque_only_composite_handles_prefix_miss_no_credentials_and_unav
     )
 
 
-async def test_extend_composite_bearer_supports_opaque_slot_and_closes_distinct_verifiers() -> None:
+async def test_compose_bearer_sources_supports_opaque_slot_and_closes_distinct_verifiers() -> None:
     jwt_verifier = _recording_jwt_verifier(InvalidCredentials())
     shared_opaque = _RecordingOpaqueVerifier(_opaque_authenticated("shared-user"))
     failing_opaque = _RecordingOpaqueVerifier(InvalidCredentials(), fail_close=True)
@@ -828,44 +839,354 @@ async def test_extend_composite_bearer_supports_opaque_slot_and_closes_distinct_
     assert getattr(base_mechanism.authenticator, "has_closable_verifiers", False) is False
     await cast("Any", base_mechanism.authenticator).aclose()
 
-    extended = extend_composite_bearer(
-        base_mechanism,
-        OpaqueTokenSlot(name="google", verifier=shared_opaque, prefixes=("opaque.", "alt.")),
-        _OpaquePrincipalResolver("ext"),
+    _, composed = compose_bearer_sources(
+        (
+            BearerTokenSlot(
+                name="jwt",
+                selector=BearerSlotSelector(issuers=frozenset({_JWT_ISSUER})),
+                verifier=jwt_verifier,  # type: ignore[arg-type]
+                resolver=_Resolver(),
+            ),
+            OpaqueTokenSlot(
+                name="google",
+                verifier=shared_opaque,
+                prefixes=("opaque.", "alt."),
+                resolver=_OpaquePrincipalResolver("ext"),
+            ),
+            OpaqueTokenSlot(
+                name="google-alt", verifier=shared_opaque, prefixes=("g2_",), resolver=_OpaquePrincipalResolver("ext2")
+            ),
+        ),
+        mechanism_name="bearer",
+        clock=lambda: _JWT_NOW,
     )
-    assert extended.security_scheme == SecurityScheme(type="http", scheme="bearer")
-    assert getattr(extended.authenticator, "has_closable_verifiers", False) is True
-    assert getattr(extended.authenticator, "opaque_prefixes", ()) == ("opaque.", "alt.")
+    assert composed.security_scheme == SecurityScheme(type="http", scheme="bearer")
+    assert getattr(composed.authenticator, "has_closable_verifiers", False) is True
+    assert getattr(composed.authenticator, "opaque_prefixes", ()) == ("opaque.", "alt.", "g2_")
 
-    extended_again = extend_composite_bearer(
-        extended,
-        OpaqueTokenSlot(name="google-alt", verifier=shared_opaque, prefixes=("g2_",)),
-        _OpaquePrincipalResolver("ext2"),
-    )
-    assert extended_again.security_scheme == SecurityScheme(type="http", scheme="bearer")
-    outcome = await extended_again.authenticator.authenticate("opaque.abc", SimpleNamespace())  # type: ignore[arg-type]
+    outcome = await composed.authenticator.authenticate("opaque.abc", SimpleNamespace())  # type: ignore[arg-type]
     assert isinstance(outcome, Authenticated)
-    assert await extended_again.resolver.resolve(outcome.claims) == Principal(id="ext:shared-user")
+    assert await composed.resolver.resolve(outcome.claims) == Principal(id="ext:shared-user")
 
-    await cast("Any", extended_again.authenticator).aclose()
+    await cast("Any", composed.authenticator).aclose()
     assert shared_opaque.closed == 1
-
-    with pytest.raises(ImproperlyConfiguredException, match="not built by CompositeBearerConfig"):
-        extend_composite_bearer(
-            cast("Any", SimpleNamespace(authenticator=object())),
-            OpaqueTokenSlot(name="x", verifier=shared_opaque),
-            _OpaquePrincipalResolver(),
-        )
-
-    with pytest.raises(ImproperlyConfiguredException, match="BearerTokenSlot or OpaqueTokenSlot"):
-        extend_composite_bearer(base_mechanism, cast("Any", object()), _Resolver())
-    with pytest.raises(ImproperlyConfiguredException, match="define resolve"):
-        extend_composite_bearer(
-            base_mechanism, OpaqueTokenSlot(name="x", verifier=shared_opaque), cast("Any", object())
-        )
 
     _, failing_mechanism = CompositeBearerConfig(
         mechanism_name="bearer", slots=(OpaqueTokenSlot(name="fail", verifier=failing_opaque),)
     ).build(opaque_resolver=_OpaquePrincipalResolver(), clock=lambda: _JWT_NOW)
     with pytest.raises(RuntimeError, match="close failed"):
         await cast("Any", failing_mechanism.authenticator).aclose()
+
+
+class _StaticJWKS:
+    def __init__(self, key: VerificationKey) -> None:
+        self.key = key
+
+    async def select_key(self, issuer: str, jwks_uri: str, kid: str, algorithm: str, *, now: datetime) -> object:
+        del issuer, jwks_uri, kid, algorithm, now
+        return self.key
+
+    async def warmup(self, *, now: datetime) -> None:
+        del now
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _JWTStaticResolver:
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+    async def resolve(self, claims: JWTClaims) -> Principal[object]:
+        return Principal(id=f"{self.label}:{claims.subject}")
+
+
+def _jwt_claims(
+    *, issuer: str = _JWT_ISSUER, subject: str | None = "jwt-user", client_id: str | None = "jwt-client"
+) -> JWTClaims:
+    return JWTClaims(
+        issuer=issuer,
+        subject=subject,
+        audiences=frozenset({_JWT_AUDIENCE}),
+        expires_at=_JWT_NOW + timedelta(minutes=10),
+        issued_at=_JWT_NOW,
+        not_before=None,
+        token_id="jti-1",  # noqa: S106
+        client_id=client_id,
+        scopes=frozenset(),
+        raw={},
+    )
+
+
+def _jwt_authenticated(
+    *, issuer: str = _JWT_ISSUER, subject: str | None = "jwt-user", client_id: str | None = "jwt-client"
+) -> Authenticated[JWTClaims]:
+    return Authenticated(
+        claims=_jwt_claims(issuer=issuer, subject=subject, client_id=client_id),
+        evidence=AuthenticationEvidence(mechanism="jwt", slot="raw", authenticated_at=_JWT_NOW),
+    )
+
+
+def _jwt_verifier_for(
+    issuer: str, audiences: frozenset[str], outcome: Authenticated[JWTClaims] | InvalidCredentials
+) -> AsyncRecordingJWTVerifier:
+    return AsyncRecordingJWTVerifier(
+        outcome, JWTValidationConfig(issuer=issuer, audiences=audiences, algorithms=frozenset({"HS256"}))
+    )
+
+
+def _opaque_claims(
+    *,
+    subject: str | None = "opaque-user",
+    client_id: str | None = "opaque-client",
+    email: str | None = "opaque@example.com",
+    bearer_slot: str | None = None,
+) -> OpaqueTokenClaims:
+    return OpaqueTokenClaims(
+        issuer="https://opaque.example",
+        subject=subject,
+        audiences=frozenset({"client-1"}),
+        client_id=client_id,
+        scopes=frozenset({"openid"}),
+        expires_at=_JWT_NOW + timedelta(minutes=15),
+        email=email,
+        bearer_slot=bearer_slot,
+    )
+
+
+@pytest.mark.parametrize(
+    ("slot_factory", "match"),
+    [
+        (
+            lambda: BearerTokenSlot(
+                name="bad-jwt-resolver",
+                selector=BearerSlotSelector(issuers=frozenset({_JWT_ISSUER})),
+                verifier=_recording_jwt_verifier(InvalidCredentials()),  # type: ignore[arg-type]
+                resolver=cast("Any", object()),
+            ),
+            "Bearer slot bad-jwt-resolver resolver must define resolve",
+        ),
+        (
+            lambda: OpaqueTokenSlot(
+                name="bad-opaque-resolver",
+                verifier=_RecordingOpaqueVerifier(InvalidCredentials()),
+                resolver=cast("Any", object()),
+            ),
+            "Opaque bearer slot bad-opaque-resolver resolver must define resolve",
+        ),
+    ],
+)
+def test_bearer_and_opaque_slots_validate_optional_resolver(slot_factory: Callable[[], object], match: str) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match=match):
+        slot_factory()
+
+
+async def test_compose_bearer_sources_routes_heterogeneous_entries_and_resolvers(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    service_private, service_public = jwt_key_material["ES256"]
+    service_config = ServiceTokenConfig(
+        name="workload-svc",
+        issuer="https://service.example",
+        audiences=frozenset({"workload-api"}),
+        allowed_algorithms=frozenset({"ES256"}),
+        jwks=_StaticJWKS(VerificationKey(key_id="svc-1", algorithm="ES256", key=service_public)),
+        jwks_uri="https://service.example/jwks",
+    )
+    slot_with_resolver = BearerTokenSlot(
+        name="custom-jwt",
+        selector=BearerSlotSelector(issuers=frozenset({"https://custom.example"})),
+        verifier=_jwt_verifier_for(
+            "https://custom.example",
+            frozenset({"api"}),
+            _jwt_authenticated(issuer="https://custom.example", subject="custom-sub"),
+        ),  # type: ignore[arg-type]
+        resolver=_JWTStaticResolver("slot-jwt"),
+    )
+    slot_default_jwt = BearerTokenSlot(
+        name="default-jwt",
+        selector=BearerSlotSelector(issuers=frozenset({"https://default.example"})),
+        verifier=_jwt_verifier_for(
+            "https://default.example",
+            frozenset({"api"}),
+            _jwt_authenticated(issuer="https://default.example", subject="default-sub", client_id=None),
+        ),  # type: ignore[arg-type]
+    )
+    bare_jwt = _jwt_verifier_for(
+        "https://bare.example",
+        frozenset({"api"}),
+        _jwt_authenticated(issuer="https://bare.example", subject="bare-sub", client_id="bare-client"),
+    )
+    tuple_jwt = _jwt_verifier_for(
+        "https://tuple.example",
+        frozenset({"api"}),
+        _jwt_authenticated(issuer="https://tuple.example", subject="tuple-sub"),
+    )
+    opaque_with_resolver = OpaqueTokenSlot(
+        name="custom-opaque",
+        verifier=_RecordingOpaqueVerifier(_opaque_authenticated("slot-op-sub")),
+        prefixes=("op1_",),
+        resolver=_OpaquePrincipalResolver("slot-op"),
+    )
+    opaque_default = OpaqueTokenSlot(
+        name="default-opaque",
+        verifier=_RecordingOpaqueVerifier(
+            Authenticated(
+                claims=_opaque_claims(subject=None, client_id="op-client", email=None),
+                evidence=AuthenticationEvidence(mechanism="opaque", slot="raw", authenticated_at=_JWT_NOW),
+            )
+        ),
+        prefixes=("op2_",),
+    )
+    bare_opaque = _RecordingOpaqueVerifier(
+        Authenticated(
+            claims=_opaque_claims(subject="bare-op-sub", client_id="bare-op-client", email="bare@example.com"),
+            evidence=AuthenticationEvidence(mechanism="opaque", slot="raw", authenticated_at=_JWT_NOW),
+        )
+    )
+
+    physical_slot, mechanism = compose_bearer_sources(
+        (
+            service_config,
+            slot_with_resolver,
+            slot_default_jwt,
+            cast("Any", bare_jwt),
+            (cast("Any", tuple_jwt), _JWTStaticResolver("tuple-jwt")),
+            opaque_with_resolver,
+            opaque_default,
+            bare_opaque,
+        ),
+        mechanism_name="unified",
+        clock=lambda: _JWT_NOW,
+        scheme_name="unified-bearer",
+    )
+
+    assert physical_slot.name == "authorization.bearer"
+    assert mechanism.scheme_name == "unified-bearer"
+    assert mechanism.security_scheme == SecurityScheme(type="http", scheme="bearer")
+
+    service_token = jwt.encode(
+        {
+            "iss": "https://service.example",
+            "sub": "svc-actor",
+            "aud": "workload-api",
+            "iat": int(_JWT_NOW.timestamp()),
+            "exp": int((_JWT_NOW + timedelta(minutes=5)).timestamp()),
+            "client_id": "svc-client",
+            "jti": "svc-jti",
+            "scope": "read",
+        },
+        service_private,
+        algorithm="ES256",
+        headers={"kid": "svc-1", "typ": "at+jwt"},
+    )
+    expected_routes = [
+        (service_token, "workload-svc", Principal(id="svc-actor", display_name="svc-client", user=None)),
+        (
+            _routing_token(issuer="https://custom.example", audiences="api"),
+            "custom-jwt",
+            Principal(id="slot-jwt:custom-sub"),
+        ),
+        (
+            _routing_token(issuer="https://default.example", audiences="api"),
+            "default-jwt",
+            Principal(id="default-sub", display_name="default-sub", user=None),
+        ),
+        (
+            _routing_token(issuer="https://bare.example", audiences="api"),
+            "jwt-1",
+            Principal(id="bare-sub", display_name="bare-client", user=None),
+        ),
+        (_routing_token(issuer="https://tuple.example", audiences="api"), "jwt-2", Principal(id="tuple-jwt:tuple-sub")),
+        ("op1_test-token-placeholder", "custom-opaque", Principal(id="slot-op:slot-op-sub")),
+        (
+            "op2_test-token-placeholder",
+            "default-opaque",
+            Principal(id="op-client", display_name="op-client", user=None),
+        ),
+        ("test-token-placeholder", "opaque-1", Principal(id="bare-op-sub", display_name="bare@example.com", user=None)),
+    ]
+    for token, expected_slot, expected_principal in expected_routes:
+        outcome = await mechanism.authenticator.authenticate(token, SimpleNamespace())  # type: ignore[arg-type]
+        assert isinstance(outcome, Authenticated)
+        assert outcome.claims.bearer_slot == expected_slot
+        assert await mechanism.resolver.resolve(outcome.claims) == expected_principal
+
+    assert await mechanism.resolver.resolve(cast("Any", _jwt_claims())) == InvalidCredentials()
+    assert await mechanism.resolver.resolve(cast("Any", _opaque_claims(bearer_slot="missing"))) == InvalidCredentials()
+
+
+async def test_compose_bearer_sources_default_resolvers_reject_missing_identity() -> None:
+    empty_jwt = _jwt_verifier_for(
+        "https://empty-jwt.example",
+        frozenset({"api"}),
+        _jwt_authenticated(issuer="https://empty-jwt.example", subject=None, client_id="c1"),
+    )
+    empty_opaque = _RecordingOpaqueVerifier(
+        Authenticated(
+            claims=_opaque_claims(subject=None, client_id=None, email=None),
+            evidence=AuthenticationEvidence(mechanism="opaque", slot="raw", authenticated_at=_JWT_NOW),
+        )
+    )
+    _, mechanism = compose_bearer_sources((cast("Any", empty_jwt), empty_opaque), clock=lambda: _JWT_NOW)
+
+    jwt_outcome = await mechanism.authenticator.authenticate(
+        _routing_token(issuer="https://empty-jwt.example", audiences="api"),
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    opaque_outcome = await mechanism.authenticator.authenticate("test-token-placeholder", SimpleNamespace())  # type: ignore[arg-type]
+
+    assert isinstance(jwt_outcome, Authenticated)
+    assert isinstance(opaque_outcome, Authenticated)
+    assert await mechanism.resolver.resolve(jwt_outcome.claims) == InvalidCredentials()
+    assert await mechanism.resolver.resolve(opaque_outcome.claims) == InvalidCredentials()
+
+
+@pytest.mark.parametrize(
+    ("sources", "match"),
+    [
+        ((object(),), "Unsupported bearer source"),
+        (
+            (SimpleNamespace(config="not-a-config", verify=lambda *_a, **_k: None),),
+            "must be async; wrap sync verifiers with normalize_opaque_verifier",
+        ),
+        (((cast("Any", _recording_jwt_verifier(InvalidCredentials())),),), "must be \\(source, resolver\\)"),
+        (((cast("Any", _recording_jwt_verifier(InvalidCredentials())), object()),), "resolver must define resolve"),
+        (
+            (
+                (_RecordingOpaqueVerifier(InvalidCredentials()), _OpaquePrincipalResolver()),
+                (_RecordingOpaqueVerifier(InvalidCredentials()), _OpaquePrincipalResolver()),
+            ),
+            "catch-all",
+        ),
+        (
+            (
+                cast("Any", _recording_jwt_verifier(InvalidCredentials())),
+                cast("Any", _recording_jwt_verifier(InvalidCredentials())),
+            ),
+            "identical selector",
+        ),
+        (
+            (
+                BearerTokenSlot(
+                    name="jwt-1",
+                    selector=BearerSlotSelector(issuers=frozenset({"https://a.example"})),
+                    verifier=_jwt_verifier_for("https://a.example", frozenset({"api"}), InvalidCredentials()),  # type: ignore[arg-type]
+                ),
+                cast("Any", _jwt_verifier_for("https://b.example", frozenset({"api"}), InvalidCredentials())),
+            ),
+            "Duplicate bearer slot: jwt-1",
+        ),
+    ],
+)
+def test_compose_bearer_sources_rejects_invalid_or_ambiguous_inputs(sources: tuple[object, ...], match: str) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match=match):
+        compose_bearer_sources(cast("Any", sources), clock=lambda: _JWT_NOW)
+
+
+def test_compose_bearer_sources_jwt_only_scheme_and_clock_validation() -> None:
+    verifier = _jwt_verifier_for(_JWT_ISSUER, frozenset({_JWT_AUDIENCE}), InvalidCredentials())
+    _, mechanism = compose_bearer_sources((cast("Any", verifier),))
+    assert mechanism.security_scheme == SecurityScheme(type="http", scheme="bearer", bearer_format="JWT")
+    with pytest.raises(ImproperlyConfiguredException, match="clock must be callable"):
+        compose_bearer_sources((cast("Any", verifier),), clock=cast("Any", None))

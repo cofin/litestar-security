@@ -101,7 +101,7 @@ class CachedJWKSProvider:
 
     __slots__ = ("_cache", "_closed", "_entries", "_fetcher", "_fetcher_closed", "_fetcher_owned", "_metrics", "policy")
 
-    def __init__(  # noqa: PLR0913 - provider assembly keeps ownership, workers, policy, and metrics explicit
+    def __init__(
         self,
         entries: Sequence[JWKSSource],
         fetcher: AsyncJWKSFetcher | SyncJWKSFetcher,
@@ -116,9 +116,7 @@ class CachedJWKSProvider:
         states: dict[_EntryKey, _EntryState] = {}
         for entry in entries:
             entry_value: object = entry
-            if not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-                entry_value, JWKSSource
-            ):
+            if not isinstance(entry_value, JWKSSource):
                 raise_config("JWKS provider entries must be JWKSSource values")
             key = (entry_value.issuer, entry_value.jwks_uri)
             if key in states:
@@ -127,15 +125,13 @@ class CachedJWKSProvider:
         if not states:
             raise_config("JWKS provider requires at least one configured entry")
         workers = WorkerLimits() if worker_limits is None else worker_limits
-        if not isinstance(workers, WorkerLimits):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+        if not isinstance(workers, WorkerLimits):
             raise_config("JWKS provider worker limits must be WorkerLimits")
         metric_sink = validate_metrics(metrics, message="JWKS metrics must implement SecurityMetrics")
-        if not isinstance(fetcher_owned, bool):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+        if not isinstance(fetcher_owned, bool):
             raise_config("JWKS fetcher ownership must be boolean")
         snapshots = InMemoryJWKSCache() if cache is None else cache
-        if not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            snapshots, JWKSCache
-        ):
+        if not isinstance(snapshots, JWKSCache):
             raise_config("JWKS cache must implement JWKSCache")
         normalized_fetcher = normalize_fetcher(
             fetcher, limiter=workers.network_limiter, timeout=workers.timeout, metrics=metric_sink
@@ -413,7 +409,7 @@ class CachedJWKSProvider:
                 )
             else:
                 return _UNAVAILABLE
-        except Exception:  # noqa: BLE001 - custom fetcher and parser failures are one sanitized operational outcome
+        except Exception:  # noqa: BLE001
             return _UNAVAILABLE
         return snapshot
 

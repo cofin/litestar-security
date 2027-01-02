@@ -24,11 +24,9 @@ secret-management boundary explicitly:
    from litestar.types import ControllerRouterHandler
 
    from litestar_security import Principal, SecurityConfig, SecurityPlugin
-   from litestar_security.config import SecurityMetrics, WorkerLimits
    from litestar_security.providers import (
        BearerSlotSelector,
        BearerTokenSlot,
-       CompositeBearerConfig,
        JWTClaims,
        JWTValidationConfig,
        LocalJWKSConfig,
@@ -36,6 +34,7 @@ secret-management boundary explicitly:
        SigningKey,
        build_access_token_claims,
    )
+   from litestar_security.workers import SecurityMetrics, WorkerLimits
 
 
    @dataclass(frozen=True, slots=True)
@@ -71,23 +70,17 @@ secret-management boundary explicitly:
            algorithms=frozenset({"EdDSA"}),
        )
        verifier = ring.build_verifier(validation)
-       slot, mechanism = CompositeBearerConfig(
-           mechanism_name="bearer",
-           slots=(
-               BearerTokenSlot(
+       plugin = SecurityPlugin(
+           SecurityConfig[User](
+               bearer=BearerTokenSlot(
                    name="local",
                    selector=BearerSlotSelector(
                        issuers=frozenset({ring.issuer}),
                        audiences=validation.audiences,
                    ),
                    verifier=verifier,
+                   resolver=UserResolver(),
                ),
-           ),
-       ).build(UserResolver())
-       plugin = SecurityPlugin(
-           SecurityConfig[User](
-               slots=(slot,),
-               mechanisms=(mechanism,),
                local_jwks=LocalJWKSConfig(ring.verification_key_set),
            )
        )
@@ -115,7 +108,9 @@ secret-management boundary explicitly:
 ``SigningKey`` validates the private key and derives its public JWK during
 configuration. ``LocalJWKSConfig`` publishes only asymmetric public material at
 ``/auth/.well-known/jwks.json`` with a stable ETag and native Litestar OpenAPI
-metadata.
+metadata. Passing ``bearer=`` to ``SecurityConfig`` composes the bearer
+source automatically under ``authorization.bearer`` (mechanism name
+``"bearer"``).
 
 Rotation is an explicit configuration replacement. Make the new key active and
 retain old public keys as ``VerificationKey`` instances for at least the
@@ -209,7 +204,6 @@ Normalize custom objects once while assembling the application:
 
 .. code-block:: python
 
-   from litestar_security.config import SecurityMetrics, WorkerLimits
    from litestar_security.providers import (
        JWTVerifier,
        SyncJWTVerifier,
@@ -218,6 +212,7 @@ Normalize custom objects once while assembling the application:
        normalize_signer,
        normalize_verifier,
    )
+   from litestar_security.workers import SecurityMetrics, WorkerLimits
 
 
    def normalize_kms(
@@ -279,11 +274,33 @@ issuer's exact origin, so it changes the path the client requests and never the
 host it reaches.
 
 The client disables redirects and proxy-environment trust, validates public
-network addresses, requires exact metadata issuer equality, and permits a JWKS
-URI on the issuer origin only. Add an exact origin to
-``allowed_jwks_origins`` only when the provider deliberately hosts JWKS
-elsewhere. ``allow_private_hosts=True`` is appropriate only inside a controlled
-network, such as an isolated Keycloak development environment.
+network addresses, pins the resolved IP with ``Host`` and ``sni_hostname``,
+enforces ``verify=True`` and explicit connection ``Limits``, requires exact
+metadata issuer equality, and permits a JWKS URI on the issuer origin only.
+Add an exact origin to ``allowed_jwks_origins`` only when the provider
+deliberately hosts JWKS elsewhere. ``allow_private_hosts=True`` is appropriate
+only inside a controlled network, such as an isolated Keycloak development
+environment.
+
+Outbound HTTP transport options
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Install ``litestar-security[httpx]`` (default) or
+``litestar-security[httpx2]`` (opt-in ``http_backend="httpx2"``). Availability
+flags ``HTTPX_INSTALLED`` and ``HTTPX2_INSTALLED`` live in
+:mod:`litestar_security.typing`.
+
+Set ``SecurityConfig(http_client=...)`` to propagate a shared
+:class:`~litestar_security.providers.HTTPTransport` into owned JWKS fetchers,
+OIDC providers, and bearer verifiers that do not already declare an explicit
+``transport=`` or ``http_backend=``.
+
+:class:`~litestar_security.providers.jwks.HttpxJWKSFetcher`,
+:class:`~litestar_security.providers.oidc.OIDCDiscoveryClient`, and all five
+OIDC provider factories (``discover_oidc_provider``,
+``discover_google_oidc_provider``, ``oidc_provider``, ``google_oidc_provider``,
+and ``keycloak_oidc_provider``) forward ``transport=``, ``resolver=``, and
+``http_backend=`` to the shared pinned client.
 
 JWKS cache lifecycle
 --------------------
@@ -296,9 +313,13 @@ Configure each trusted ``(issuer, jwks_uri)`` pair explicitly:
    from litestar import Litestar
 
    from litestar_security import SecurityConfig, SecurityPlugin
-   from litestar_security.config import SecurityMetrics, WorkerLimits
-   from litestar_security.providers import CachedJWKSProvider, HttpxJWKSFetcher
-   from litestar_security.providers import JWKSSource, JWKSCachePolicy
+   from litestar_security.providers import (
+       CachedJWKSProvider,
+       HttpxJWKSFetcher,
+       JWKSCachePolicy,
+       JWKSSource,
+   )
+   from litestar_security.workers import SecurityMetrics, WorkerLimits
 
 
    def create_remote_app(workers: WorkerLimits, metrics: SecurityMetrics) -> Litestar:
@@ -337,11 +358,13 @@ closing it.
 ``AsyncJWKSFetcher`` and ``SyncJWKSFetcher`` remain the extension points when
 an application needs a custom transport.
 
-``HttpxJWKSFetcher`` requires ``https://`` by default, even when
-``allow_private_hosts=True``. For local reverse-proxy development or
-integration tests, pass ``allow_loopback_http=True`` to permit plain HTTP
-strictly for ``127.0.0.1``, ``[::1]``, and ``localhost`` (resolving
-``localhost`` to loopback addresses unless ``allow_private_hosts=True``).
+``HttpxJWKSFetcher`` requires ``https://`` by default, enforces
+``verify=True`` and explicit ``Limits`` (``maximum_connections``), pins DNS
+resolution with ``Host`` and ``sni_hostname``, and fails closed if called after
+``aclose()``. For local reverse-proxy development or integration tests, pass
+``allow_loopback_http=True`` to permit plain HTTP strictly for ``127.0.0.1``,
+``[::1]``, and ``localhost`` (resolving ``localhost`` to loopback addresses
+unless ``allow_private_hosts=True``).
 
 Sharing one cache
 ~~~~~~~~~~~~~~~~~
@@ -367,7 +390,7 @@ allowed, and ``coordinator`` returns the same ``JWKSCacheCoordinator`` for every
 request for an exact issuer and URI pair. That last invariant shares cold,
 expired, and unknown-key single-flight state as well as bounded generation-scoped
 negative entries. Returning ``None`` still lets an implementation bound or evict
-snapshots freely — the provider treats a miss exactly like an expired entry and
+snapshots freely: the provider treats a miss exactly like an expired entry and
 refetches. Snapshot methods are synchronous because a fresh key selection runs
 on the token-verification path and must not await.
 
@@ -399,9 +422,9 @@ signature verification within bounded ``WorkerLimits``:
 
 .. code-block:: python
 
-   from litestar_security.config import WorkerLimits
    from litestar_security.providers.jwks import JWKSJWTVerifier
    from litestar_security.providers.jwt import JWTValidationConfig
+   from litestar_security.workers import WorkerLimits
 
 
    validation = JWTValidationConfig(
@@ -446,7 +469,6 @@ both the verifier profile and the bearer selector that routes to it:
    from litestar_security.providers.jwt import (
        BearerSlotSelector,
        BearerTokenSlot,
-       CompositeBearerConfig,
        JWTValidationConfig,
    )
 
@@ -464,21 +486,19 @@ both the verifier profile and the bearer selector that routes to it:
        algorithms=frozenset({"RS256"}),
        allow_missing_token_type=True,
    )
-   slot, mechanism = CompositeBearerConfig(
-       mechanism_name="workos",
-       slots=(
-           BearerTokenSlot(
-               name="workos",
-               selector=BearerSlotSelector(
-                   issuers=frozenset({ISSUER}),
-                   audiences=validation.audiences,
-                   allow_missing_token_type=True,
-               ),
-               verifier=JWKSJWTVerifier(config=validation, jwks=jwks_provider, jwks_uri=JWKS_URI),
+   security = SecurityConfig(
+       bearer=BearerTokenSlot(
+           name="workos",
+           selector=BearerSlotSelector(
+               issuers=frozenset({ISSUER}),
+               audiences=validation.audiences,
+               allow_missing_token_type=True,
            ),
+           verifier=JWKSJWTVerifier(config=validation, jwks=jwks_provider, jwks_uri=JWKS_URI),
+           resolver=UserResolver(),
        ),
-   ).build(UserResolver())
-   security = SecurityConfig(slots=(slot,), mechanisms=(mechanism,), jwks_providers=(jwks_provider,))
+       jwks_providers=(jwks_provider,),
+   )
 
 The opt-in only covers an absent header:
 
@@ -505,9 +525,9 @@ principal.
 
 To combine signed JWT ``BearerTokenSlot`` entries with opaque OAuth 2.0 access
 tokens (such as Google ``tokeninfo`` or :rfc:`7662` introspection) in the same
-``CompositeBearerConfig``, add one or more ``OpaqueTokenSlot`` entries. See
-:doc:`providers` for opaque verifier configuration, prefix routing, and
-bounded caching.
+``SecurityConfig(bearer=(...))`` tuple, add one or more ``OpaqueTokenSlot``
+entries. See :doc:`providers` for opaque verifier configuration, prefix
+routing, and bounded caching.
 
 Stale keys fail closed by default
 ---------------------------------
@@ -541,7 +561,7 @@ normalizers, and remote JWKS providers that should share a capacity budget:
 
 .. code-block:: python
 
-   from litestar_security.config import WorkerLimits
+   from litestar_security.workers import WorkerLimits
 
    security_workers = WorkerLimits(
        network_tokens=8,
@@ -549,9 +569,10 @@ normalizers, and remote JWKS providers that should share a capacity budget:
        timeout=10.0,
    )
 
-Network and crypto operations use separate capacity limiters. The timeout for a
-sync operation includes both limiter queueing and execution. No executor is
-created per request or provider.
+Network and crypto operations use separate ``WorkerLimiter`` instances backed
+by native ``asyncio`` semaphores. The timeout for a sync operation includes
+both limiter queueing and execution. No executor is created per request or
+provider.
 
 ``SecurityMetrics`` is a synchronous, vendor-neutral protocol. Implement
 ``increment(name, *, attributes)`` and

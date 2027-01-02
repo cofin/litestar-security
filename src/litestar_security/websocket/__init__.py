@@ -12,12 +12,10 @@ from litestar_security.websocket._bindings import (
 )
 from litestar_security.websocket._config import WebSocketCloseCodes, WebSocketSecurityConfig
 from litestar_security.websocket._connect_tokens import (
-    InMemoryWebSocketConnectTokenStore,
     IssuedWebSocketConnectToken,
     WebSocketConnectAuthorization,
     WebSocketConnectTokenIssuer,
     WebSocketConnectTokenService,
-    WebSocketConnectTokenStore,
     issue_websocket_connect_token,
 )
 from litestar_security.websocket._connect_tokens import (
@@ -31,14 +29,12 @@ from litestar_security.websocket._lifecycle import websocket_policy_fingerprint
 
 __all__ = (
     "AuthorizationSnapshotRefresher",
-    "InMemoryWebSocketConnectTokenStore",
     "IssuedWebSocketConnectToken",
     "WebSocketBinding",
     "WebSocketCloseCodes",
     "WebSocketConnectAuthorization",
     "WebSocketConnectTokenIssuer",
     "WebSocketConnectTokenService",
-    "WebSocketConnectTokenStore",
     "WebSocketHandshake",
     "WebSocketRevocationSource",
     "WebSocketSecurityConfig",

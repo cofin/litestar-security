@@ -1,5 +1,6 @@
 """Integration tests for Litestar security middleware and dependency injection."""
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -34,46 +35,28 @@ from litestar.types import ASGIApp, Message, Receive, Scope, Send
 
 from litestar_security import MFAConfig, SecurityConfig, SecurityPlugin, authentication
 from litestar_security._compat import HAS_OWNERSHIP_LAYERS, HAS_TYPE_DEPENDENCY, options_handler_creator
+from litestar_security._internal import scope_state
 from litestar_security.accounts import (
     CreateRefreshFamilyCommand,
-    CreateSessionCommand,
+    CredentialState,
     LocalAccountState,
     LocalAuth,
     LocalAuthSecrets,
-    LoginMethod,
     NotificationCommand,
-    PasswordChangeOutcome,
-    PasswordChangeStatus,
-    PasswordCredentialState,
     PasswordPolicy,
-    PasswordResetOutcome,
-    PasswordResetStatus,
     PasswordVerificationOutcome,
     PasswordVerificationStatus,
     ProtectedSecret,
     PurposeTokenCodec,
     RecoveryCodeGrant,
     RecoveryCodePepper,
-    RefreshFamilyContext,
     RefreshReceiptKey,
     RefreshReceiptSealer,
-    RefreshRotationOutcome,
-    RefreshRotationStatus,
     RefreshTokenCodec,
-    RefreshTokenProof,
-    RegistrationOutcome,
     RegistrationPolicy,
-    RegistrationStatus,
-    RevokeLoginMethodOutcome,
-    RevokeLoginMethodStatus,
-    RotateRefreshCommand,
     SecurityEvent,
     SessionBindingConfig,
-    TokenIssue,
-    TokenPurpose,
     UserAuthSession,
-    VerificationOutcome,
-    VerificationStatus,
 )
 from litestar_security.authentication import (
     Authenticated,
@@ -101,8 +84,14 @@ from litestar_security.context import (
     SecurityContext,
     SessionPersistenceUnavailableError,
 )
-from litestar_security.guards import requires_scope
-from litestar_security.headers import SecurityHeadersConfig
+from litestar_security.guards import (
+    AuthorizationDecision,
+    AuthorizationPredicate,
+    requires_authenticated,
+    requires_role,
+    requires_scope,
+)
+from litestar_security.headers import ROUTE_HEADERS_SCOPE_KEY, SecurityHeadersConfig
 from litestar_security.plugin import CurrentUser
 from litestar_security.providers.jwt import (
     BearerSlotSelector,
@@ -115,9 +104,14 @@ from litestar_security.providers.jwt import (
     PyJWTVerifier,
     SigningKey,
 )
-from litestar_security.testing import InMemoryMFALoginChallengeStore, InMemoryMFAStore
+from litestar_security.testing import (
+    InMemoryAccountStore,
+    InMemoryCredentialStore,
+    InMemoryRefreshStore,
+    InMemorySecurityBackend,
+    InMemorySessionStore,
+)
 from litestar_security.websocket import (
-    InMemoryWebSocketConnectTokenStore,
     WebSocketConnectAuthorization,
     WebSocketConnectTokenIssuer,
     WebSocketConnectTokenService,
@@ -696,8 +690,52 @@ def test_composite_bearer_runs_through_the_complete_litestar_runtime() -> None:
     assert unavailable.status_code == HTTP_503_SERVICE_UNAVAILABLE
 
 
-def _native_local_accounts() -> tuple[SimpleNamespace, LocalAccountState[object]]:  # noqa: C901
-    account = LocalAccountState(
+class _ControllableAccountStore(InMemoryAccountStore):
+    """In-memory account store with toggleable lookup and epoch failures."""
+
+    __slots__ = ("account_id", "state")
+
+    def __init__(self, *, account_id: str, state: SimpleNamespace, clock: Callable[[], datetime]) -> None:
+        super().__init__(clock=clock)
+        self.account_id = account_id
+        self.state = state
+
+    async def get_by_id(self, account_id: str) -> LocalAccountState[object] | None:
+        if self.state.fail_lookup:
+            raise OSError
+        account = await super().get_by_id(account_id)
+        if account is None:
+            return None
+        return replace(account, security_epoch=cast("int", self.state.epoch))
+
+    async def current_epoch(self, account_id: str) -> int | None:
+        if self.state.fail_epoch:
+            raise OSError
+        return cast("int", self.state.epoch) if account_id == self.account_id else None
+
+
+class _CountingSessionStore(InMemorySessionStore):
+    """In-memory session store recording active session touches."""
+
+    __slots__ = ("state",)
+
+    def __init__(
+        self, *, state: SimpleNamespace, clock: Callable[[], datetime], accounts: InMemoryAccountStore
+    ) -> None:
+        super().__init__(clock=clock, accounts=accounts)
+        self.state = state
+
+    async def touch(self, session_id: str, *, now: datetime) -> UserAuthSession | None:
+        touched = await super().touch(session_id, now=now)
+        if touched is not None:
+            self.state.touches += 1
+        return touched
+
+
+def _native_local_accounts() -> tuple[SimpleNamespace, LocalAccountState[object]]:
+    state = SimpleNamespace(epoch=1, fail_epoch=False, fail_lookup=False, touches=0)
+    account_store = _ControllableAccountStore(account_id="account-1", state=state, clock=lambda: _NOW)
+    account = account_store.seed_account(
         account_id="account-1",
         normalized_identifier="user@example.com",
         display_name="User",
@@ -706,120 +744,17 @@ def _native_local_accounts() -> tuple[SimpleNamespace, LocalAccountState[object]
         security_epoch=1,
         user=object(),
     )
-    records: dict[str, UserAuthSession] = {}
-    state = SimpleNamespace(epoch=1, fail_epoch=False, fail_lookup=False, touches=0)
-
-    async def create(command: CreateSessionCommand, **_kwargs: object) -> UserAuthSession:
-        record = UserAuthSession(
-            session_id=command.session_id,
-            binding_id=command.binding_id,
-            binding_digest=command.binding_digest,
-            account_id=command.account_id,
-            security_epoch=command.security_epoch,
-            created_at=command.created_at,
-            authenticated_at=command.authenticated_at,
-            last_seen_at=command.created_at,
-            expires_at=command.expires_at,
-            display_metadata=command.display_metadata,
-        )
-        records[record.session_id] = record
-        return record
-
-    async def get_session(session_id: str) -> UserAuthSession | None:
-        return records.get(session_id)
-
-    async def get_account(account_id: str) -> LocalAccountState[object] | None:
-        if state.fail_lookup:
-            raise OSError
-        return account if account_id == account.account_id else None
-
-    async def current_epoch(account_id: str) -> int | None:
-        if state.fail_epoch:
-            raise OSError
-        return cast("int", state.epoch) if account_id == account.account_id else None
-
-    async def list_for_account(account_id: str) -> list[UserAuthSession]:
-        return [record for record in records.values() if record.account_id == account_id]
-
-    async def touch(session_id: str, **kwargs: object) -> UserAuthSession | None:
-        record = records.get(session_id)
-        if record is None:
-            return None
-        state.touches += 1
-        touched = UserAuthSession(
-            session_id=record.session_id,
-            binding_id=record.binding_id,
-            binding_digest=record.binding_digest,
-            account_id=record.account_id,
-            security_epoch=record.security_epoch,
-            created_at=record.created_at,
-            authenticated_at=record.authenticated_at,
-            last_seen_at=cast("datetime", kwargs["now"]),
-            expires_at=record.expires_at,
-            display_metadata=record.display_metadata,
-        )
-        records[session_id] = touched
-        return touched
-
-    async def revoke_session_for_account(account_id: str, session_id: str, **_kwargs: object) -> bool:
-        record = records.get(session_id)
-        if record is None or record.account_id != account_id:
-            return False
-        del records[session_id]
-        return True
-
-    async def revoke_sessions_for_account(account_id: str, **_kwargs: object) -> int:
-        matches = tuple(key for key, record in records.items() if record.account_id == account_id)
-        for key in matches:
-            del records[key]
-        return len(matches)
-
-    async def revoke_other_sessions(account_id: str, session_id: str, **_kwargs: object) -> int:
-        matches = tuple(key for key, record in records.items() if record.account_id == account_id and key != session_id)
-        for key in matches:
-            del records[key]
-        return len(matches)
-
-    async def rebind(prior_session_id: str, command: CreateSessionCommand, **kwargs: object) -> UserAuthSession | None:
-        if prior_session_id not in records:
-            return None
-        del records[prior_session_id]
-        return await create(command, **kwargs)
-
-    async def unused(*_args: object, **_kwargs: object) -> None:
-        return None
-
+    session_store = _CountingSessionStore(state=state, clock=lambda: _NOW, accounts=account_store)
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
     return (
         SimpleNamespace(
-            compare_and_replace_password=unused,
-            consume_and_reset=unused,
-            consume_and_verify=unused,
-            create=create,
-            create_family=unused,
-            current_epoch=current_epoch,
-            find_for_login=unused,
-            get=get_session,
-            get_by_id=get_account,
-            get_password_state=unused,
-            issue=unused,
-            issue_absent=unused,
-            list_for_account=list_for_account,
-            list_methods=unused,
-            prepare_rotation=unused,
-            rebind=rebind,
-            register_login_method=unused,
-            replace_password_and_bump_epoch=unused,
-            revoke_family=unused,
-            revoke_for_account=unused,
-            revoke_token=unused,
-            revoke_token_for_account=unused,
-            revoke_login_method=unused,
-            revoke_other_sessions=revoke_other_sessions,
-            revoke_session_for_account=revoke_session_for_account,
-            revoke_sessions_for_account=revoke_sessions_for_account,
+            accounts=account_store,
+            credentials=backend.credentials,
+            sessions=session_store,
+            refresh_tokens=backend.refresh_tokens,
+            invitations=backend.invitations,
+            store=backend.store,
             state=state,
-            touch=touch,
-            rotate=unused,
         ),
         account,
     )
@@ -852,297 +787,77 @@ class _RouteMFASecretProtector:
         return protected.ciphertext.removeprefix(associated_data)
 
 
-class _RouteMFAStore(InMemoryMFAStore):
-    """Add the login-method port to the reusable in-memory MFA store for route setup."""
+class _TrackingRefreshStore(InMemoryRefreshStore):
+    """In-memory refresh store exposing public created and revoked counters."""
 
-    __slots__ = ()
+    __slots__ = ("created_count", "revoked_count")
 
-    async def list_methods(self, _account_id: str) -> tuple[LoginMethod, ...]:
-        return tuple(self.login_methods.values())
+    def __init__(self, *, accounts: InMemoryAccountStore) -> None:
+        super().__init__(accounts=accounts)
+        self.created_count = 0
+        self.revoked_count = 0
 
-    async def register_login_method(self, _account_id: str, method: LoginMethod, *, event: SecurityEvent) -> None:
-        self.login_methods[method.method_id] = method
-        self.events.append(event)
+    async def create_family(self, command: CreateRefreshFamilyCommand, *, event: SecurityEvent) -> bool:
+        created = await super().create_family(command, event=event)
+        if created:
+            self.created_count += 1
+        return created
 
-    async def revoke_login_method(
-        self, _account_id: str, _method_id: str, *, require_remaining: bool = True, event: SecurityEvent
-    ) -> RevokeLoginMethodOutcome:
-        del require_remaining, event
-        return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.NOT_FOUND)
+    async def revoke_family(self, family_id: str, *, event: SecurityEvent) -> bool:
+        revoked = await super().revoke_family(family_id, event=event)
+        if revoked:
+            self.revoked_count += 1
+        return revoked
 
-
-@dataclass(slots=True)
-class _RouteRefreshState:
-    token_id: str
-    token_digest: bytes
-    account_id: str
-    family_id: str
-    security_epoch: int
-    token_expires_at: datetime
-    family_expires_at: datetime
-    scopes: frozenset[str]
-    revoked: bool = False
-
-
-@dataclass(slots=True)
-class _GeneratedRouteAccounts:
-    account: LocalAccountState[object] | None = None
-    password_hash: str | None = None
-    sessions: dict[str, UserAuthSession] = field(default_factory=dict)
-    purpose_tokens: dict[str, TokenIssue] = field(default_factory=dict)
-    refresh_tokens: dict[str, _RouteRefreshState] = field(default_factory=dict)
-    methods: dict[str, LoginMethod] = field(default_factory=dict)
-    verification_token: str | None = None
-    recovery_token: str | None = None
-    absent_probes: int = 0
-
-    async def list_methods(self, _account_id: str) -> tuple[LoginMethod, ...]:
-        return tuple(self.methods.values())
-
-    async def find_for_login(self, normalized_identifier: str) -> LocalAccountState[object] | None:
-        if self.account is None or self.account.normalized_identifier != normalized_identifier:
-            return None
-        return self.account
-
-    async def get_by_id(self, account_id: str) -> LocalAccountState[object] | None:
-        return self.account if self.account is not None and self.account.account_id == account_id else None
-
-    async def current_epoch(self, account_id: str) -> int | None:
-        account = await self.get_by_id(account_id)
-        return account.security_epoch if account is not None else None
-
-    async def get_password_state(self, account_id: str) -> PasswordCredentialState | None:
-        account = await self.get_by_id(account_id)
-        if account is None or self.password_hash is None:
-            return None
-        return PasswordCredentialState(
-            password_hash=self.password_hash,
-            security_epoch=account.security_epoch,
-            active=account.active,
-            verified=account.verified,
-        )
-
-    async def compare_and_replace_password(
-        self, account_id: str, expected_hash: str, password_hash: str, **_kwargs: object
-    ) -> bool:
-        if await self.get_by_id(account_id) is None or self.password_hash != expected_hash:
-            return False
-        self.password_hash = password_hash
-        return True
-
-    async def replace_password_and_bump_epoch(
-        self, account_id: str, password_hash: str, *, expected_epoch: int, **_kwargs: object
-    ) -> PasswordChangeOutcome:
-        account = await self.get_by_id(account_id)
-        if account is None or account.security_epoch != expected_epoch:
-            return PasswordChangeOutcome(PasswordChangeStatus.CONFLICT)
-        self.password_hash = password_hash
-        self.account = replace(account, security_epoch=expected_epoch + 1)
-        return PasswordChangeOutcome(PasswordChangeStatus.CHANGED, expected_epoch + 1)
-
-    async def register(
-        self, command: object, password_hash: str, *, verification: object | None, **_kwargs: object
-    ) -> RegistrationOutcome[object]:
-        if self.account is not None:
-            return RegistrationOutcome(RegistrationStatus.DUPLICATE)
-        self.account = LocalAccountState(
-            account_id="account-1",
-            normalized_identifier=cast("Any", command).normalized_identifier,
-            display_name=cast("Any", command).display_name,
-            active=True,
-            verified=verification is None,
-            security_epoch=1,
-            user=object(),
-        )
-        self.password_hash = password_hash
-        if verification is not None:
-            issue, notification = cast("Any", verification).bind(self.account.account_id)
-            await self.issue(issue, notification)
-        return RegistrationOutcome(RegistrationStatus.CREATED, self.account)
-
-    async def issue(self, issue: TokenIssue, notification: NotificationCommand, **_kwargs: object) -> None:
-        self.purpose_tokens[issue.token_id] = issue
-        if issue.purpose is TokenPurpose.VERIFICATION:
-            self.verification_token = notification.token
-        elif issue.purpose is TokenPurpose.RECOVERY:
-            self.recovery_token = notification.token
-
-    async def issue_absent(self) -> None:
-        self.absent_probes += 1
-
-    async def consume_and_verify(self, token_id: str, digest: bytes, **_kwargs: object) -> VerificationOutcome:
-        issue = self.purpose_tokens.pop(token_id, None)
-        if issue is None or issue.digest != digest or self.account is None:
-            return VerificationOutcome(VerificationStatus.INVALID)
-        self.account = replace(self.account, verified=True)
-        return VerificationOutcome(VerificationStatus.CONSUMED, self.account.account_id, self.account.security_epoch)
-
-    async def consume_and_reset(
-        self, token_id: str, digest: bytes, new_password_hash: str, **_kwargs: object
-    ) -> PasswordResetOutcome:
-        issue = self.purpose_tokens.pop(token_id, None)
-        if issue is None or issue.digest != digest or self.account is None:
-            return PasswordResetOutcome(PasswordResetStatus.INVALID)
-        self.password_hash = new_password_hash
-        self.account = replace(self.account, security_epoch=self.account.security_epoch + 1)
-        return PasswordResetOutcome(PasswordResetStatus.RESET, self.account.account_id, self.account.security_epoch)
-
-    async def register_login_method(self, *_args: object, **_kwargs: object) -> None:
-        return None
-
-    async def revoke_login_method(self, *_args: object, **_kwargs: object) -> object:
-        return object()
-
-    async def create(self, command: CreateSessionCommand, **_kwargs: object) -> UserAuthSession:
-        record = UserAuthSession(
-            session_id=command.session_id,
-            binding_id=command.binding_id,
-            binding_digest=command.binding_digest,
-            account_id=command.account_id,
-            security_epoch=command.security_epoch,
-            created_at=command.created_at,
-            authenticated_at=command.authenticated_at,
-            last_seen_at=command.created_at,
-            expires_at=command.expires_at,
-            display_metadata=command.display_metadata,
-        )
-        self.sessions[record.session_id] = record
-        return record
-
-    async def get(self, session_id: str) -> UserAuthSession | None:
-        return self.sessions.get(session_id)
-
-    async def rebind(self, session_id: str, command: CreateSessionCommand, **_kwargs: object) -> UserAuthSession | None:
-        if session_id not in self.sessions:
-            return None
-        self.sessions.pop(session_id, None)
-        return await self.create(command)
-
-    async def touch(self, session_id: str, last_seen_at: datetime, **_kwargs: object) -> UserAuthSession | None:
-        session = self.sessions.get(session_id)
-        if session is None:
-            return None
-        session.last_seen_at = last_seen_at
-        return session
-
-    async def revoke(self, session_id: str, **_kwargs: object) -> bool:
-        return self.sessions.pop(session_id, None) is not None
-
-    async def list_for_account(self, account_id: str, **_kwargs: object) -> tuple[UserAuthSession, ...]:
-        return tuple(session for session in self.sessions.values() if session.account_id == account_id)
-
-    async def revoke_session_for_account(self, account_id: str, session_id: str, **_kwargs: object) -> bool:
-        record = self.sessions.get(session_id)
-        if record is None or record.account_id != account_id:
-            return False
-        del self.sessions[session_id]
-        return True
-
-    async def revoke_sessions_for_account(self, account_id: str, **_kwargs: object) -> int:
-        matches = tuple(key for key, record in self.sessions.items() if record.account_id == account_id)
-        for key in matches:
-            del self.sessions[key]
-        return len(matches)
-
-    async def revoke_other_sessions(self, account_id: str, session_id: str, **_kwargs: object) -> int:
-        matches = tuple(
-            key for key, record in self.sessions.items() if record.account_id == account_id and key != session_id
-        )
-        for key in matches:
-            del self.sessions[key]
-        return len(matches)
-
-    async def create_family(self, command: CreateRefreshFamilyCommand, **_kwargs: object) -> bool:
-        self.refresh_tokens[command.token_id] = _RouteRefreshState(
-            token_id=command.token_id,
-            token_digest=command.token_digest,
-            account_id=command.account_id,
-            family_id=command.family_id,
-            security_epoch=command.security_epoch,
-            token_expires_at=command.token_expires_at,
-            family_expires_at=command.family_expires_at,
-            scopes=command.scopes,
-        )
-        return True
-
-    async def prepare_rotation(
-        self, proof: RefreshTokenProof, _idempotency_digest: bytes | None, **_kwargs: object
-    ) -> RefreshFamilyContext:
-        state = self.refresh_tokens[proof.token_id]
-        assert state.token_digest == proof.digest
-        assert not state.revoked
-        return RefreshFamilyContext(
-            account_id=state.account_id,
-            family_id=state.family_id,
-            security_epoch=state.security_epoch,
-            token_expires_at=state.token_expires_at,
-            family_expires_at=state.family_expires_at,
-            scopes=state.scopes,
-        )
-
-    async def rotate(self, command: RotateRefreshCommand, **_kwargs: object) -> RefreshRotationOutcome:
-        current = self.refresh_tokens.pop(command.token_id)
-        assert current.token_digest == command.token_digest
-        assert not current.revoked
-        self.refresh_tokens[command.successor_id] = _RouteRefreshState(
-            token_id=command.successor_id,
-            token_digest=command.successor_digest,
-            account_id=command.account_id,
-            family_id=command.family_id,
-            security_epoch=command.security_epoch,
-            token_expires_at=command.successor_expires_at,
-            family_expires_at=command.family_expires_at,
-            scopes=command.scopes,
-        )
-        return RefreshRotationOutcome(RefreshRotationStatus.ROTATED, command.sealed_receipt)
-
-    async def revoke_family(self, family_id: str, **_kwargs: object) -> bool:
-        matches = [state for state in self.refresh_tokens.values() if state.family_id == family_id]
-        for state in matches:
-            state.revoked = True
-        return bool(matches)
-
-    async def revoke_token(self, token_id: str, token_digest: bytes, **_kwargs: object) -> bool:
-        state = self.refresh_tokens.get(token_id)
-        if state is None or state.token_digest != token_digest:
-            return False
-        state.revoked = True
-        return True
+    async def revoke_token(self, token_id: str, token_digest: bytes, *, event: SecurityEvent) -> bool:
+        revoked = await super().revoke_token(token_id, token_digest, event=event)
+        if revoked:
+            self.revoked_count += 1
+        return revoked
 
     async def revoke_token_for_account(
-        self, account_id: str, token_id: str, token_digest: bytes, **_kwargs: object
+        self, account_id: str, token_id: str, token_digest: bytes, *, event: SecurityEvent
     ) -> bool:
-        state = self.refresh_tokens.get(token_id)
-        if state is None or state.account_id != account_id or state.token_digest != token_digest:
-            return False
-        state.revoked = True
-        return True
+        revoked = await super().revoke_token_for_account(account_id, token_id, token_digest, event=event)
+        if revoked:
+            self.revoked_count += 1
+        return revoked
 
-    async def revoke_for_account(self, account_id: str, **_kwargs: object) -> int:
-        matches = [state for state in self.refresh_tokens.values() if state.account_id == account_id]
-        for state in matches:
-            state.revoked = True
-        return len(matches)
+    async def revoke_for_account(self, account_id: str, *, event: SecurityEvent) -> int:
+        revoked = await super().revoke_for_account(account_id, event=event)
+        self.revoked_count += revoked
+        return revoked
 
 
-def _mfa_at_login_config(*, required: bool | Literal["enrolled"] = True) -> MFAConfig:
-    """Build the minimal MFA capability graph needed by local-login route tests."""
-    store = _RouteMFAStore()
-    return MFAConfig(
-        store=store,
-        secret_protector=_RouteMFASecretProtector(),
-        recovery_peppers=(RecoveryCodePepper("test-mfa", b"m" * 32),),
-        login_methods=store,
-        login_challenge_store=InMemoryMFALoginChallengeStore(),
-        require_at_login=required,
-        register_routes=False,
-    )
+class _RouteBackend:
+    """In-memory backend wrapper capturing delivered one-time tokens for route tests."""
 
+    __slots__ = ("backend", "delivered", "refresh_tokens")
 
-def _verified_route_accounts(password: str) -> _GeneratedRouteAccounts:
-    """Return a direct, verified account suitable for password-login journeys."""
-    return _GeneratedRouteAccounts(
-        account=LocalAccountState(
+    def __init__(self) -> None:
+        self.backend = InMemorySecurityBackend(
+            clock=lambda: datetime.now(timezone.utc), identifiers=lambda namespace, sequence: f"{namespace}-{sequence}"
+        )
+        self.refresh_tokens = _TrackingRefreshStore(accounts=self.backend.accounts)
+        self.delivered: list[NotificationCommand] = []
+
+    async def on_notify(self, notification: NotificationCommand) -> None:
+        self.delivered.append(notification)
+
+    def _latest_token(self, template: str) -> str | None:
+        tokens = [command.token for command in self.delivered if command.template == template]
+        return tokens[-1] if tokens else None
+
+    @property
+    def verification_token(self) -> str | None:
+        return self._latest_token("local.verify")
+
+    @property
+    def recovery_token(self) -> str | None:
+        return self._latest_token("local.recovery")
+
+    def seed_account(self) -> LocalAccountState[object]:
+        return self.backend.accounts.seed_account(
             account_id="account-1",
             normalized_identifier="user@example.com",
             display_name="User",
@@ -1150,9 +865,61 @@ def _verified_route_accounts(password: str) -> _GeneratedRouteAccounts:
             verified=True,
             security_epoch=1,
             user=object(),
-        ),
-        password_hash=f"test-hash:{password}",
+        )
+
+    async def seed_password(self, password: str) -> None:
+        await self.backend.credentials.create(
+            CredentialState(
+                credential_id="password",
+                account_id="account-1",
+                kind="password",
+                data={"password_hash": f"test-hash:{password}"},
+                version=0,
+                created_at=_NOW,
+            ),
+            event=SecurityEvent(
+                event_id="evt-seed-password",
+                occurred_at=_NOW,
+                operation="accounts.seed_password",
+                outcome="ok",
+                account_id="account-1",
+            ),
+        )
+
+    async def clear_sessions(self) -> None:
+        await self.backend.sessions.revoke_sessions_for_account(
+            "account-1",
+            event=SecurityEvent(
+                event_id="evt-clear-sessions",
+                occurred_at=datetime.now(timezone.utc),
+                operation="sessions.clear",
+                outcome="ok",
+                account_id="account-1",
+            ),
+        )
+
+
+def _mfa_at_login_config(
+    accounts: _RouteBackend | None = None, *, required: bool | Literal["enrolled"] = True
+) -> MFAConfig:
+    """Build the minimal MFA capability graph needed by local-login route tests."""
+    credentials = accounts.backend.credentials if accounts is not None else InMemoryCredentialStore()
+    store = accounts.backend.store if accounts is not None else MemoryStore()
+    return MFAConfig(
+        credentials=credentials,
+        store=store,
+        secret_protector=_RouteMFASecretProtector(),
+        recovery_peppers=(RecoveryCodePepper("test-mfa", b"m" * 32),),
+        require_at_login=required,
+        register_routes=False,
     )
+
+
+def _verified_route_accounts() -> _RouteBackend:
+    """Return a backend with a direct, verified account ready for password seeding."""
+    backend = _RouteBackend()
+    backend.seed_account()
+    return backend
 
 
 async def test_local_access_token_runtime_enforces_scope_account_and_epoch(
@@ -1161,13 +928,16 @@ async def test_local_access_token_runtime_enforces_scope_account_and_epoch(
     accounts, account = _native_local_accounts()
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth = LocalAuth.tokens(
-        accounts=cast("Any", accounts),
+        accounts=accounts.accounts,
+        credentials=accounts.credentials,
+        refresh_tokens=accounts.refresh_tokens,
+        store=accounts.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-api",  # noqa: S106 - public JWT audience
+        token_audience="local-api",  # noqa: S106
     )
     issuer = local_auth.access_token_issuer
     assert issuer is not None
@@ -1214,7 +984,14 @@ def test_real_native_session_backends_preserve_anonymous_state_and_resist_fixati
     binding = SessionBindingConfig(
         pepper=b"p" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
     )
-    local_auth = LocalAuth.session(accounts=cast("Any", accounts), secrets=_local_auth_secrets(), binding=binding)
+    local_auth = LocalAuth.session(
+        accounts=accounts.accounts,
+        credentials=accounts.credentials,
+        sessions=accounts.sessions,
+        store=accounts.store,
+        secrets=_local_auth_secrets(),
+        binding=binding,
+    )
     external_csrf = ExternalCSRF("runtime", lambda _method, _path, _policy: True)
     current_time = [datetime(2026, 7, 27, tzinfo=timezone.utc)]
     session_auth = cast("Any", local_auth.session_auth)
@@ -1357,17 +1134,21 @@ def test_real_native_session_backends_preserve_anonymous_state_and_resist_fixati
 
 
 def test_generated_session_routes_complete_local_account_lifecycle() -> None:
-    accounts = _GeneratedRouteAccounts()
+    accounts = _RouteBackend()
     csrf = CSRFConfig(secret="s" * 32)
     binding = SessionBindingConfig(
         pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
     )
     local_auth = LocalAuth.session(
-        accounts=accounts,
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(),
         binding=binding,
         password_hasher=_RoutePasswordHasher(),
         registration=RegistrationPolicy.public(),
+        on_notify=accounts.on_notify,
     )
     session_config = CookieBackendConfig(
         secret=bytes(range(16)),
@@ -1442,16 +1223,23 @@ def test_generated_session_routes_complete_local_account_lifecycle() -> None:
         assert client.get("/auth/sessions").status_code == HTTP_401_UNAUTHORIZED
 
 
-def test_generated_session_login_rotates_and_succeeds_with_existing_stale_session_cookie() -> None:
+async def test_generated_session_login_rotates_and_succeeds_with_existing_stale_session_cookie() -> None:
     """Verify login rotates and succeeds with 200 when a stale session cookie references an expired session."""
     password = "initial password 123"  # noqa: S105
-    accounts = _verified_route_accounts(password)
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
     csrf = CSRFConfig(secret="s" * 32)
     binding = SessionBindingConfig(
         pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
     )
     local_auth = LocalAuth.session(
-        accounts=accounts, secrets=_local_auth_secrets(), binding=binding, password_hasher=_RoutePasswordHasher()
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
+        secrets=_local_auth_secrets(),
+        binding=binding,
+        password_hasher=_RoutePasswordHasher(),
     )
     session_config = CookieBackendConfig(
         secret=bytes(range(16)),
@@ -1473,22 +1261,22 @@ def test_generated_session_login_rotates_and_succeeds_with_existing_stale_sessio
         plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
     )
 
-    with TestClient(app) as client:
-        assert client.get("/csrf").status_code == 200
+    async with AsyncTestClient(app) as client:
+        assert (await client.get("/csrf")).status_code == 200
         csrf_headers = {csrf.header_name: cast("str", client.cookies.get(csrf.cookie_name))}
-        first_login = client.post(
+        first_login = await client.post(
             "/auth/login", json={"identifier": "user@example.com", "password": password}, headers=csrf_headers
         )
         assert first_login.status_code == 200
 
-        accounts.sessions.clear()
+        await accounts.clear_sessions()
 
-        second_login = client.post(
+        second_login = await client.post(
             "/auth/login", json={"identifier": "user@example.com", "password": password}, headers=csrf_headers
         )
         assert second_login.status_code == 200
         assert second_login.json() == {"account_id": "account-1", "display_name": "User"}
-        assert client.get("/auth/sessions").status_code == 200
+        assert (await client.get("/auth/sessions")).status_code == 200
 
 
 def test_local_auth_enforces_custom_password_policy_on_registration_and_change() -> None:
@@ -1496,19 +1284,23 @@ def test_local_auth_enforces_custom_password_policy_on_registration_and_change()
 
     Rejects a 17-char (< 20) password with 400 and accepts a 24-char (>= 20) password with 202.
     """
-    accounts = _GeneratedRouteAccounts()
+    accounts = _RouteBackend()
     csrf = CSRFConfig(secret="s" * 32)
     binding = SessionBindingConfig(
         pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
     )
     custom_policy = PasswordPolicy(minimum_length=20)
     local_auth = LocalAuth.session(
-        accounts=accounts,
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(),
         binding=binding,
         password_hasher=_RoutePasswordHasher(),
         password_policy=custom_policy,
         registration=RegistrationPolicy.public(),
+        on_notify=accounts.on_notify,
     )
     session_config = CookieBackendConfig(
         secret=bytes(range(16)),
@@ -1548,18 +1340,22 @@ def test_local_auth_enforces_custom_password_policy_on_registration_and_change()
 def test_generated_token_routes_register_verify_login_refresh_and_revoke(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    accounts = _GeneratedRouteAccounts()
+    accounts = _RouteBackend()
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth = LocalAuth.tokens(
-        accounts=accounts,
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        refresh_tokens=accounts.refresh_tokens,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-api",  # noqa: S106 - public JWT audience
+        token_audience="local-api",  # noqa: S106
         password_hasher=_RoutePasswordHasher(),
         registration=RegistrationPolicy.public(),
+        on_notify=accounts.on_notify,
     )
     app = Litestar(
         route_handlers=[], openapi_config=None, plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))]
@@ -1594,18 +1390,22 @@ def test_generated_token_routes_register_verify_login_refresh_and_revoke(
 
     assert revoke.status_code == 200
     assert revoke.json() == {"detail": "Token revoked."}
-    assert any(state.revoked for state in accounts.refresh_tokens.values())
+    assert accounts.refresh_tokens.revoked_count > 0
 
 
 async def test_generated_session_login_requires_and_completes_mfa() -> None:
-    password = "initial password 123"  # noqa: S105 - test-only credential
-    accounts = _verified_route_accounts(password)
-    mfa = _mfa_at_login_config()
+    password = "initial password 123"  # noqa: S105
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
+    mfa = _mfa_at_login_config(accounts)
     recovery_codes = await cast("Any", mfa.mfa_service).generate_recovery_codes("account-1")
     assert isinstance(recovery_codes, RecoveryCodeGrant)
     csrf = CSRFConfig(secret="s" * 32)
     local_auth: Any = LocalAuth.session(
-        accounts=cast("Any", accounts),
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(),
         binding=SessionBindingConfig(
             pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
@@ -1661,12 +1461,16 @@ async def test_generated_session_login_requires_and_completes_mfa() -> None:
 
 
 async def test_conditional_mfa_login_when_unenrolled_signs_in_directly() -> None:
-    password = "initial password 123"  # noqa: S105 - test-only credential
-    accounts = _verified_route_accounts(password)
-    mfa = _mfa_at_login_config(required="enrolled")
+    password = "initial password 123"  # noqa: S105
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
+    mfa = _mfa_at_login_config(accounts, required="enrolled")
     csrf = CSRFConfig(secret="s" * 32)
     local_auth: Any = LocalAuth.session(
-        accounts=cast("Any", accounts),
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(),
         binding=SessionBindingConfig(
             pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
@@ -1706,15 +1510,35 @@ async def test_conditional_mfa_login_when_unenrolled_signs_in_directly() -> None
 
 
 async def test_conditional_mfa_login_when_enrolled_requires_challenge() -> None:
-    password = "initial password 123"  # noqa: S105 - test-only credential
-    accounts = _verified_route_accounts(password)
-    mfa = _mfa_at_login_config(required="enrolled")
+    password = "initial password 123"  # noqa: S105
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
+    mfa = _mfa_at_login_config(accounts, required="enrolled")
     recovery_codes = await cast("Any", mfa.mfa_service).generate_recovery_codes("account-1")
     assert isinstance(recovery_codes, RecoveryCodeGrant)
-    cast("Any", mfa.login_methods).login_methods["mfa-recovery"] = LoginMethod("mfa-recovery", "totp", _NOW)
+    await accounts.backend.credentials.create(
+        CredentialState(
+            credential_id="mfa-recovery",
+            account_id="account-1",
+            kind="totp",
+            data={"secret": "test-placeholder"},
+            version=0,
+            created_at=_NOW,
+        ),
+        event=SecurityEvent(
+            event_id="evt-seed-totp",
+            occurred_at=_NOW,
+            operation="mfa.totp.enroll",
+            outcome="ok",
+            account_id="account-1",
+        ),
+    )
     csrf = CSRFConfig(secret="s" * 32)
     local_auth: Any = LocalAuth.session(
-        accounts=cast("Any", accounts),
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(),
         binding=SessionBindingConfig(
             pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
@@ -1756,20 +1580,24 @@ async def test_conditional_mfa_login_when_enrolled_requires_challenge() -> None:
 async def test_generated_token_login_requires_and_completes_mfa(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    password = "initial password 123"  # noqa: S105 - test-only credential
-    accounts = _verified_route_accounts(password)
-    mfa = _mfa_at_login_config()
+    password = "initial password 123"  # noqa: S105
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
+    mfa = _mfa_at_login_config(accounts)
     recovery_codes = await cast("Any", mfa.mfa_service).generate_recovery_codes("account-1")
     assert isinstance(recovery_codes, RecoveryCodeGrant)
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth: Any = LocalAuth.tokens(
-        accounts=cast("Any", accounts),
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        refresh_tokens=accounts.refresh_tokens,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-api",  # noqa: S106 - public JWT audience
+        token_audience="local-api",  # noqa: S106
         password_hasher=_RoutePasswordHasher(),
     )
     app = Litestar(
@@ -1778,7 +1606,7 @@ async def test_generated_token_login_requires_and_completes_mfa(
     async with AsyncTestClient(app=app) as client:
         pending = await client.post("/auth/token", json={"identifier": "user@example.com", "password": password})
         challenge = pending.json()
-        issued_before_completion = dict(accounts.refresh_tokens)
+        issued_before_completion = accounts.refresh_tokens.created_count
         completed = await client.post(
             "/auth/token/mfa",
             json={
@@ -1791,7 +1619,7 @@ async def test_generated_token_login_requires_and_completes_mfa(
 
     assert pending.status_code == 403
     assert challenge["code"] == "mfa_required"
-    assert issued_before_completion == {}
+    assert issued_before_completion == 0
     assert completed.status_code == 200
     assert {"access_token", "refresh_token"} <= completed.json().keys()
 
@@ -1799,23 +1627,29 @@ async def test_generated_token_login_requires_and_completes_mfa(
 async def test_require_at_login_false_preserves_unchallenged_token_login(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    password = "initial password 123"  # noqa: S105 - test-only credential
-    accounts = _verified_route_accounts(password)
+    password = "initial password 123"  # noqa: S105
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth: Any = LocalAuth.tokens(
-        accounts=cast("Any", accounts),
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        refresh_tokens=accounts.refresh_tokens,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-api",  # noqa: S106 - public JWT audience
+        token_audience="local-api",  # noqa: S106
         password_hasher=_RoutePasswordHasher(),
     )
     app = Litestar(
         route_handlers=[],
         openapi_config=None,
-        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=_mfa_at_login_config(required=False)))],
+        plugins=[
+            SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=_mfa_at_login_config(accounts, required=False)))
+        ],
     )
     async with AsyncTestClient(app=app) as client:
         login = await client.post("/auth/token", json={"identifier": "user@example.com", "password": password})
@@ -1827,11 +1661,15 @@ async def test_require_at_login_false_preserves_unchallenged_token_login(
 
 
 async def test_require_at_login_false_preserves_unchallenged_session_login() -> None:
-    password = "initial password 123"  # noqa: S105 - test-only credential
-    accounts = _verified_route_accounts(password)
+    password = "initial password 123"  # noqa: S105
+    accounts = _verified_route_accounts()
+    await accounts.seed_password(password)
     csrf = CSRFConfig(secret="s" * 32)
     local_auth: Any = LocalAuth.session(
-        accounts=cast("Any", accounts),
+        accounts=accounts.backend.accounts,
+        credentials=accounts.backend.credentials,
+        sessions=accounts.backend.sessions,
+        store=accounts.backend.store,
         secrets=_local_auth_secrets(),
         binding=SessionBindingConfig(
             pepper=b"b" * 32, cookie_name="binding", secure=False, allow_insecure=True, max_age=600
@@ -1855,7 +1693,9 @@ async def test_require_at_login_false_preserves_unchallenged_session_login() -> 
         csrf_config=csrf,
         middleware=[session_config.middleware],
         openapi_config=None,
-        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=_mfa_at_login_config(required=False)))],
+        plugins=[
+            SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=_mfa_at_login_config(accounts, required=False)))
+        ],
     )
     async with AsyncTestClient(app=app) as client:
         assert (await client.get("/csrf")).status_code == 200
@@ -2080,7 +1920,7 @@ async def test_websocket_transport_failures_are_mapped_before_application(
 @pytest.mark.parametrize("credential_expiry", [_NOW + timedelta(hours=1), None])
 async def test_connect_token_socket_uses_issuing_credential_deadline(credential_expiry: datetime | None) -> None:
     current = [_NOW]
-    store = InMemoryWebSocketConnectTokenStore()
+    store = MemoryStore()
     sleeper_delays: list[float] = []
     messages: list[Message] = []
     accepted = anyio.Event()
@@ -2157,7 +1997,7 @@ async def test_connect_token_socket_uses_issuing_credential_deadline(credential_
 
 async def test_connect_token_socket_combines_credential_deadlines() -> None:
     current = [_NOW]
-    store = InMemoryWebSocketConnectTokenStore()
+    store = MemoryStore()
     sleeper_delays: list[float] = []
     messages: list[Message] = []
     accepted = anyio.Event()
@@ -2229,29 +2069,14 @@ async def test_connect_token_socket_legacy_record_retains_redemption_deadline() 
     legacy_expire = anyio.Event()
     origin = "https://browser.example"
 
-    class LegacyConnectTokenStore:
-        def __init__(self) -> None:
-            self._inner = InMemoryWebSocketConnectTokenStore()
-
-        async def create(self, record: WebSocketConnectAuthorization) -> None:
-            legacy = WebSocketConnectAuthorization(
-                connect_token_id=record.connect_token_id,
-                digest=record.digest,
-                subject_id=record.subject_id,
-                security_epoch=record.security_epoch,
-                route_name=record.route_name,
-                origin=record.origin,
-                restrictions=record.restrictions,
-                policy_fingerprint=record.policy_fingerprint,
-                issued_at=record.issued_at,
-                expires_at=record.expires_at,
-            )
-            await self._inner.create(legacy)
-
-        async def consume(
-            self, *, connect_token_id: str, digest: bytes, now: datetime
-        ) -> WebSocketConnectAuthorization | None:
-            return await self._inner.consume(connect_token_id=connect_token_id, digest=digest, now=now)
+    class LegacyConnectTokenStore(MemoryStore):
+        async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+            if isinstance(value, bytes) and len(value) > 8 and value[8:9] == b"{":
+                document = json.loads(value[8:].decode("utf-8"))
+                document["credential_expires_at"] = document["expires_at"]
+                rewritten = json.dumps(document, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                value = value[:8] + rewritten
+            await super().set(key, value, expires_in=expires_in)
 
     legacy_store = LegacyConnectTokenStore()
 
@@ -2349,7 +2174,7 @@ async def test_websocket_revocation_hook_receives_secret_free_session_binding() 
 async def test_websocket_authorization_refresh_replaces_snapshot_and_rechecks_guards(
     snapshot: object,
     expected_message: dict[str, object] | None,
-    guards_present: bool,  # noqa: FBT001 - parametrized guard-state matrix
+    guards_present: bool,  # noqa: FBT001
 ) -> None:
     refreshed = anyio.Event()
     sleep_calls = 0
@@ -2416,9 +2241,246 @@ async def test_websocket_handler_authorization_exceptions_map_to_4403(error: Exc
     assert messages == [{"type": "websocket.close", "code": 4403, "reason": "authorization_denied"}]
 
 
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (4500, "Authentication required"),
+        (4500, "Permission denied"),
+        (1011, "Authentication required"),
+        (1011, "Permission denied"),
+        (4401, "Not Authorized"),
+        (4403, "Permission Denied"),
+    ],
+)
+async def test_websocket_send_with_guard_mapping_rewrites_litestar_2_and_3_pending_closes(
+    code: int, reason: str
+) -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "websocket.close", "code": code, "reason": reason})
+
+    messages: list[Message] = []
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    runtime, _, _ = _runtime()
+    await SecurityMiddleware(app=app, config=runtime)(
+        _scope("websocket", route_handler=_WebSocketRouteHandler()), _receive, send
+    )
+
+    assert messages == [{"type": "websocket.close", "code": 4403, "reason": "authorization_denied"}]
+
+
+@pytest.mark.parametrize(
+    ("accept_first", "code", "reason"),
+    [(False, 4500, "custom_app_error"), (False, 1011, "unexpected_failure"), (True, 4403, "Permission Denied")],
+)
+async def test_websocket_send_with_guard_mapping_preserves_custom_and_post_accept_closes(
+    accept_first: bool,  # noqa: FBT001
+    code: int,
+    reason: str,
+) -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        if accept_first:
+            await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": code, "reason": reason})
+
+    messages: list[Message] = []
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    runtime, _, _ = _runtime()
+    await SecurityMiddleware(app=app, config=runtime)(
+        _scope("websocket", route_handler=_WebSocketRouteHandler()), _receive, send
+    )
+
+    expected: list[Message] = [{"type": "websocket.close", "code": code, "reason": reason}]
+    if accept_first:
+        expected.insert(0, {"type": "websocket.accept"})
+    assert messages == expected
+
+
+@pytest.mark.parametrize(
+    ("outcome", "plan", "expected_status"),
+    [
+        (None, SecurityRuntimePlan(authenticate=False, require=(requires_authenticated(),)), 401),
+        (
+            Authenticated(
+                claims="subject-1",
+                evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer", authenticated_at=_NOW),
+                grants=AuthorizationSnapshot(roles={"member"}),
+            ),
+            SecurityRuntimePlan(authenticate=True, required=True, require=(requires_role("admin"),)),
+            403,
+        ),
+        (
+            Authenticated(
+                claims="subject-1",
+                evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer", authenticated_at=_NOW),
+                grants=AuthorizationSnapshot(roles={"admin"}),
+            ),
+            SecurityRuntimePlan(authenticate=True, required=True, require=(requires_role("admin"),)),
+            200,
+        ),
+    ],
+)
+def test_http_runtime_plan_require_enforces_401_403_and_200(
+    outcome: object | None, plan: SecurityRuntimePlan, expected_status: int
+) -> None:
+    runtime, _, _ = _runtime(outcome, plan_lookup=lambda _scope: plan)
+
+    @get("/guarded")
+    async def guarded() -> dict[str, bool]:
+        return {"ok": True}
+
+    app = Litestar(
+        route_handlers=[guarded], middleware=[SecurityMiddlewareWrapper(config=runtime)], openapi_config=None
+    )
+    with TestClient(app) as client:
+        response = client.get("/guarded")
+    assert response.status_code == expected_status
+
+
+@pytest.mark.parametrize("header_override", [SecurityHeadersConfig.hardened(), False])
+async def test_http_runtime_plan_headers_recorded_in_scope_state(
+    header_override: SecurityHeadersConfig | Literal[False],
+) -> None:
+    observed: list[object] = []
+
+    async def app(scope: Scope, _receive: Receive, _send: Send) -> None:
+        observed.append(scope_state(scope).get(ROUTE_HEADERS_SCOPE_KEY))
+
+    plan = SecurityRuntimePlan(authenticate=False, headers=header_override)
+    runtime, _, _ = _runtime(plan_lookup=lambda _scope: plan)
+    await SecurityMiddleware(app=app, config=runtime)(_scope("http"), _receive, _send)
+
+    assert observed == [header_override]
+
+
+@pytest.mark.parametrize("allow", [True, False])
+async def test_websocket_bypass_enforces_only_plan_require_without_extraction_or_handshake(
+    allow: bool,  # noqa: FBT001
+) -> None:
+    class StaticPredicate(AuthorizationPredicate):
+        def decide(self, connection: ASGIConnection[Any, Any, Any, Any]) -> AuthorizationDecision:
+            del connection
+            return AuthorizationDecision(granted=allow, code="allowed" if allow else "denied")
+
+    app_called = False
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        nonlocal app_called
+        app_called = True
+
+    messages: list[Message] = []
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    success = Authenticated(
+        claims="subject-1",
+        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer", authenticated_at=_NOW),
+    )
+    plan = SecurityRuntimePlan(authenticate=True, bypass_authentication=True, require=(StaticPredicate(),))
+    runtime, slot, _ = _runtime(success, plan_lookup=lambda _scope: plan)
+    runtime = replace(
+        runtime, websocket=WebSocketSecurityConfig(allowed_origins=frozenset({"https://trusted.example"}))
+    )
+    scope = _scope("websocket", route_handler=_WebSocketRouteHandler())
+    scope["headers"] = [(b"origin", b"https://evil.example")]
+    await SecurityMiddleware(app=app, config=runtime)(scope, _receive, send)
+
+    assert slot is not None
+    assert slot.calls == 0
+    assert app_called is allow
+    assert messages == ([] if allow else [{"type": "websocket.close", "code": 4403, "reason": "authorization_denied"}])
+
+
+@pytest.mark.parametrize(
+    ("roles", "expected_messages"),
+    [
+        (frozenset({"admin"}), []),
+        (frozenset({"member"}), [{"type": "websocket.close", "code": 4403, "reason": "authorization_denied"}]),
+    ],
+)
+async def test_websocket_authenticated_handshake_enforces_plan_require(
+    roles: frozenset[str], expected_messages: list[Message]
+) -> None:
+    called = False
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        nonlocal called
+        called = True
+
+    messages: list[Message] = []
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    success = Authenticated(
+        claims="subject-1",
+        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer", authenticated_at=_NOW),
+        grants=AuthorizationSnapshot(roles=roles),
+    )
+    plan = SecurityRuntimePlan(authenticate=True, required=True, require=(requires_role("admin"),))
+    runtime, _, _ = _runtime(success, plan_lookup=lambda _scope: plan)
+    await SecurityMiddleware(app=app, config=runtime)(
+        _scope("websocket", route_handler=_WebSocketRouteHandler()), _receive, send
+    )
+
+    assert called is (not expected_messages)
+    assert messages == expected_messages
+
+
+async def test_websocket_authorization_refresh_closes_4403_when_plan_require_revoked() -> None:
+    refreshed = anyio.Event()
+    sleep_calls = 0
+    success = Authenticated(
+        claims="subject-1",
+        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer", authenticated_at=_NOW),
+        grants=AuthorizationSnapshot(roles={"admin"}),
+    )
+
+    class Refresher:
+        async def refresh(self, **_kwargs: object) -> AuthorizationSnapshot:
+            refreshed.set()
+            return AuthorizationSnapshot(roles=frozenset())
+
+    async def sleeper(_delay: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls > 1:
+            await anyio.sleep_forever()
+
+    plan = SecurityRuntimePlan(authenticate=True, required=True, require=(requires_role("admin"),))
+    runtime, _, _ = _runtime(success, plan_lookup=lambda _scope: plan)
+    runtime = replace(
+        runtime,
+        websocket=WebSocketSecurityConfig(
+            refresh_interval=timedelta(seconds=1), snapshot_refresher=Refresher(), sleeper=sleeper
+        ),
+    )
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        await refreshed.wait()
+        await anyio.sleep_forever()
+
+    messages: list[Message] = []
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    await SecurityMiddleware(app=app, config=runtime)(
+        _scope("websocket", route_handler=_WebSocketRouteHandler()), _receive, send
+    )
+
+    assert messages == [{"type": "websocket.close", "code": 4403, "reason": "authorization_denied"}]
+
+
 def _runtime_connect_token_record() -> WebSocketConnectAuthorization:
     return WebSocketConnectAuthorization(
-        connect_token_id="aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106 - a public record identifier, not a secret
+        connect_token_id="aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106
         digest=b"d" * 32,
         subject_id="subject-1",
         security_epoch=7,
@@ -2441,14 +2503,14 @@ async def test_websocket_connect_token_merge_requires_the_same_authenticated_sub
     context = SecurityContext(
         session=NullSessionHandle(), authorization=AuthorizationSnapshot(scopes={"reports:read", "reports:write"})
     )
-    principal, merged = await middleware._merge_connect_token(  # noqa: SLF001 - exercises the connect token/runtime merge boundary
+    principal, merged = await middleware._merge_connect_token(  # noqa: SLF001
         _runtime_connect_token_record(), principal=Principal(id="subject-1"), context=context, session=context.session
     )
 
     assert principal.id == "subject-1"
     assert merged.authorization.scopes == frozenset({"reports:read"})
     with pytest.raises(NotAuthorizedException):
-        await middleware._merge_connect_token(  # noqa: SLF001 - exercises the connect token/runtime merge boundary
+        await middleware._merge_connect_token(  # noqa: SLF001
             _runtime_connect_token_record(),
             principal=Principal(id="other-subject"),
             context=context,
@@ -2483,12 +2545,12 @@ async def test_anonymous_websocket_connect_token_uses_authorization_resolver(
     context = SecurityContext(session=NullSessionHandle())
     if expected_error is not None:
         with pytest.raises(expected_error):
-            await middleware._merge_connect_token(  # noqa: SLF001 - exercises the connect token/runtime merge boundary
+            await middleware._merge_connect_token(  # noqa: SLF001
                 _runtime_connect_token_record(), principal=Principal(id=None), context=context, session=context.session
             )
         return
 
-    principal, merged = await middleware._merge_connect_token(  # noqa: SLF001 - exercises the connect token/runtime merge boundary
+    principal, merged = await middleware._merge_connect_token(  # noqa: SLF001
         _runtime_connect_token_record(), principal=Principal(id=None), context=context, session=context.session
     )
     assert principal.id == "subject-1"
@@ -2672,7 +2734,7 @@ def test_websocket_message_loop_performs_security_work_once() -> None:
 
 
 async def test_matching_one_time_connect_token_authenticates_cross_origin_websocket_once() -> None:
-    store = InMemoryWebSocketConnectTokenStore()
+    store = MemoryStore()
     slot = _Slot(NoCredentials())
     authenticator = _Authenticator(NoCredentials())
 
@@ -2744,7 +2806,7 @@ async def test_matching_one_time_connect_token_authenticates_cross_origin_websoc
 
 @pytest.mark.parametrize("origin", ["https://browser.example", "tauri://localhost", "capacitor://localhost"])
 async def test_websocket_connect_tokens_dependency_mints_by_route_name_end_to_end(origin: str) -> None:
-    store = InMemoryWebSocketConnectTokenStore()
+    store = MemoryStore()
     slot = _Slot(PresentedCredential("subject-1"))
     authenticator = _Authenticator(
         Authenticated(

@@ -1,23 +1,27 @@
 """MFA assurance, TOTP, recovery, and step-up contracts."""
 
+import json
 from base64 import b32decode
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha1, sha256, sha512
 from hmac import compare_digest
 from hmac import new as new_hmac
 from secrets import token_bytes, token_urlsafe
-from typing import Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
-from litestar_security._internal import exact_int, exact_str
+from litestar_security._crypto import AESGCMSecretProtector, ProtectedSecret, SecretKey, SecretProtector
+from litestar_security._internal import encode_base64url, exact_int, exact_str, exact_type
+from litestar_security._store import _SecurityStore, coerce_store
+from litestar_security._validation import loads_bounded_json_object
 from litestar_security.accounts._internal import (
-    AES_256_KEY_BYTES,
     MINIMUM_PEPPER_BYTES,
     aware_utc_time,
+    decode_random_unbounded,
     encode_random,
     new_event_id,
     strict_context_text,
@@ -36,23 +40,25 @@ from litestar_security.accounts._operations import (
     OUTCOME_VERIFIED,
 )
 from litestar_security.accounts._records import (
-    LoginMethod,
+    CredentialState,
     NoOpSecurityEventSink,
     RevokeLoginMethodOutcome,
     SecurityEvent,
     SecurityEventSink,
     emit_security_event,
 )
-from litestar_security.accounts._stores import LoginMethodStore
+from litestar_security.accounts._stores import CredentialStore
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
 from litestar_security.schema import WireStruct
-from litestar_security.typing import ensure_pyotp, pyotp
+from litestar_security.typing import ensure_pyotp
+
+if TYPE_CHECKING:
+    import pyotp
 
 __all__ = (
     "AESGCMSecretProtector",
     "MFAService",
-    "MFAStore",
     "PendingTOTPEnrollment",
     "ProtectedSecret",
     "RecoveryCodeDigest",
@@ -63,7 +69,6 @@ __all__ = (
     "StepUpCredential",
     "StepUpGrantState",
     "StepUpService",
-    "StepUpStore",
     "TOTPMethod",
     "TOTPPolicy",
     "TOTPProvisioningGrant",
@@ -81,8 +86,13 @@ _RECOVERY_CODE_COUNT = 10
 _MAXIMUM_RECOVERY_CODE_COUNT = 100
 _MAXIMUM_PEPPER_VERSION_LENGTH = 16
 _RECOVERY_CODE_PARTS = 3
-_AES_GCM_NONCE_BYTES = 12
 _ALGORITHMS = {"SHA1": sha1, "SHA256": sha256, "SHA512": sha512}
+_STEP_UP_NAMESPACE = "step_up"
+_TOTP_ENROLL_NAMESPACE = "totp_enroll"
+_RECOVERY_SET_ID = "recovery_set"
+_MAX_EPHEMERAL_JSON_BYTES = 16_384
+_SECONDS_PER_DAY = 86_400
+_MICROSECONDS_PER_SECOND = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,139 +127,7 @@ class TOTPPolicy:
             raise ImproperlyConfiguredException(detail=message)
 
 
-@dataclass(frozen=True, slots=True)
-class ProtectedSecret:
-    """Opaque application-protected secret envelope."""
-
-    ciphertext: bytes = field(repr=False)
-    key_version: str
-
-    def __post_init__(self) -> None:
-        """Require non-empty ciphertext and a stable key version."""
-        ciphertext = cast("object", self.ciphertext)
-        if not isinstance(ciphertext, bytes) or not ciphertext or not strict_context_text(self.key_version):
-            message = "Protected secret requires ciphertext and a key version"
-            raise ValueError(message)
-
-
-@runtime_checkable
-class SecretProtector(Protocol):
-    """Protect MFA secrets with application-owned versioned key material."""
-
-    @property
-    def active_key_version(self) -> str:
-        """Return the stable version used by the next protection operation."""
-        ...  # pragma: no cover
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedSecret:
-        """Protect a secret under exact associated data.
-
-        Args:
-            secret: The plaintext secret to protect.
-            associated_data: Account, method, purpose, and key-version binding.
-
-        Returns:
-            An opaque ciphertext envelope carrying the selected key version.
-        """
-        ...  # pragma: no cover
-
-    async def unprotect(self, protected: ProtectedSecret, *, associated_data: bytes) -> bytes:
-        """Recover a secret only under the original associated data.
-
-        Args:
-            protected: The stored opaque envelope.
-            associated_data: Account, method, purpose, and key-version binding.
-
-        Returns:
-            The recovered plaintext for immediate verification only.
-        """
-        ...  # pragma: no cover
-
-
-@dataclass(frozen=True, slots=True)
-class SecretProtectorKey:
-    """One AES-256-GCM MFA-secret key selected by a non-secret version."""
-
-    key_version: str
-    key: bytes = field(repr=False)
-
-    def __post_init__(self) -> None:
-        """Require a stable version and exact AES-256 key material."""
-        if (
-            not strict_context_text(self.key_version)
-            or self.key.__class__ is not bytes
-            or len(self.key) != AES_256_KEY_BYTES
-        ):
-            msg = "Secret protector key requires a version and 32-byte key"
-            raise ImproperlyConfiguredException(detail=msg)
-
-
-@dataclass(frozen=True, slots=True)
-class AESGCMSecretProtector:
-    """Protect MFA secrets with AES-256-GCM under application-owned keys."""
-
-    active_key: SecretProtectorKey = field(repr=False)
-    retained_keys: tuple[SecretProtectorKey, ...] = field(default=(), repr=False)
-    entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
-    _keys: Mapping[str, SecretProtectorKey] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        """Compile a unique versioned key ring and validate the entropy source."""
-        keys = (self.active_key, *self.retained_keys)
-        if (
-            any(key.__class__ is not SecretProtectorKey for key in keys)
-            or len({key.key_version for key in keys}) != len(keys)
-            or not callable(self.entropy)
-        ):
-            msg = "Secret protector requires unique keys and callable entropy"
-            raise ImproperlyConfiguredException(detail=msg)
-        object.__setattr__(self, "_keys", {key.key_version: key for key in keys})
-
-    @property
-    def active_key_version(self) -> str:
-        """Return the version used by the next protection operation."""
-        return self.active_key.key_version
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedSecret:
-        """Encrypt one secret under exact associated data.
-
-        Args:
-            secret: Plaintext secret bytes.
-            associated_data: Unencrypted account and purpose binding.
-
-        Returns:
-            A versioned, nonce-prefixed ciphertext envelope.
-
-        Raises:
-            ValueError: If the entropy source does not return a 12-byte nonce.
-        """
-        nonce = self.entropy(_AES_GCM_NONCE_BYTES)
-        if nonce.__class__ is not bytes or len(nonce) != _AES_GCM_NONCE_BYTES:
-            msg = "Secret protector entropy must return a 12-byte nonce"
-            raise ValueError(msg)
-        ciphertext = nonce + AESGCM(self.active_key.key).encrypt(nonce, secret, associated_data)
-        return ProtectedSecret(ciphertext=ciphertext, key_version=self.active_key.key_version)
-
-    async def unprotect(self, protected: ProtectedSecret, *, associated_data: bytes) -> bytes:
-        """Decrypt one envelope only under its original associated data.
-
-        Args:
-            protected: Versioned ciphertext envelope.
-            associated_data: Exact unencrypted account and purpose binding.
-
-        Returns:
-            The authenticated plaintext bytes.
-
-        Raises:
-            ValueError: If the key version or ciphertext envelope is invalid.
-            cryptography.exceptions.InvalidTag: If authentication fails.
-        """
-        key = self._keys.get(protected.key_version)
-        if key is None or len(protected.ciphertext) <= _AES_GCM_NONCE_BYTES:
-            msg = "Secret protector envelope is invalid"
-            raise ValueError(msg)
-        nonce, ciphertext = (protected.ciphertext[:_AES_GCM_NONCE_BYTES], protected.ciphertext[_AES_GCM_NONCE_BYTES:])
-        return AESGCM(key.key).decrypt(nonce, ciphertext, associated_data)
+SecretProtectorKey = SecretKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,13 +249,11 @@ class RecoveryCodeGrant:
 class StepUpCredential(WireStruct, frozen=True, kw_only=True):
     """Reveal-once transport-bound step-up credential."""
 
+    _redacted_fields: ClassVar[frozenset[str]] = frozenset({"token"})
+
     token: str
     purpose: str
     expires_at: datetime
-
-    def __repr__(self) -> str:
-        """Redact the reveal-once credential."""
-        return f"{type(self).__name__}(token=<redacted>, purpose={self.purpose!r}, expires_at={self.expires_at!r})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,177 +289,6 @@ class StepUpGrantState:
         object.__setattr__(self, "expires_at", expires_at)
 
 
-@runtime_checkable
-class StepUpStore(Protocol):
-    """Persist and atomically consume digest-only step-up grants."""
-
-    async def put(self, record: StepUpGrantState) -> None:
-        """Persist one unconsumed grant.
-
-        Args:
-            record: The complete digest-only grant state.
-        """
-        ...  # pragma: no cover
-
-    async def consume(  # noqa: PLR0913 - every exact grant binding is an independent store predicate
-        self,
-        grant_digest: bytes,
-        *,
-        principal_id: str,
-        security_epoch: int,
-        purpose: str,
-        transport_digest: bytes,
-        now: datetime,
-    ) -> StepUpGrantState | None:
-        """Atomically consume only an exact, current binding match.
-
-        Args:
-            grant_digest: Digest of the reveal-once credential.
-            principal_id: Current authenticated principal.
-            security_epoch: Current authoritative account epoch.
-            purpose: Exact protected action.
-            transport_digest: Digest of the current session or token transport.
-            now: UTC consumption time.
-
-        Returns:
-            The consumed record only for the single winning exact match.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class MFAStore(Protocol):
-    """Persist TOTP lifecycle through atomic replay boundaries."""
-
-    async def create_totp_enrollment(self, enrollment: PendingTOTPEnrollment) -> None:
-        """Store one pending enrollment.
-
-        Args:
-            enrollment: Secret-protected enrollment to store.
-        """
-        ...  # pragma: no cover
-
-    async def get_totp_enrollment(self, enrollment_id: str) -> PendingTOTPEnrollment | None:
-        """Load one pending enrollment by its opaque identifier.
-
-        Args:
-            enrollment_id: The enrollment identifier.
-
-        Returns:
-            The pending enrollment, or ``None``.
-        """
-        ...  # pragma: no cover
-
-    async def activate_totp(  # noqa: PLR0913 - one atomic port carries every committed factor record
-        self,
-        account_id: str,
-        enrollment_id: str,
-        *,
-        accepted_counter: int,
-        login_method: LoginMethod,
-        event: SecurityEvent,
-        now: datetime,
-    ) -> TOTPMethod | None:
-        """Atomically consume an enrollment and register its active login method.
-
-        Args:
-            account_id: The owning account.
-            enrollment_id: The pending enrollment to consume.
-            accepted_counter: The counter verified during activation.
-            login_method: The viable method to register in the shared account inventory.
-            event: The durable creation event to commit with both records.
-            now: The commit timestamp.
-
-        Returns:
-            The active method only for the single winning consumption.
-        """
-        ...  # pragma: no cover
-
-    async def activate_totp_with_recovery_codes(  # noqa: PLR0913 - one atomic port carries every committed factor record
-        self,
-        account_id: str,
-        enrollment_id: str,
-        *,
-        accepted_counter: int,
-        codes: tuple[RecoveryCodeDigest, ...],
-        login_method: LoginMethod,
-        event: SecurityEvent,
-        now: datetime,
-    ) -> TOTPMethod | None:
-        """Atomically activate TOTP and replace the complete recovery-code set.
-
-        Implementations must consume the enrollment, create the active method,
-        replace recovery codes, register the viable login method, and commit
-        the event in one transaction or perform none of them.
-
-        Args:
-            account_id: The owning account.
-            enrollment_id: The pending enrollment to consume.
-            accepted_counter: The counter verified during activation.
-            codes: The complete recovery-code replacement set.
-            login_method: The viable method to register in the shared account inventory.
-            event: The durable creation event to commit with every record.
-            now: The commit timestamp.
-
-        Returns:
-            The active method only for the single winning atomic commit.
-        """
-        ...  # pragma: no cover
-
-    async def get_totp_method(self, account_id: str, method_id: str) -> TOTPMethod | None:
-        """Load an active method only for its owner.
-
-        Args:
-            account_id: The expected owner.
-            method_id: The method identifier.
-
-        Returns:
-            The method, or ``None``.
-        """
-        ...  # pragma: no cover
-
-    async def advance_totp_counter(self, method_id: str, *, accepted_counter: int, now: datetime) -> bool:
-        """Atomically advance only to a strictly greater accepted counter.
-
-        Args:
-            method_id: The active method.
-            accepted_counter: The verified counter.
-            now: The commit timestamp.
-
-        Returns:
-            ``True`` for the single accepted advance.
-        """
-        ...  # pragma: no cover
-
-    async def replace_recovery_codes(
-        self, account_id: str, codes: tuple[RecoveryCodeDigest, ...], *, now: datetime
-    ) -> None:
-        """Atomically replace every recovery code for an account.
-
-        Args:
-            account_id: The owning account.
-            codes: The complete replacement set of HMAC digests.
-            now: The commit timestamp.
-        """
-        ...  # pragma: no cover
-
-    async def consume_recovery_code(self, account_id: str, digest: bytes, *, now: datetime) -> bool:
-        """Atomically compare in constant time and consume one digest.
-
-        Implementations must compare the supplied digest in constant time and
-        remove exactly one matching unused record in the same transaction.
-
-        Args:
-            account_id: The expected owner.
-            digest: The HMAC digest to compare.
-            now: The commit timestamp.
-
-        Returns:
-            ``True`` only for the single winning consumption.
-        """
-        ...  # pragma: no cover
-
-
 class _ProvisioningURICallable(Protocol):
     """Keyword-only PyOTP provisioning URI callable contract."""
 
@@ -592,40 +297,237 @@ class _ProvisioningURICallable(Protocol):
         ...  # pragma: no cover
 
 
+def _encode_json(document: dict[str, object]) -> bytes:
+    return json.dumps(document, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _timedelta_to_us(value: timedelta) -> int:
+    return (value.days * _SECONDS_PER_DAY + value.seconds) * _MICROSECONDS_PER_SECOND + value.microseconds
+
+
+def _decode_iso_datetime(value: object) -> datetime:
+    if not exact_str(value):
+        msg = "Timestamp payload must be an ISO string"
+        raise ValueError(msg)
+    return aware_utc_time(datetime.fromisoformat(value))
+
+
+def _decode_str_frozenset(value: object) -> frozenset[str]:
+    if not exact_type(value, list):
+        msg = "String set payload must be a list"
+        raise ValueError(msg)
+    items = cast("list[object]", value)
+    if not all(exact_str(item) for item in items):
+        msg = "String set payload elements must be strings"
+        raise ValueError(msg)
+    return frozenset(cast("list[str]", items))
+
+
+def _encode_totp_policy(policy: TOTPPolicy) -> dict[str, object]:
+    return {
+        "digits": policy.digits,
+        "period_seconds": policy.period_seconds,
+        "algorithm": policy.algorithm,
+        "allowed_drift_steps": policy.allowed_drift_steps,
+        "enrollment_ttl_us": _timedelta_to_us(policy.enrollment_ttl),
+    }
+
+
+def _decode_totp_policy(value: object) -> TOTPPolicy:
+    if not isinstance(value, Mapping):
+        msg = "TOTP policy payload must be a mapping"
+        raise TypeError(msg)
+    policy_map = cast("Mapping[str, object]", value)
+    digits = policy_map.get("digits")
+    period_seconds = policy_map.get("period_seconds")
+    algorithm = policy_map.get("algorithm")
+    allowed_drift_steps = policy_map.get("allowed_drift_steps")
+    enrollment_ttl_us = policy_map.get("enrollment_ttl_us")
+    if (
+        not exact_int(digits)
+        or digits not in {6, 8}
+        or not exact_int(period_seconds)
+        or not exact_str(algorithm)
+        or algorithm not in _ALGORITHMS
+        or not exact_int(allowed_drift_steps)
+        or not exact_int(enrollment_ttl_us)
+        or enrollment_ttl_us <= 0
+    ):
+        msg = "TOTP policy payload is invalid"
+        raise ValueError(msg)
+    return TOTPPolicy(
+        digits=cast("Literal[6, 8]", digits),
+        period_seconds=period_seconds,
+        algorithm=cast("Literal['SHA1', 'SHA256', 'SHA512']", algorithm),
+        allowed_drift_steps=allowed_drift_steps,
+        enrollment_ttl=timedelta(microseconds=enrollment_ttl_us),
+    )
+
+
+def _encode_totp_credential_data(
+    protected_secret: ProtectedSecret, policy: TOTPPolicy, *, last_accepted_counter: int, last_used_at: datetime
+) -> dict[str, object]:
+    return {
+        "ciphertext": encode_base64url(protected_secret.ciphertext),
+        "key_version": protected_secret.key_version,
+        "policy": _encode_totp_policy(policy),
+        "last_accepted_counter": last_accepted_counter,
+        "last_used_at": last_used_at.isoformat(),
+    }
+
+
+def _decode_pending_enrollment(enrollment_id: str, raw: bytes) -> PendingTOTPEnrollment:
+    document = loads_bounded_json_object(raw, maximum_bytes=_MAX_EPHEMERAL_JSON_BYTES)
+    method_id = document.get("method_id")
+    account_id = document.get("account_id")
+    ciphertext_raw = document.get("ciphertext")
+    key_version = document.get("key_version")
+    if (
+        not exact_str(method_id)
+        or not exact_str(account_id)
+        or not exact_str(ciphertext_raw)
+        or not exact_str(key_version)
+    ):
+        msg = "Pending TOTP enrollment payload is invalid"
+        raise ValueError(msg)
+    protected = ProtectedSecret(ciphertext=decode_random_unbounded(ciphertext_raw), key_version=key_version)
+    return PendingTOTPEnrollment(
+        enrollment_id=enrollment_id,
+        method_id=method_id,
+        account_id=account_id,
+        protected_secret=protected,
+        policy=_decode_totp_policy(document.get("policy")),
+        created_at=_decode_iso_datetime(document.get("created_at")),
+        expires_at=_decode_iso_datetime(document.get("expires_at")),
+    )
+
+
+def _decode_totp_method(record: CredentialState) -> TOTPMethod:
+    if record.kind != "totp":
+        msg = "Expected a TOTP credential record"
+        raise ValueError(msg)
+    ciphertext_raw = record.data.get("ciphertext")
+    key_version = record.data.get("key_version")
+    counter = record.data.get("last_accepted_counter")
+    last_used_raw = record.data.get("last_used_at")
+    if not exact_str(ciphertext_raw) or not exact_str(key_version) or not exact_int(counter) or counter < 0:
+        msg = "TOTP credential record is invalid"
+        raise ValueError(msg)
+    last_used_at = None if last_used_raw is None else _decode_iso_datetime(last_used_raw)
+    protected = ProtectedSecret(ciphertext=decode_random_unbounded(ciphertext_raw), key_version=key_version)
+    return TOTPMethod(
+        method_id=record.credential_id,
+        account_id=record.account_id,
+        protected_secret=protected,
+        policy=_decode_totp_policy(record.data.get("policy")),
+        last_accepted_counter=counter,
+        created_at=record.created_at,
+        last_used_at=last_used_at,
+    )
+
+
+def _decode_step_up_grant(raw: bytes, *, grant_digest: bytes) -> StepUpGrantState:
+    document = loads_bounded_json_object(raw, maximum_bytes=_MAX_EPHEMERAL_JSON_BYTES)
+    transport_hex = document.get("transport_digest")
+    principal_id = document.get("principal_id")
+    security_epoch = document.get("security_epoch")
+    purpose = document.get("purpose")
+    if (
+        not exact_str(transport_hex)
+        or not exact_str(principal_id)
+        or not exact_int(security_epoch)
+        or not exact_str(purpose)
+    ):
+        msg = "Step-up grant payload is invalid"
+        raise ValueError(msg)
+    return StepUpGrantState(
+        grant_digest=grant_digest,
+        transport_digest=bytes.fromhex(transport_hex),
+        principal_id=principal_id,
+        security_epoch=security_epoch,
+        purpose=purpose,
+        methods=_decode_str_frozenset(document.get("methods")),
+        traits=_decode_str_frozenset(document.get("traits")),
+        authenticated_at=_decode_iso_datetime(document.get("authenticated_at")),
+        expires_at=_decode_iso_datetime(document.get("expires_at")),
+    )
+
+
+def _build_recovery_set_record(
+    account_id: str, digests: tuple[RecoveryCodeDigest, ...], *, now: datetime
+) -> CredentialState:
+    return CredentialState(
+        credential_id=_RECOVERY_SET_ID,
+        account_id=account_id,
+        kind="recovery_set",
+        data={"digests": [{"pepper_version": entry.pepper_version, "digest": entry.digest.hex()} for entry in digests]},
+        version=0,
+        created_at=now,
+    )
+
+
+def _parse_recovery_entries(raw_entries: object) -> list[dict[str, str]]:
+    if not exact_type(raw_entries, list) and not exact_type(raw_entries, tuple):
+        msg = "Recovery code set payload must be a sequence"
+        raise ValueError(msg)
+    parsed: list[dict[str, str]] = []
+    for entry in cast("Sequence[object]", raw_entries):
+        if not isinstance(entry, Mapping):
+            msg = "Recovery code entry must be a mapping"
+            raise TypeError(msg)
+        entry_map = cast("Mapping[str, object]", entry)
+        entry_version = entry_map.get("pepper_version")
+        entry_hex = entry_map.get("digest")
+        if not exact_str(entry_version) or not exact_str(entry_hex):
+            msg = "Recovery code entry is invalid"
+            raise ValueError(msg)
+        digest_bytes = bytes.fromhex(entry_hex)
+        if len(digest_bytes) != sha256().digest_size:
+            msg = "Recovery code digest must be SHA-256 length"
+            raise ValueError(msg)
+        parsed.append({"pepper_version": entry_version, "digest": digest_bytes.hex()})
+    return parsed
+
+
+def _default_totp_secret() -> str:
+    import pyotp  # noqa: PLC0415
+
+    return pyotp.random_base32(length=32)
+
+
 @dataclass(slots=True)
 class MFAService:
     """Orchestrate protected TOTP enrollment and replay-safe verification."""
 
-    store: MFAStore
+    credentials: CredentialStore
+    store: Store | _SecurityStore
     secret_protector: SecretProtector
     policy: TOTPPolicy = field(default_factory=TOTPPolicy)
     issuer: str = "Litestar Security"
     clock: Callable[[], datetime] = field(default=utc_now, repr=False, compare=False)
-    secret_generator: Callable[[], str] = field(
-        default=lambda: pyotp.random_base32(length=32), repr=False, compare=False
-    )
+    secret_generator: Callable[[], str] = field(default=_default_totp_secret, repr=False, compare=False)
     identifiers: Callable[[], str] = field(default=lambda: token_urlsafe(18), repr=False, compare=False)
-    login_methods: LoginMethodStore | None = field(default=None, repr=False, compare=False)
     recovery_peppers: tuple[RecoveryCodePepper, ...] = field(default=(), repr=False)
     recovery_code_count: int = _RECOVERY_CODE_COUNT
     recovery_entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
     events: SecurityEventSink = field(default_factory=NoOpSecurityEventSink, repr=False, compare=False)
     event_ids: Callable[[], str] = field(default=new_event_id, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate structural capabilities and stable issuer configuration."""
         ensure_pyotp()
-        store = cast("object", self.store)
+        credentials = cast("object", self.credentials)
         secret_protector = cast("object", self.secret_protector)
-        login_methods = cast("object", self.login_methods)
-        if not isinstance(store, MFAStore):
-            message = "MFA service store must implement MFAStore"
+        if not isinstance(credentials, CredentialStore):
+            message = "MFA service credentials must implement CredentialStore"
             raise ImproperlyConfiguredException(detail=message)
+        if not callable(cast("object", self.clock)):
+            message = "MFA service clock must be callable"
+            raise ImproperlyConfiguredException(detail=message)
+        self._store = coerce_store(self.store, clock=self.clock, label="MFA service store")
         if not isinstance(secret_protector, SecretProtector):
             message = "MFA secret protector must implement SecretProtector"
-            raise ImproperlyConfiguredException(detail=message)
-        if login_methods is not None and not isinstance(login_methods, LoginMethodStore):
-            message = "MFA login methods must implement LoginMethodStore"
             raise ImproperlyConfiguredException(detail=message)
         if not strict_context_text(self.issuer):
             message = "MFA issuer must be non-blank text"
@@ -665,13 +567,23 @@ class MFAService:
                 expires_at=now + self.policy.enrollment_ttl,
             )
             totp = self._totp(secret, self.policy)
-            provisioning_uri = cast(
-                "_ProvisioningURICallable",
-                totp.provisioning_uri,  # pyright: ignore[reportUnknownMemberType] - PyOTP exposes untyped kwargs
-            )
+            provisioning_uri = cast("_ProvisioningURICallable", totp.provisioning_uri)
             uri = provisioning_uri(name=label, issuer_name=self.issuer)
-            await self.store.create_totp_enrollment(pending)
-        except Exception:  # noqa: BLE001 - sanitize application protector/store and entropy failures
+            payload = _encode_json({
+                "method_id": method_id,
+                "account_id": account_id,
+                "ciphertext": encode_base64url(protected.ciphertext),
+                "key_version": protected.key_version,
+                "policy": _encode_totp_policy(self.policy),
+                "created_at": pending.created_at.isoformat(),
+                "expires_at": pending.expires_at.isoformat(),
+            })
+            written = await self._store.put(
+                _TOTP_ENROLL_NAMESPACE, enrollment_id, payload, ttl=self.policy.enrollment_ttl, overwrite=False
+            )
+            if not written:
+                return VerificationUnavailable()
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         await emit_security_event(
             self.events,
@@ -706,22 +618,10 @@ class MFAService:
             if verified is None:
                 return InvalidCredentials()
             enrollment, counter = verified
-            login_method = LoginMethod(method_id=enrollment.method_id, kind="totp", created_at=now)
-            method = await self.store.activate_totp(
-                account_id,
-                enrollment_id,
-                accepted_counter=counter,
-                login_method=login_method,
-                event=SecurityEvent(
-                    event_id=self.event_ids(),
-                    occurred_at=now,
-                    operation=MFA_TOTP_VERIFY,
-                    outcome=OUTCOME_VERIFIED,
-                    account_id=account_id,
-                ),
-                now=now,
+            method = await self._commit_totp_activation(
+                account_id, enrollment_id, enrollment, counter=counter, now=now, recovery_digests=None
             )
-        except Exception:  # noqa: BLE001 - sanitize application protector/store failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if method is None:
             return InvalidCredentials()
@@ -748,22 +648,10 @@ class MFAService:
                 return InvalidCredentials()
             enrollment, counter = verified
             codes, digests = self._build_recovery_codes(account_id)
-            method = await self.store.activate_totp_with_recovery_codes(
-                account_id,
-                enrollment_id,
-                accepted_counter=counter,
-                codes=digests,
-                login_method=LoginMethod(method_id=enrollment.method_id, kind="totp", created_at=now),
-                event=SecurityEvent(
-                    event_id=self.event_ids(),
-                    occurred_at=now,
-                    operation=MFA_TOTP_VERIFY,
-                    outcome=OUTCOME_VERIFIED,
-                    account_id=account_id,
-                ),
-                now=now,
+            method = await self._commit_totp_activation(
+                account_id, enrollment_id, enrollment, counter=counter, now=now, recovery_digests=digests
             )
-        except Exception:  # noqa: BLE001 - sanitize application protector, entropy, and store failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if method is None:
             return InvalidCredentials()
@@ -804,27 +692,33 @@ class MFAService:
         """
         try:
             now = aware_utc_time(self.clock())
-            method = await self.store.get_totp_method(account_id, method_id)
-            if method is None:
+            record = await self.credentials.get(account_id, "totp", method_id)
+            if record is None:
                 return InvalidCredentials()
+            method = _decode_totp_method(record)
             secret = await self._recover_secret(account_id, method_id, method.protected_secret)
             counter = self._accepted_counter(secret, code, now, method.policy)
             if counter is None or counter <= method.last_accepted_counter:
                 return InvalidCredentials()
-            if not await self.store.advance_totp_counter(method_id, accepted_counter=counter, now=now):
-                return InvalidCredentials()
-        except Exception:  # noqa: BLE001 - sanitize application protector/store failures
-            return VerificationUnavailable()
-        await emit_security_event(
-            self.events,
-            SecurityEvent(
+            updated_data = dict(record.data)
+            updated_data["last_accepted_counter"] = counter
+            updated_data["last_used_at"] = now.isoformat()
+            updated = replace(record, data=updated_data, version=record.version + 1, updated_at=now)
+            event = SecurityEvent(
                 event_id=self.event_ids(),
                 occurred_at=now,
                 operation=MFA_TOTP_VERIFY,
                 outcome=OUTCOME_VERIFIED,
                 account_id=account_id,
-            ),
-        )
+            )
+            committed = await self.credentials.compare_and_update(
+                account_id, "totp", method_id, expected_version=record.version, updated=updated, event=event
+            )
+            if not committed:
+                return InvalidCredentials()
+        except Exception:  # noqa: BLE001
+            return VerificationUnavailable()
+        await emit_security_event(self.events, event)
         return AuthenticationEvidence(mechanism="totp", slot="mfa", authenticated_at=now, methods=frozenset({"totp"}))
 
     async def verify_any_totp(
@@ -833,7 +727,7 @@ class MFAService:
         """Verify a TOTP code against candidate active TOTP methods.
 
         When ``method_ids`` is omitted, active ``kind == "totp"`` methods are
-        loaded from ``self.login_methods``. Verification stops on the first
+        loaded from ``self.credentials``. Verification stops on the first
         matching method; a method that cannot be checked does not block the
         remaining candidates.
 
@@ -847,13 +741,10 @@ class MFAService:
             failure when no candidate matched and at least one could not be checked.
         """
         if method_ids is None:
-            login_methods = self.login_methods
-            if login_methods is None:
-                return InvalidCredentials()
             try:
-                methods = await login_methods.list_methods(account_id)
-                candidates = tuple(sorted(method.method_id for method in methods if method.kind == "totp"))
-            except Exception:  # noqa: BLE001 - sanitize application login-method store failures
+                records = await self.credentials.list_for_account(account_id, kind="totp")
+                candidates = tuple(sorted(record.credential_id for record in records))
+            except Exception:  # noqa: BLE001
                 return VerificationUnavailable()
         else:
             candidates = tuple(method_ids)
@@ -879,19 +770,20 @@ class MFAService:
         try:
             now = aware_utc_time(self.clock())
             codes, digests = self._build_recovery_codes(account_id)
-            await self.store.replace_recovery_codes(account_id, digests, now=now)
-        except Exception:  # noqa: BLE001 - sanitize application store, clock, and entropy failures
-            return VerificationUnavailable()
-        await emit_security_event(
-            self.events,
-            SecurityEvent(
+            record = _build_recovery_set_record(account_id, digests, now=now)
+            event = SecurityEvent(
                 event_id=self.event_ids(),
                 occurred_at=now,
                 operation=MFA_RECOVERY_REPLACE,
                 outcome=OUTCOME_UPDATED,
                 account_id=account_id,
-            ),
-        )
+            )
+            created = await self.credentials.create(record, replace_existing=True, event=event)
+            if not created:
+                return VerificationUnavailable()
+        except Exception:  # noqa: BLE001
+            return VerificationUnavailable()
+        await emit_security_event(self.events, event)
         return RecoveryCodeGrant(codes=codes)
 
     async def consume_recovery_code(
@@ -907,28 +799,45 @@ class MFAService:
             Recovery evidence, generic invalid credentials, or operational failure.
         """
         try:
-            now = aware_utc_time(self.clock())
             version = self._recovery_code_version(code)
             pepper = next((candidate for candidate in self.recovery_peppers if candidate.key_version == version), None)
             if pepper is None:
                 return InvalidCredentials()
             digest = self._recovery_digest(pepper, account_id, code)
-            if not await self.store.consume_recovery_code(account_id, digest, now=now):
-                return InvalidCredentials()
         except (TypeError, ValueError):
             return InvalidCredentials()
-        except Exception:  # noqa: BLE001 - sanitize application store and clock failures
-            return VerificationUnavailable()
-        await emit_security_event(
-            self.events,
-            SecurityEvent(
+        try:
+            now = aware_utc_time(self.clock())
+            record = await self.credentials.get(account_id, "recovery_set", _RECOVERY_SET_ID)
+            if record is None:
+                return InvalidCredentials()
+            parsed = _parse_recovery_entries(record.data.get("digests"))
+            matched_index = self._match_recovery_digest(parsed, version=version, digest=digest)
+            event = SecurityEvent(
                 event_id=self.event_ids(),
                 occurred_at=now,
                 operation=MFA_RECOVERY_CONSUME,
                 outcome=OUTCOME_VERIFIED,
                 account_id=account_id,
-            ),
-        )
+            )
+            committed = matched_index is not None and await self.credentials.compare_and_update(
+                account_id,
+                "recovery_set",
+                _RECOVERY_SET_ID,
+                expected_version=record.version,
+                updated=replace(
+                    record,
+                    data={"digests": [entry for index, entry in enumerate(parsed) if index != matched_index]},
+                    version=record.version + 1,
+                    updated_at=now,
+                ),
+                event=event,
+            )
+            if not committed:
+                return InvalidCredentials()
+        except Exception:  # noqa: BLE001
+            return VerificationUnavailable()
+        await emit_security_event(self.events, event)
         return AuthenticationEvidence(
             mechanism="recovery-code", slot="mfa", authenticated_at=now, methods=frozenset({"recovery-code"})
         )
@@ -945,9 +854,6 @@ class MFAService:
         Returns:
             The atomic revocation result or sanitized operational failure.
         """
-        login_methods = self.login_methods
-        if login_methods is None:
-            return VerificationUnavailable()
         try:
             now = aware_utc_time(self.clock())
             event = SecurityEvent(
@@ -957,9 +863,74 @@ class MFAService:
                 outcome=OUTCOME_REVOKED,
                 account_id=account_id,
             )
-            return await login_methods.revoke_login_method(account_id, method_id, require_remaining=True, event=event)
-        except Exception:  # noqa: BLE001 - sanitize application login-method store failures
+            return await self.credentials.remove(account_id, "totp", method_id, require_remaining=True, event=event)
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
+
+    async def _commit_totp_activation(
+        self,
+        account_id: str,
+        enrollment_id: str,
+        enrollment: PendingTOTPEnrollment,
+        *,
+        counter: int,
+        now: datetime,
+        recovery_digests: tuple[RecoveryCodeDigest, ...] | None,
+    ) -> TOTPMethod | None:
+        popped = await self._store.pop(_TOTP_ENROLL_NAMESPACE, enrollment_id)
+        if popped is None:
+            return None
+        totp_record = CredentialState(
+            credential_id=enrollment.method_id,
+            account_id=account_id,
+            kind="totp",
+            data=_encode_totp_credential_data(
+                enrollment.protected_secret, enrollment.policy, last_accepted_counter=counter, last_used_at=now
+            ),
+            version=0,
+            created_at=now,
+        )
+        additional: tuple[CredentialState, ...] = ()
+        replace_additional = False
+        if recovery_digests is not None:
+            additional = (_build_recovery_set_record(account_id, recovery_digests, now=now),)
+            replace_additional = True
+        event = SecurityEvent(
+            event_id=self.event_ids(),
+            occurred_at=now,
+            operation=MFA_TOTP_VERIFY,
+            outcome=OUTCOME_VERIFIED,
+            account_id=account_id,
+        )
+        created = await self.credentials.create(
+            totp_record,
+            event=event,
+            replace_existing=False,
+            additional=additional,
+            replace_additional=replace_additional,
+        )
+        if not created:
+            return None
+        return TOTPMethod(
+            method_id=enrollment.method_id,
+            account_id=account_id,
+            protected_secret=enrollment.protected_secret,
+            policy=enrollment.policy,
+            last_accepted_counter=counter,
+            created_at=now,
+            last_used_at=now,
+        )
+
+    @staticmethod
+    def _match_recovery_digest(entries: list[dict[str, str]], *, version: str, digest: bytes) -> int | None:
+        version_bytes = version.encode("utf-8")
+        matched_index: int | None = None
+        for index, entry in enumerate(entries):
+            digest_matches = compare_digest(bytes.fromhex(entry["digest"]), digest)
+            version_matches = compare_digest(entry["pepper_version"].encode("utf-8"), version_bytes)
+            if digest_matches and version_matches and matched_index is None:
+                matched_index = index
+        return matched_index
 
     async def _recover_secret(self, account_id: str, method_id: str, protected: ProtectedSecret) -> str:
         associated_data = self._totp_associated_data(account_id, method_id, protected.key_version)
@@ -971,8 +942,11 @@ class MFAService:
     async def _verify_pending_totp(
         self, account_id: str, enrollment_id: str, code: str, *, now: datetime
     ) -> tuple[PendingTOTPEnrollment, int] | None:
-        enrollment = await self.store.get_totp_enrollment(enrollment_id)
-        if enrollment is None or enrollment.account_id != account_id or enrollment.expires_at <= now:
+        raw = await self._store.get(_TOTP_ENROLL_NAMESPACE, enrollment_id)
+        if raw is None:
+            return None
+        enrollment = _decode_pending_enrollment(enrollment_id, raw)
+        if enrollment.account_id != account_id or enrollment.expires_at <= now:
             return None
         secret = await self._recover_secret(account_id, enrollment.method_id, enrollment.protected_secret)
         counter = self._accepted_counter(secret, code, now, enrollment.policy)
@@ -1006,8 +980,10 @@ class MFAService:
             raise ValueError
 
     @staticmethod
-    def _totp(secret: str, policy: TOTPPolicy) -> "pyotp.TOTP":  # pyright: ignore[reportPrivateImportUsage]
-        return pyotp.TOTP(  # pyright: ignore[reportPrivateImportUsage]
+    def _totp(secret: str, policy: TOTPPolicy) -> "pyotp.TOTP":
+        import pyotp  # noqa: PLC0415
+
+        return pyotp.TOTP(
             secret, digits=policy.digits, digest=_ALGORITHMS[policy.algorithm], interval=policy.period_seconds
         )
 
@@ -1096,16 +1072,18 @@ class MFAService:
 class StepUpService:
     """Issue and consume opaque grants bound to one authenticated transport."""
 
-    store: StepUpStore
+    store: Store | _SecurityStore
     ttl: timedelta = _DEFAULT_STEP_UP_TTL
     clock: Callable[[], datetime] = field(default=utc_now, repr=False, compare=False)
     entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate the atomic store and bounded grant lifetime."""
-        if not isinstance(cast("object", self.store), StepUpStore):
-            message = "Step-up service store must implement StepUpStore"
+        """Validate the security store and bounded grant lifetime."""
+        if not callable(cast("object", self.clock)):
+            message = "Step-up service clock must be callable"
             raise ImproperlyConfiguredException(detail=message)
+        self._store = coerce_store(self.store, clock=self.clock, label="Step-up service store")
         if not timedelta() < self.ttl <= _MAXIMUM_STEP_UP_TTL:
             message = "Step-up grant lifetime must be positive and at most fifteen minutes"
             raise ImproperlyConfiguredException(detail=message)
@@ -1145,23 +1123,36 @@ class StepUpService:
             raw_value = cast("object", self.entropy(_STEP_UP_TOKEN_BYTES))
             if not isinstance(raw_value, bytes) or len(raw_value) != _STEP_UP_TOKEN_BYTES:
                 return VerificationUnavailable()
-            raw = raw_value
-            token = encode_random(raw)
+            token = encode_random(raw_value)
             expires_at = now + self.ttl
-            await self.store.put(
-                StepUpGrantState(
-                    grant_digest=sha256(token.encode("ascii")).digest(),
-                    transport_digest=sha256(transport_binding).digest(),
-                    principal_id=principal_id,
-                    security_epoch=security_epoch,
-                    purpose=purpose,
-                    methods=evidence.methods,
-                    traits=evidence.traits,
-                    authenticated_at=now,
-                    expires_at=expires_at,
-                )
+            grant_digest = sha256(token.encode("ascii")).digest()
+            record = StepUpGrantState(
+                grant_digest=grant_digest,
+                transport_digest=sha256(transport_binding).digest(),
+                principal_id=principal_id,
+                security_epoch=security_epoch,
+                purpose=purpose,
+                methods=evidence.methods,
+                traits=evidence.traits,
+                authenticated_at=now,
+                expires_at=expires_at,
             )
-        except Exception:  # noqa: BLE001 - sanitize application stores, clocks, and entropy failures
+            payload = _encode_json({
+                "transport_digest": record.transport_digest.hex(),
+                "principal_id": record.principal_id,
+                "security_epoch": record.security_epoch,
+                "purpose": record.purpose,
+                "methods": sorted(record.methods),
+                "traits": sorted(record.traits),
+                "authenticated_at": record.authenticated_at.isoformat(),
+                "expires_at": record.expires_at.isoformat(),
+            })
+            written = await self._store.put(
+                _STEP_UP_NAMESPACE, grant_digest.hex(), payload, ttl=self.ttl, overwrite=False
+            )
+            if not written:
+                return VerificationUnavailable()
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return StepUpCredential(token=token, purpose=purpose, expires_at=expires_at)
 
@@ -1184,23 +1175,28 @@ class StepUpService:
             now = aware_utc_time(self.clock())
             if (
                 not strict_context_text(token)
+                or not token.isascii()
                 or not strict_context_text(principal_id)
                 or not valid_security_epoch(security_epoch)
                 or not strict_context_text(purpose)
                 or not transport_binding
             ):
                 return InvalidCredentials()
-            record = await self.store.consume(
-                sha256(token.encode("ascii")).digest(),
-                principal_id=principal_id,
-                security_epoch=security_epoch,
-                purpose=purpose,
-                transport_digest=sha256(transport_binding).digest(),
-                now=now,
-            )
-        except Exception:  # noqa: BLE001 - sanitize application store and clock failures
+            grant_digest = sha256(token.encode("ascii")).digest()
+            raw = await self._store.pop(_STEP_UP_NAMESPACE, grant_digest.hex())
+            if raw is None:
+                return InvalidCredentials()
+            record = _decode_step_up_grant(raw, grant_digest=grant_digest)
+            presented_transport = sha256(transport_binding).digest()
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
-        if record is None:
+        if (
+            record.expires_at <= now
+            or record.principal_id != principal_id
+            or record.security_epoch != security_epoch
+            or record.purpose != purpose
+            or not compare_digest(record.transport_digest, presented_transport)
+        ):
             return InvalidCredentials()
         return AuthenticationEvidence(
             mechanism="step-up",

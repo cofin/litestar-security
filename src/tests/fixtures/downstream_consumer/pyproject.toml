@@ -17,8 +17,3 @@ testpaths = ["tests"]
 [tool.mypy]
 files = ["src", "tests"]
 strict = true
-
-[tool.pyright]
-include = ["src", "tests"]
-pythonVersion = "3.10"
-typeCheckingMode = "strict"

@@ -4,11 +4,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from re import escape
 from secrets import token_hex
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from warnings import catch_warnings, simplefilter
 
 import pytest
-from litestar import Litestar, Router, WebSocket, asgi, get, websocket
+from litestar import Controller, Litestar, Router, WebSocket, asgi, get, websocket
 from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
 from litestar.exceptions import ImproperlyConfiguredException, LitestarWarning
@@ -19,8 +19,8 @@ from litestar.static_files import create_static_files_router
 from litestar.testing import TestClient
 from litestar.types import Receive, Scope, Send
 
-from litestar_security import PublicController, SecureController, SecurityConfig, SecurityPlugin
-from litestar_security.authentication import AuthenticationMechanism, SecurityRuntimePlan, required
+from litestar_security import SecurityConfig, SecurityPlugin
+from litestar_security.authentication import AuthenticationMechanism, SecurityRuntimePlan, public, required
 from tests.fixtures.auth_stubs import HeaderAuthenticator, HeaderResolver, HeaderSlot, http_handler
 
 if TYPE_CHECKING:
@@ -259,15 +259,17 @@ def test_router_level_exclude_from_auth_with_child_handler_override() -> None:
 
 
 def test_router_level_exclude_from_auth_with_child_controller_override() -> None:
-    class ProtectedController(SecureController):
+    class ProtectedController(Controller):
         path = "/secure"
+        opt: ClassVar = {"auth": required()}
 
         @get("/resource", sync_to_thread=False)
         def resource(self) -> str:
             return "secure"
 
-    class OpenController(PublicController):
+    class OpenController(Controller):
         path = "/open"
+        opt: ClassVar = {"auth": public()}
 
         @get("/resource", sync_to_thread=False)
         def resource(self) -> str:

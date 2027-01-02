@@ -16,8 +16,7 @@ from inspect import iscoroutinefunction
 from time import perf_counter
 from typing import cast
 
-from typing_extensions import Self
-
+from litestar_security._typing import Self
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationOutcome,
@@ -48,15 +47,11 @@ class OpaqueTokenCachePolicy:
 
     def __post_init__(self) -> None:
         """Require positive, bounded cache lifetime and capacity."""
-        if (
-            not isinstance(self.ttl, timedelta)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            or self.ttl <= timedelta(0)
-            or self.ttl > _MAXIMUM_TTL
-        ):
+        if not isinstance(self.ttl, timedelta) or self.ttl <= timedelta(0) or self.ttl > _MAXIMUM_TTL:
             raise_config("Opaque token cache TTL must be positive and at most 5 minutes")
         if (
             isinstance(self.maximum_entries, bool)
-            or not isinstance(self.maximum_entries, int)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+            or not isinstance(self.maximum_entries, int)
             or not 1 <= self.maximum_entries <= _MAXIMUM_ENTRIES_CAP
         ):
             raise_config("Opaque token cache maximum_entries must be positive and bounded")
@@ -240,7 +235,7 @@ class CachedOpaqueTokenVerifier:
             outcome = await self._verifier.verify(token, now=now)
         except asyncio.CancelledError:
             return _UNAVAILABLE
-        except Exception:  # noqa: BLE001 - sanitize wrapped verifier failures
+        except Exception:  # noqa: BLE001
             return _UNAVAILABLE
         finally:
             current = self._in_flight.get(digest)

@@ -13,7 +13,7 @@ from typing import Any, ClassVar, Literal, cast
 
 import anyio.lowlevel
 import click
-import httpx2
+import httpx
 import jwt
 import pytest
 from click.testing import CliRunner
@@ -55,21 +55,25 @@ from litestar.openapi.plugins import JsonRenderPlugin, SwaggerRenderPlugin
 from litestar.openapi.spec import Components, OpenAPIResponse, SecurityScheme
 from litestar.plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
 from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
-from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_400_BAD_REQUEST
+from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_400_BAD_REQUEST, HTTP_503_SERVICE_UNAVAILABLE
+from litestar.stores.memory import MemoryStore
 from litestar.testing import AsyncTestClient, TestClient
 from litestar.types import ASGIApp, Receive, Scope, Send
 
 import litestar_security.accounts as accounts_module
 from litestar_security import (
+    BaseSecurityStore,
     MFAConfig,
     PasskeyConfig,
-    PublicController,
-    SecureController,
+    RateLimitRule,
+    RouteSecurity,
+    SecretKeyRing,
     SecurityConfig,
     SecurityPlugin,
-    SecurityRouteConfig,
     __version__,
     csp_nonce,
+    requires_role,
+    requires_scope,
 )
 from litestar_security._cli import register, security_group
 from litestar_security._compat import (
@@ -79,9 +83,11 @@ from litestar_security._compat import (
     HAS_TYPE_DEPENDENCY,
     iter_http_handlers,
     resolve_security,
+    type_dependency_type,
 )
 from litestar_security._docs import RouteDocs
 from litestar_security._dto import wire_struct
+from litestar_security._openapi import OWNED_ROUTE_OPT_KEY
 from litestar_security.accounts import (
     Argon2PasswordHasher,
     LifecycleAccepted,
@@ -112,8 +118,10 @@ from litestar_security.accounts import (
     WebAuthnOptions,
     build_mfa_routes,
 )
+from litestar_security.accounts._access_tokens import revoke_access_token
 from litestar_security.accounts._mfa_login import MFARequired
 from litestar_security.accounts._records import LocalAccountState
+from litestar_security.accounts._recovery import build_password_credential
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -152,14 +160,11 @@ from litestar_security.providers.jwt import (
     SigningKey,
     VerificationKey,
 )
+from litestar_security.providers.oauth import OAuthConfig, OAuthProviderRegistration, ProtectedResourceConfig
 from litestar_security.providers.oidc import ServiceTokenConfig
 from litestar_security.schema import RouteError, WirePolicy
 from litestar_security.testing import InMemorySecurityBackend
-from litestar_security.websocket import (
-    InMemoryWebSocketConnectTokenStore,
-    WebSocketConnectTokenIssuer,
-    WebSocketSecurityConfig,
-)
+from litestar_security.websocket import WebSocketConnectTokenIssuer, WebSocketSecurityConfig
 from tests.fixtures.accounts import PasswordLogin as AccountPasswordLogin
 from tests.fixtures.auth_stubs import (
     build_provider,
@@ -198,7 +203,7 @@ def test_static_security_headers_cover_success_and_error_responses_without_dupli
     assert missing.status_code == 404
     assert missing.headers["x-content-type-options"] == "nosniff"
     assert missing.headers["content-security-policy"] == "default-src 'self'"
-    assert len(app.before_send) == 1
+    assert [hook.__name__ for hook in app.before_send] == ["add_static_headers", "apply_route_headers"]
 
 
 def test_nonce_csp_dependency_matches_fresh_response_header() -> None:
@@ -227,7 +232,7 @@ def test_nonce_csp_dependency_matches_fresh_response_header() -> None:
     assert len(first_nonce) >= 22
     assert f"'nonce-{first_nonce}'" in first.headers["content-security-policy"]
     assert f"'nonce-{second_nonce}'" in second.headers["content-security-policy"]
-    assert len(app.before_send) == 1
+    assert [hook.__name__ for hook in app.before_send] == ["add_csp_header", "apply_route_headers"]
 
 
 def test_security_headers_reject_application_ownership_collisions() -> None:
@@ -266,8 +271,12 @@ async def test_nonce_csp_hook_is_idempotent_and_replaces_response_conflicts() ->
     )
     app_config = plugin.on_app_init(AppConfig())
     assert plugin.on_app_init(app_config) is app_config
-    assert len(app_config.before_send) == 2
-    assert len(plugin._headers_hooks) == 2  # noqa: SLF001 - repeated init must not duplicate managed hooks
+    assert [hook.__name__ for hook in app_config.before_send] == [
+        "add_static_headers",
+        "add_csp_header",
+        "apply_route_headers",
+    ]
+    assert len(plugin._headers_hooks) == 3  # noqa: SLF001
     hook = next(entry for entry in app_config.before_send if entry.__name__ == "add_csp_header")
     scope = cast("Any", {"type": "http"})
 
@@ -357,7 +366,7 @@ def test_chapter_seven_provider_configs_register_native_openapi_schemes() -> Non
             identity_resolver=resolver,  # type: ignore[arg-type]
             jwks=jwks,
         ),
-        service_token=ServiceTokenConfig(
+        bearer=ServiceTokenConfig(
             issuer="https://id.example.com",
             audiences=frozenset({"service-api"}),
             allowed_algorithms=frozenset({"ES256"}),
@@ -389,13 +398,9 @@ def test_chapter_seven_provider_configs_register_native_openapi_schemes() -> Non
                 "Assertion header injected by Google IAP; normal API clients must not supply this value manually."
             ),
         ),
-        "service-jwt": SecurityScheme(type="http", scheme="bearer", bearer_format="JWT"),
+        "bearer": SecurityScheme(type="http", scheme="bearer", bearer_format="JWT"),
     }
-    assert app.openapi_schema.paths["/protected"].get.security == [
-        {"APIKey": []},
-        {"GoogleIAP": []},
-        {"service-jwt": []},
-    ]
+    assert app.openapi_schema.paths["/protected"].get.security == [{"APIKey": []}, {"GoogleIAP": []}, {"bearer": []}]
     assert config.jwks_providers == (jwks,)
     reused = AppConfig(openapi_config=None)
     assert plugin.on_app_init(reused) is reused
@@ -485,7 +490,7 @@ class _FederatedIAPResolver:
 def test_two_iap_mechanisms_verify_their_own_header_issuer_and_audience(
     proxy_claims: dict[str, object] | None,
     workload_claims: dict[str, object] | None,
-    swap_headers: bool,  # noqa: FBT001 - pytest parametrize fixture
+    swap_headers: bool,  # noqa: FBT001
     expected_status: int,
     expected_body: dict[str, object] | None,
 ) -> None:
@@ -548,7 +553,7 @@ def test_two_iap_mechanisms_verify_their_own_header_issuer_and_audience(
     assert config.jwks_providers == (jwks,)
 
 
-def _compiler_config(  # noqa: PLR0913
+def _compiler_config(
     *,
     names: tuple[str, ...] = ("a", "b"),
     scheme_names: dict[str, str] | None = None,
@@ -769,7 +774,7 @@ class _RouteStepUpService:
         if self.failure == "issue":
             return InvalidCredentials()
         return StepUpCredential(
-            token="step-up-grant",  # noqa: S106 - deterministic opaque fixture token
+            token="step-up-grant",  # noqa: S106
             purpose="settings",
             expires_at=datetime(2026, 7, 27, 0, 5, tzinfo=timezone.utc),
         )
@@ -810,12 +815,18 @@ class _RouteLocalAuth:
 
     password_reauthentication = PasswordReauthentication()
 
-    async def passkey_login(
+    async def verified_login(
         self, request: object, account_id: str, *, transport: str | None, evidence: object
     ) -> object:
-        del request, transport, evidence
+        del request, evidence
         if self.failure:
             return InvalidCredentials()
+        if transport == "tokens":
+            return accounts_module.TokenPair(
+                access_token="e30.e30.YQ",  # noqa: S106
+                refresh_token="rt_aWlpaWlpaWlpaWlpaWlpaQ.c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M",  # noqa: S106
+                expires_in=60,
+            )
         return LocalAccount(account_id=account_id)
 
 
@@ -951,9 +962,7 @@ def test_generated_mfa_handlers_delegate_every_success_path_and_shape_safe_respo
         )
         assert (
             client.post(
-                "/auth/step-up/totp-enroll",
-                headers=authenticated,
-                json={"method": "totp", "credential": "123456", "method_id": "method-1"},
+                "/auth/step-up/totp-enroll", headers=authenticated, json={"method": "totp", "credential": "123456"}
             ).status_code
             == 401
         )
@@ -1001,20 +1010,14 @@ def test_generated_mfa_handlers_delegate_every_success_path_and_shape_safe_respo
         assert authentication_options.status_code == HTTP_200_OK
         assert (
             client.post(
-                "/auth/passkeys/authentication/verify",
-                json={"account_id": "user", "response": "{}", "transport": "tokens"},
+                "/auth/passkeys/authentication/verify", json={"account_id": "user", "response": "{}"}
             ).status_code
             == 401
         )
         assert (
             client.post(
                 "/auth/passkeys/authentication/verify",
-                json={
-                    "account_id": "user",
-                    "response": "{}",
-                    "binding": authentication_options.json()["binding"],
-                    "transport": "tokens",
-                },
+                json={"account_id": "user", "response": "{}", "binding": authentication_options.json()["binding"]},
             ).status_code
             == HTTP_200_OK
         )
@@ -1031,7 +1034,7 @@ def test_generated_mfa_handlers_delegate_every_success_path_and_shape_safe_respo
         assert inventory.headers["pragma"] == "no-cache"
 
 
-def test_generated_mfa_handlers_sanitize_service_and_binding_failures() -> None:  # noqa: PLR0915 - one route-family failure matrix
+def test_generated_mfa_handlers_sanitize_service_and_binding_failures() -> None:  # noqa: PLR0915
     mfa = _RouteMFAService()
     passkeys = _RoutePasskeyService()
     step_up = _RouteStepUpService()
@@ -1222,9 +1225,7 @@ def test_generated_step_up_purposes_constrain_factors_deny_by_default(purpose: s
             f"/auth/step-up/{purpose}", headers=authenticated, json={"method": "password", "credential": "secret"}
         )
         weak = client.post(
-            f"/auth/step-up/{purpose}",
-            headers=authenticated,
-            json={"method": "totp", "method_id": "m1", "credential": "123456"},
+            f"/auth/step-up/{purpose}", headers=authenticated, json={"method": "totp", "credential": "123456"}
         )
         unknown = client.post(
             "/auth/step-up/settings", headers=authenticated, json={"method": "password", "credential": "secret"}
@@ -1578,7 +1579,7 @@ def test_generated_mfa_completion_routes_follow_local_auth_transport_and_csrf_mo
             if transport == "session":
                 return LocalAccount(account_id="account-1")
             return accounts_module.TokenPair(
-                access_token="e30.e30.YQ",  # noqa: S106 - compact public test JWT
+                access_token="e30.e30.YQ",  # noqa: S106
                 refresh_token="rt_aWlpaWlpaWlpaWlpaWlpaQ.c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M",  # noqa: S106
                 expires_in=60,
             )
@@ -1690,115 +1691,63 @@ def test_generated_token_mfa_completion_surfaces_controlled_login_mfa_rate_limit
     assert response.headers["retry-after"] == "7"
 
 
-def _feature_test_ports() -> tuple[object, object, object, object]:
+def _feature_test_ports() -> tuple[InMemorySecurityBackend, object]:
     async def none(*_args: object, **_kwargs: object) -> None:
         return None
 
-    async def false(*_args: object, **_kwargs: object) -> bool:
-        return False
-
-    async def empty(*_args: object, **_kwargs: object) -> tuple[object, ...]:
-        return ()
-
-    mfa_store = SimpleNamespace(
-        create_totp_enrollment=none,
-        get_totp_enrollment=none,
-        activate_totp=none,
-        activate_totp_with_recovery_codes=none,
-        get_totp_method=none,
-        advance_totp_counter=false,
-        replace_recovery_codes=none,
-        consume_recovery_code=false,
-        list_methods=empty,
-        register_login_method=none,
-        revoke_login_method=none,
-        put=none,
-        consume=none,
-    )
     protector = SimpleNamespace(active_key_version="v1", protect=none, unprotect=none)
-    passkey_store = SimpleNamespace(
-        add_credential=false,
-        get_credential=none,
-        record_assertion=none,
-        list_credentials=none,
-        rename_credential=none,
-        list_methods=empty,
-        register_login_method=none,
-        revoke_login_method=none,
-    )
-    challenge_store = SimpleNamespace(put=none, consume=none)
-    return mfa_store, protector, passkey_store, challenge_store
+    return InMemorySecurityBackend(), protector
 
 
 def test_plugin_mfa_route_registration_validates_ownership_and_is_idempotent() -> None:
-    mfa_store, protector, passkey_store, challenge_store = _feature_test_ports()
-    disabled = MFAConfig(store=mfa_store, secret_protector=protector, register_routes=False)
+    backend, protector = _feature_test_ports()
+    disabled = MFAConfig(
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=cast("Any", protector),
+        register_routes=False,
+    )
     app_config = AppConfig()
     SecurityPlugin(SecurityConfig(mfa=disabled))._configure_mfa_routes(app_config)  # noqa: SLF001
     assert app_config.route_handlers == []
 
     recovery_peppers = (accounts_module.RecoveryCodePepper("v1", b"p" * 32),)
     enabled = MFAConfig(
-        store=mfa_store,
-        secret_protector=protector,
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=cast("Any", protector),
         recovery_peppers=recovery_peppers,
-        login_methods=cast("Any", mfa_store),
     )
     with pytest.raises(ImproperlyConfiguredException, match="local authentication"):
         SecurityPlugin(SecurityConfig(mfa=enabled))._configure_mfa_routes(AppConfig())  # noqa: SLF001
 
     local_auth = _local_session_auth(binding=SessionBindingConfig(pepper=b"b" * 32, max_age=600))
-    no_step_store = SimpleNamespace(**{
-        name: getattr(mfa_store, name)
-        for name in (
-            "create_totp_enrollment",
-            "get_totp_enrollment",
-            "activate_totp",
-            "activate_totp_with_recovery_codes",
-            "get_totp_method",
-            "advance_totp_counter",
-            "replace_recovery_codes",
-            "consume_recovery_code",
-        )
-    })
-    without_step = MFAConfig(
-        store=no_step_store,
-        secret_protector=protector,
-        recovery_peppers=recovery_peppers,
-        login_methods=cast("Any", mfa_store),
-    )
+    without_step = MFAConfig(recovery_peppers=recovery_peppers)
     with pytest.raises(ImproperlyConfiguredException, match="StepUpStore"):
         SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=without_step))._configure_mfa_routes(  # noqa: SLF001
             AppConfig()
         )
 
     passkeys = PasskeyConfig(
-        store=passkey_store,
-        challenge_store=challenge_store,
         rp_id="example.com",
         origins=("https://example.com",),
-        login_methods=cast("Any", passkey_store),
-        step_up_store=mfa_store,
+        credentials=backend.credentials,
+        store=backend.store,
         route_prefix="/other",
     )
     with pytest.raises(ImproperlyConfiguredException, match="route prefix"):
-        SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=enabled, passkeys=passkeys))._configure_mfa_routes(  # noqa: SLF001 - validates the plugin construction invariant directly
+        SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=enabled, passkeys=passkeys))._configure_mfa_routes(  # noqa: SLF001
             AppConfig()
         )
     object.__setattr__(enabled, "step_up_service", object())
     with pytest.raises(ImproperlyConfiguredException, match="StepUpService"):
-        SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=enabled))._configure_mfa_routes(  # noqa: SLF001 - validates the plugin construction invariant directly
+        SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=enabled))._configure_mfa_routes(  # noqa: SLF001
             AppConfig()
         )
-    object.__setattr__(enabled, "step_up_service", accounts_module.StepUpService(cast("Any", mfa_store)))
+    object.__setattr__(enabled, "step_up_service", accounts_module.StepUpService(backend.store))
 
     passkeys = PasskeyConfig(
-        store=passkey_store,
-        challenge_store=challenge_store,
-        rp_id="example.com",
-        origins=("https://example.com",),
-        login_methods=cast("Any", passkey_store),
-        step_up_store=mfa_store,
+        rp_id="example.com", origins=("https://example.com",), credentials=backend.credentials, store=backend.store
     )
     plugin = SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=enabled, passkeys=passkeys))
     app_config = AppConfig()
@@ -1809,19 +1758,19 @@ def test_plugin_mfa_route_registration_validates_ownership_and_is_idempotent() -
 
 async def test_plugin_binds_login_mfa_before_local_route_caching_and_gates_password_login() -> None:
     """The MFA-login service is installed before generated local routes can cache."""
-    mfa_store, protector, _passkey_store, _challenge_store = _feature_test_ports()
+    backend, protector = _feature_test_ports()
     mfa = MFAConfig(
-        store=mfa_store,
-        secret_protector=protector,
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=cast("Any", protector),
         recovery_peppers=(accounts_module.RecoveryCodePepper("v1", b"p" * 32),),
-        login_methods=cast("Any", mfa_store),
         require_at_login=True,
         register_routes=False,
     )
     local_auth = _local_session_auth()
     plugin = SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=mfa))
 
-    plugin._configure_mfa_login()  # noqa: SLF001 - assert composition order directly
+    plugin._configure_mfa_login()  # noqa: SLF001
 
     assert local_auth.mfa_login is not None
     assert local_auth.local_auth_service.mfa_login is local_auth.mfa_login
@@ -1845,8 +1794,12 @@ async def test_plugin_binds_login_mfa_before_local_route_caching_and_gates_passw
 
 
 def _routed_local_session_auth() -> Any:
+    backend = InMemorySecurityBackend()
     return LocalAuth.session(
-        accounts=cast("Any", _local_session_accounts()),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        store=backend.store,
         secrets=_local_auth_secrets(),
         binding=SessionBindingConfig(pepper=b"binding-pepper-for-plugin-tests!", max_age=600),
     )
@@ -1866,46 +1819,42 @@ def test_local_auth_caches_one_generated_router_per_wire_policy() -> None:
 
 def test_plugin_builds_generated_routes_with_the_configured_wire_policy() -> None:
     local_auth = _routed_local_session_auth()
-    plugin = SecurityPlugin(SecurityConfig(local_auth=local_auth, wire_rename="camel"))
+    plugin = SecurityPlugin(SecurityConfig(local_auth=local_auth, wire=WirePolicy(rename="camel")))
     app_config = AppConfig()
 
-    plugin._configure_local_auth_routes(app_config)  # noqa: SLF001 - plugin composition boundary
+    plugin._configure_local_auth_routes(app_config)  # noqa: SLF001
 
     assert app_config.route_handlers == [local_auth.build_route_handlers(wire=WirePolicy(rename="camel"))[0]]
 
 
 def test_plugin_mfa_login_binding_validates_configuration_and_is_idempotent() -> None:
-    mfa_store, protector, _passkey_store, _challenge_store = _feature_test_ports()
+    backend, protector = _feature_test_ports()
     peppers = (accounts_module.RecoveryCodePepper("v1", b"p" * 32),)
     mfa = MFAConfig(
-        store=mfa_store,
-        secret_protector=protector,
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=cast("Any", protector),
         recovery_peppers=peppers,
-        login_methods=cast("Any", mfa_store),
         require_at_login=True,
     )
     local_auth = _local_session_auth()
     plugin = SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=mfa))
 
-    plugin._configure_mfa_login()  # noqa: SLF001 - plugin composition boundary
+    plugin._configure_mfa_login()  # noqa: SLF001
     bound = local_auth.mfa_login
-    plugin._configure_mfa_login()  # noqa: SLF001 - same config is intentionally idempotent
+    plugin._configure_mfa_login()  # noqa: SLF001
     assert local_auth.mfa_login is bound
 
-    cached_auth = LocalAuth.session(
-        accounts=cast("Any", _local_session_accounts()),
-        secrets=_local_auth_secrets(),
-        binding=SessionBindingConfig(pepper=b"binding-pepper-for-plugin-tests!", max_age=600),
-    )
+    cached_auth = _routed_local_session_auth()
     cached_auth.build_route_handlers()
     with pytest.raises(ImproperlyConfiguredException, match="route handlers"):
         cached_auth.bind_mfa_login(mfa)
 
     other = MFAConfig(
-        store=mfa_store,
-        secret_protector=protector,
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=cast("Any", protector),
         recovery_peppers=peppers,
-        login_methods=cast("Any", mfa_store),
         require_at_login=True,
     )
     with pytest.raises(ImproperlyConfiguredException, match="already bound"):
@@ -1914,15 +1863,21 @@ def test_plugin_mfa_login_binding_validates_configuration_and_is_idempotent() ->
 
 def test_local_auth_mfa_binding_rejects_disabled_or_incomplete_capabilities() -> None:
     """A local profile may bind login MFA only from an enabled, fully configured MFA graph."""
-    mfa_store, protector, _passkey_store, _challenge_store = _feature_test_ports()
+    backend, protector = _feature_test_ports()
     local_auth = _local_session_auth()
-    disabled = MFAConfig(store=mfa_store, secret_protector=protector, require_at_login=False, register_routes=False)
+    disabled = MFAConfig(
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=cast("Any", protector),
+        require_at_login=False,
+        register_routes=False,
+    )
 
     with pytest.raises(ImproperlyConfiguredException, match="require_at_login"):
         local_auth.bind_mfa_login(disabled)
 
-    incomplete = SimpleNamespace(require_at_login=True, login_challenge_store=object(), mfa_service=object())
-    with pytest.raises(ImproperlyConfiguredException, match="configured challenge and MFA services"):
+    incomplete = SimpleNamespace(require_at_login=True, mfa_service=object())
+    with pytest.raises(ImproperlyConfiguredException, match="MFAService"):
         local_auth.bind_mfa_login(cast("Any", incomplete))
 
 
@@ -1930,42 +1885,27 @@ def test_local_auth_mfa_binding_rejects_disabled_or_incomplete_capabilities() ->
     ("kwargs", "match"),
     [
         ({"require_at_login": cast("Any", 1)}, "require_at_login must be boolean"),
-        ({"require_at_login": True, "login_challenge_store": object()}, "MFALoginChallengeStore"),
-        ({"require_at_login": True}, "recovery-code peppers and a login-method store"),
+        ({"route_prefix": "relative"}, "MFA route prefix"),
+        ({"step_up_factors": {"custom": lambda *_args: None}}, "async callback"),
+        ({"step_up_purposes": {"delete": ["totp"]}}, "frozenset"),
     ],
 )
-def test_mfa_login_config_requires_a_valid_challenge_store_and_dependencies(
-    kwargs: dict[str, object], match: str
-) -> None:
-    mfa_store, protector, _passkey_store, _challenge_store = _feature_test_ports()
+def test_mfa_login_config_requires_valid_deferred_settings(kwargs: dict[str, object], match: str) -> None:
     with pytest.raises(ImproperlyConfiguredException, match=match):
-        MFAConfig(store=mfa_store, secret_protector=protector, register_routes=False, **kwargs)  # type: ignore[arg-type]
+        MFAConfig(register_routes=False, **kwargs)  # type: ignore[arg-type]
 
 
-def test_plugin_mfa_login_allows_explicit_store_override_and_requires_local_auth() -> None:
-    mfa_store, protector, _passkey_store, _challenge_store = _feature_test_ports()
-
-    class OverrideStore:
-        async def put(self, _challenge: object) -> None:
-            return None
-
-        async def consume(self, *_args: object, **_kwargs: object) -> None:
-            return None
-
-    override = OverrideStore()
-    mfa = MFAConfig(
-        store=mfa_store,
-        secret_protector=protector,
-        login_challenge_store=override,
-        recovery_peppers=(accounts_module.RecoveryCodePepper("v1", b"p" * 32),),
-        login_methods=cast("Any", mfa_store),
-        require_at_login=True,
-        register_routes=False,
-    )
-    assert mfa.login_challenge_store is override
+def test_plugin_mfa_login_derives_secrets_via_bind_runtime_and_requires_local_auth() -> None:
+    backend, _ = _feature_test_ports()
+    ring = SecretKeyRing.from_secret(b"s" * 32)
+    mfa = MFAConfig(require_at_login=True, register_routes=False)
+    bound = mfa.bind_runtime(credentials=backend.credentials, store=backend.store, secret=ring)
+    assert bound.mfa_service is not None
+    assert bound.step_up_service is not None
+    assert len(bound.recovery_peppers) == 1
 
     with pytest.raises(ImproperlyConfiguredException, match="local authentication"):
-        SecurityPlugin(SecurityConfig(mfa=mfa))._configure_mfa_login()  # noqa: SLF001
+        SecurityPlugin(SecurityConfig(mfa=bound))._configure_mfa_login()  # noqa: SLF001
 
 
 def _local_session_accounts() -> Any:
@@ -2021,7 +1961,7 @@ class _BareSessionMiddleware(SessionMiddleware[Any], ASGIMiddleware):
 _BareSessionMiddleware.__call__ = ASGIMiddleware.__call__  # type: ignore[method-assign]
 
 
-def _native_session_backend(  # noqa: PLR0913
+def _native_session_backend(
     kind: Literal["client", "server"],
     *,
     key: str = "native-session",
@@ -2050,8 +1990,12 @@ def _native_session_backend(  # noqa: PLR0913
 
 
 def _local_session_auth(*, binding: SessionBindingConfig | None = None) -> Any:
+    backend = InMemorySecurityBackend()
     return LocalAuth.session(
-        accounts=cast("Any", _local_session_accounts()),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        store=backend.store,
         secrets=_local_auth_secrets(),
         binding=binding or SessionBindingConfig(pepper=b"binding-pepper-for-plugin-tests!", max_age=600),
         register_routes=False,
@@ -2302,9 +2246,9 @@ def test_typed_controller_auth_resolves_through_native_route_registration() -> N
     async def application_handler() -> None:
         return None
 
-    class Accounts(SecureController):
+    class Accounts(Controller):
         path = "/accounts"
-        auth = required("b")
+        opt: ClassVar = {"auth": required("b")}
 
         @get("/owned")
         async def owned(self) -> None:
@@ -2314,8 +2258,9 @@ def test_typed_controller_auth_resolves_through_native_route_registration() -> N
         async def handler_override(self) -> None:
             return None
 
-    class Health(PublicController):
+    class Health(Controller):
         path = "/health"
+        opt: ClassVar = {"auth": public()}
 
         @get("/")
         async def health(self) -> None:
@@ -2575,6 +2520,47 @@ def test_public_csrf_cookie_and_header_exemption_validation_boundaries() -> None
         )
 
 
+@pytest.mark.parametrize(("path", "method"), [("/hybrid", "GET"), ("/session-only", "POST"), ("/both", "POST")])
+def test_non_exempt_routes_omit_exclude_from_csrf_opt(path: str, method: str) -> None:
+    @post("/hybrid", auth=any_of("a", "session"))
+    async def hybrid() -> None:
+        return None
+
+    @get("/hybrid", auth=any_of("a", "session"))
+    async def safe_hybrid() -> None:
+        return None
+
+    @post("/session-only", auth=required("session"))
+    async def session_only() -> None:
+        return None
+
+    @post("/both", auth=all_of("a", "session"))
+    async def both() -> None:
+        return None
+
+    _, middleware = _native_session_backend("server", secure=False)
+    config = replace(
+        _compiler_config(names=("a", "session"), session_names=frozenset({"session"})),
+        csrf_exempt_header_credentials=True,
+    )
+    app = Litestar(
+        route_handlers=[hybrid, safe_hybrid, session_only, both],
+        csrf_config=CSRFConfig(secret=token_hex()),
+        middleware=[middleware],
+        openapi_config=None,
+        plugins=[SecurityPlugin(config)],
+    )
+    handler = next(
+        h
+        for route in app.routes
+        if isinstance(route, HTTPRoute) and route.path == path
+        for h in route.route_handlers
+        if method in h.http_methods
+    )
+    assert _http_plan(app, path, method).csrf_header_exemption is False
+    assert "exclude_from_csrf" not in handler.opt
+
+
 @pytest.mark.parametrize(
     "cookie", [None, "native-session", "native-session-0", "csrftoken", "aux-cookie", "preferences"]
 )
@@ -2626,18 +2612,9 @@ async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presen
     assert _http_plan(app, "/session-only", "POST").csrf_header_exemption is False
     assert _http_plan(app, "/both", "POST").csrf_header_exemption is False
     assert _http_plan(app, "/explicit", "POST").csrf_header_exemption is False
-    for path, method in (("/hybrid", "GET"), ("/session-only", "POST"), ("/both", "POST")):
-        handler = next(
-            h
-            for route in app.routes
-            if isinstance(route, HTTPRoute) and route.path == path
-            for h in route.route_handlers
-            if method in h.http_methods
-        )
-        assert "exclude_from_csrf" not in handler.opt
     async with (
         app.lifespan(),
-        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client,
     ):
         assert (await client.get("/hybrid", headers={"x-auth-a": "valid"})).status_code == 200
         assert "csrftoken" in client.cookies
@@ -2662,46 +2639,58 @@ async def test_header_csrf_exemption_uses_verified_credentials_and_cookie_presen
 async def test_hybrid_bearer_csrf_exemption_respects_access_token_revocation(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    state: bool | VerificationUnavailable = False
-    lookups: list[tuple[str, str]] = []
+    fail_lookup = False
+    lookups: list[str] = []
 
-    class Revocations:
-        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
-            lookups.append((jti, subject))
-            return state
+    class Revocations(MemoryStore):
+        async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+            lookups.append(key)
+            if fail_lookup:
+                msg = "store down"
+                raise RuntimeError(msg)
+            return await super().get(key, renew_for=renew_for)
+
+    revocations = Revocations()
 
     @post("/hybrid", auth=any_of("session", "bearer"))
     async def hybrid() -> None:
         return None
 
-    accounts = InMemorySecurityBackend().accounts
+    backend = InMemorySecurityBackend()
     now = datetime.now(timezone.utc)
-    password = "test-local-password"  # noqa: S105 - synthetic local account
-    registered = await accounts.register(
+    password = "test-local-password"  # noqa: S105
+    registered = await backend.accounts.create_account(
         RegistrationCommand("person@example.com"),
-        await Argon2PasswordHasher().hash(password),
-        invitation_digest=None,
-        verification=None,
+        verified=True,
         now=now,
         event=SecurityEvent("test-registration", now, "registration", "created"),
     )
     assert registered.account is not None
+    await backend.credentials.create(
+        build_password_credential(registered.account.account_id, await Argon2PasswordHasher().hash(password), now),
+        event=SecurityEvent("test-password", now, "password", "created"),
+    )
     binding = SessionBindingConfig(pepper=b"b" * 32, max_age=600)
     private_key, _public_key = jwt_key_material["EdDSA"]
     local = LocalAuth.hybrid(
-        accounts=accounts,
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         secrets=_local_auth_secrets(refresh=True),
         binding=binding,
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="test-api",  # noqa: S106 - public JWT audience
-        access_token_revocation=Revocations(),
+        token_audience="test-api",  # noqa: S106
+        access_token_revocation=revocations,
     )
     assert local.access_token_issuer is not None
     issued = await local.access_token_issuer.issue(registered.account)
     assert isinstance(issued, accounts_module.LocalAccessToken)
+    jti = cast("str", jwt.decode(issued.access_token, options={"verify_signature": False})["jti"])
     headers = {"authorization": f"Bearer {issued.access_token}"}
     _, middleware = _native_session_backend("server")
     csrf_secret = token_hex()
@@ -2728,13 +2717,15 @@ async def test_hybrid_bearer_csrf_exemption_respects_access_token_revocation(
         del client.cookies["csrftoken"]
         assert (await client.post("/hybrid", headers=headers)).status_code == 403
         client.cookies.clear()
-        state = True
+        assert await revoke_access_token(
+            revocations, jti=jti, subject=registered.account.account_id, expires_at=now + timedelta(minutes=10), now=now
+        )
         assert (await client.post("/hybrid", headers=headers)).status_code == 401
         client.cookies.clear()
-        state = VerificationUnavailable()
+        fail_lookup = True
         assert (await client.post("/hybrid", headers=headers)).status_code == 503
     assert len(lookups) == 4
-    assert set(lookups) == {(lookups[0][0], registered.account.account_id)}
+    assert all(key.endswith(f":revoked_jti:{jti}") for key in lookups)
 
 
 def test_http_methods_and_options_receive_distinct_compiled_plans() -> None:
@@ -3046,9 +3037,9 @@ def test_exclude_rejects_competing_authentication_policy() -> None:
 
 
 def test_exclude_follows_nearest_owner_precedence() -> None:
-    class Excluded(SecureController):
+    class Excluded(Controller):
         path = "/excluded"
-        auth: ClassVar[AuthenticationPolicy] = exclude()
+        opt: ClassVar = {"auth": exclude()}
 
         @get("/owned")
         async def owned(self) -> None:
@@ -3423,40 +3414,19 @@ def test_account_dto_annotations_resolve_during_native_openapi_generation() -> N
 def test_disabled_registration_adds_no_route_and_lifecycle_response_uses_native_202_schema(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    capabilities = SimpleNamespace(**{
-        name: lambda: None
-        for name in (
-            "compare_and_replace_password",
-            "consume_and_reset",
-            "consume_and_verify",
-            "create_family",
-            "current_epoch",
-            "find_for_login",
-            "get_by_id",
-            "get_password_state",
-            "issue",
-            "issue_absent",
-            "list_methods",
-            "prepare_rotation",
-            "register_login_method",
-            "replace_password_and_bump_epoch",
-            "revoke_family",
-            "revoke_for_account",
-            "revoke_login_method",
-            "revoke_token",
-            "revoke_token_for_account",
-            "rotate",
-        )
-    })
+    backend = InMemorySecurityBackend()
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth = LocalAuth.tokens(
-        accounts=cast("Any", capabilities),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://issuer.example",
             active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-client",  # noqa: S106 - public JWT audience
+        token_audience="local-client",  # noqa: S106
         registration=RegistrationPolicy.disabled(),
     )
     disabled = Litestar(
@@ -3499,10 +3469,10 @@ def test_disabled_registration_adds_no_route_and_lifecycle_response_uses_native_
 
 @pytest.mark.parametrize("registration_mode", ["disabled", "public", "invite"])
 @pytest.mark.parametrize("mode", ["session", "tokens", "hybrid"])
-def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa: PLR0915
+def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa: C901, PLR0915
     mode: str, registration_mode: str, jwt_key_material: Mapping[str, tuple[bytes, bytes]]
 ) -> None:
-    accounts = cast("Any", _local_session_accounts())
+    backend = InMemorySecurityBackend()
     registration = {
         "disabled": RegistrationPolicy.disabled(),
         "public": RegistrationPolicy.public(),
@@ -3510,7 +3480,9 @@ def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa
     }[registration_mode]
     private_key, _public_key = jwt_key_material["EdDSA"]
     config_kwargs: dict[str, object] = {
-        "accounts": accounts,
+        "accounts": backend.accounts,
+        "credentials": backend.credentials,
+        "store": backend.store,
         "secrets": _local_auth_secrets(refresh=mode != "session"),
         "registration": registration,
         "route_prefix": "/identity",
@@ -3518,17 +3490,20 @@ def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa
     session_middleware: DefineMiddleware | SessionMiddleware[Any] | None = None
     csrf_config: CSRFConfig | None = None
     if mode in {"session", "hybrid"}:
-        config_kwargs["binding"] = SessionBindingConfig(pepper=b"b" * 32, max_age=600)
+        config_kwargs.update(sessions=backend.sessions, binding=SessionBindingConfig(pepper=b"b" * 32, max_age=600))
         session_middleware = _native_session_backend("client")[1]
         csrf_config = CSRFConfig(secret=token_hex())
     if mode in {"tokens", "hybrid"}:
         config_kwargs.update(
+            refresh_tokens=backend.refresh_tokens,
             key_ring=LocalKeyRing(
                 issuer="https://local.example",
                 active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
             ),
-            token_audience="local-client",  # noqa: S106 - public JWT audience
+            token_audience="local-client",  # noqa: S106
         )
+    if registration_mode == "invite":
+        config_kwargs["invitations"] = backend.invitations
     local_auth = getattr(LocalAuth, mode)(**config_kwargs)
     app = Litestar(
         route_handlers=[],
@@ -3616,15 +3591,19 @@ def test_generated_local_routes_are_mode_explicit_native_and_admin_free(  # noqa
 def test_custom_local_controllers_keep_services_without_generated_routes(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
+    backend = InMemorySecurityBackend()
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth = LocalAuth.tokens(
-        accounts=cast("Any", _local_session_accounts()),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-client",  # noqa: S106 - public JWT audience
+        token_audience="local-client",  # noqa: S106
         register_routes=False,
     )
     app = Litestar(
@@ -4186,7 +4165,7 @@ def test_route_compiler_rejects_invalid_metadata_and_conflicting_private_plan() 
 
 def test_openapi_controller_and_invalid_custom_router_metadata_use_native_ownership() -> None:
     if HAS_OWNERSHIP_LAYERS:
-        from litestar.openapi.controller import OpenAPIController  # noqa: PLC0415 - Litestar 2 only
+        from litestar.openapi.controller import OpenAPIController  # noqa: PLC0415
 
         class TestOpenAPIController(OpenAPIController):
             path = "/legacy-docs"
@@ -4253,33 +4232,190 @@ def test_plugin_traverses_direct_controller_and_leaves_unknown_handlers_to_lites
     assert set(app_config.dependencies) == expected_deps
 
 
-def test_plugin_registers_runtime_contract_idempotently() -> None:
-    plugin = SecurityPlugin()
+def test_plugin_registers_runtime_contract_idempotently(jwt_key_material: Mapping[str, tuple[bytes, bytes]]) -> None:
+    es_private, _es_public = jwt_key_material["ES256"]
+    ring = LocalKeyRing(
+        issuer="https://issuer.example",
+        active_signing_key=SigningKey(key_id="k1", algorithm="ES256", private_key=es_private),
+    )
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            local_jwks=LocalJWKSConfig(key_set=ring.verification_key_set),
+            protected_resource=ProtectedResourceConfig(resource="https://api.example.com"),
+        )
+    )
     app_config = AppConfig()
 
     assert plugin.on_app_init(app_config) is app_config
     providers = dict(app_config.dependencies)
     middleware = list(app_config.middleware)
     namespace = dict(app_config.signature_namespace)
+    initial_handlers = list(app_config.route_handlers)
 
     assert set(providers) >= {"current_user", "principal", "security_context", "websocket_connect_tokens"}
     assert len(middleware) == 1
     assert isinstance(middleware[0], SecurityMiddlewareWrapper)
-    assert namespace == {
+    expected_namespace: dict[str, object] = {
         "CurrentUser": CurrentUser,
         "Principal": Principal,
         "SecurityContext": SecurityContext,
         "WebSocketConnectTokenIssuer": WebSocketConnectTokenIssuer,
     }
+    if HAS_TYPE_DEPENDENCY:
+        expected_namespace["TypeDependency"] = type_dependency_type()
+    assert namespace == expected_namespace
+    assert len(initial_handlers) == 2
 
     assert plugin.on_app_init(app_config) is app_config
     assert app_config.dependencies == providers
     assert app_config.middleware == middleware
     assert app_config.signature_namespace == namespace
+    assert len(app_config.route_handlers) == 2
+    tokens = [
+        cast("Mapping[str, object]", getattr(entry, "opt", {})).get(OWNED_ROUTE_OPT_KEY)
+        for entry in app_config.route_handlers
+    ]
+    assert len(set(tokens)) == 2
+
+
+@pytest.mark.skipif(not HAS_TYPE_DEPENDENCY, reason="Litestar 3 TypeDependency only")
+@pytest.mark.parametrize("dep_key", [Principal, SecurityContext, WebSocketConnectTokenIssuer])
+@pytest.mark.parametrize("owner", ["application", "router", "controller", "handler"])
+def test_plugin_rejects_competing_type_providers(dep_key: type[Any], owner: str) -> None:
+    competing = build_provider(lambda: None, key="competing", sync_to_thread=False)
+    app_config = AppConfig()
+    if owner == "application":
+        cast("dict[Any, Any]", app_config.dependencies)[dep_key] = competing
+    elif owner == "router":
+        app_config.route_handlers = [
+            Router(path="/r", route_handlers=[], dependencies=cast("Any", {dep_key: competing}))
+        ]
+    elif owner == "controller":
+
+        class CompetingController(Controller):
+            path = "/c"
+            dependencies = cast("Any", {dep_key: competing})
+
+            @get("/")
+            async def index(self) -> None:
+                return None
+
+        app_config.route_handlers = [CompetingController]
+    else:
+
+        @get("/h", dependencies=cast("Any", {dep_key: competing}))
+        async def competing_handler() -> None:
+            return None
+
+        app_config.route_handlers = [competing_handler]
+
+    with pytest.raises(ImproperlyConfiguredException, match=owner):
+        SecurityPlugin().on_app_init(app_config)
+
+
+@pytest.mark.skipif(not HAS_TYPE_DEPENDENCY, reason="Litestar 3 TypeDependency only")
+def test_plugin_preserves_user_type_dependency_namespace_override() -> None:
+    sentinel = object()
+    app_config = AppConfig(signature_namespace={"TypeDependency": sentinel})
+
+    SecurityPlugin().on_app_init(app_config)
+
+    assert app_config.signature_namespace["TypeDependency"] is sentinel
+
+
+def test_sibling_plugin_late_http_route_receives_csrf_and_openapi_security() -> None:
+    class LateRoutePlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            @post("/sibling-late", sync_to_thread=False)
+            def sibling_late() -> dict[str, str]:
+                return {"status": "ok"}
+
+            app_config.route_handlers.append(sibling_late)
+            return app_config
+
+    app = Litestar(
+        route_handlers=[],
+        csrf_config=CSRFConfig(secret=token_hex()),
+        openapi_config=OpenAPIConfig(title="Sibling", version="1.0"),
+        plugins=[SecurityPlugin(_compiler_config(names=("a",))), LateRoutePlugin()],
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/sibling-late", headers={"x-auth-a": "valid"})
+        assert response.status_code == HTTP_201_CREATED
+        assert response.json() == {"status": "ok"}
+        schema = client.get("/schema/openapi.json").json()
+        assert schema["paths"]["/sibling-late"]["post"]["security"] == [{"a": []}]
+
+
+def test_plugin_caches_generated_routers_by_wire_policy_and_dependency_scope() -> None:
+    local_auth = _routed_local_session_auth()
+    plugin = SecurityPlugin(SecurityConfig(local_auth=local_auth))
+    app_scope_config = AppConfig()
+    handler_scope_config = AppConfig()
+    setattr(handler_scope_config, "dependency_scopes", ("handler",))  # noqa: B010
+
+    plugin._configure_local_auth_routes(app_scope_config)  # noqa: SLF001
+    plugin._configure_local_auth_routes(handler_scope_config)  # noqa: SLF001
+
+    key_app = (plugin.config.wire_policy(), "app")
+    key_handler = (plugin.config.wire_policy(), "handler")
+    assert set(plugin._local_auth_route_handlers) == {key_app, key_handler}  # noqa: SLF001
+    assert plugin._local_auth_route_handlers[key_app] is not plugin._local_auth_route_handlers[key_handler]  # noqa: SLF001
+    assert app_scope_config.route_handlers == list(plugin._local_auth_route_handlers[key_app])  # noqa: SLF001
+    assert handler_scope_config.route_handlers == list(plugin._local_auth_route_handlers[key_handler])  # noqa: SLF001
+
+
+def test_closing_lifespan_refcounts_nested_startup_failure_and_reenterable_doubles() -> None:
+    events: list[str] = []
+    fail_warmup = False
+
+    class ReenterableProvider:
+        async def select_key(
+            self, issuer: str, jwks_uri: str, kid: str, algorithm: str, *, now: datetime
+        ) -> InvalidCredentials:
+            del issuer, jwks_uri, kid, algorithm, now
+            return InvalidCredentials()
+
+        async def warmup(self, *, now: datetime) -> VerificationUnavailable | None:
+            del now
+            events.append("warmup")
+            return VerificationUnavailable() if fail_warmup else None
+
+        async def aclose(self) -> None:
+            events.append("close")
+
+    plugin = SecurityPlugin(
+        SecurityConfig(jwks_providers=(cast("Any", ReenterableProvider()),), jwks_warmup_failure="fail_startup")
+    )
+    app = Litestar([], plugins=[plugin])
+    nested_app = Litestar([], plugins=[plugin])
+
+    with TestClient(app):
+        assert events == ["warmup"]
+        with TestClient(nested_app):
+            assert events == ["warmup"]
+        assert events == ["warmup"]
+    assert events == ["warmup", "close"]
+
+    events.clear()
+    fail_warmup = True
+    with (
+        pytest.RaisesGroup(ImproperlyConfiguredException, flatten_subgroups=True, allow_unwrapped=True),
+        TestClient(app),
+    ):
+        pass
+    assert events == ["warmup", "close"]
+
+    events.clear()
+    fail_warmup = False
+    with TestClient(app):
+        assert events == ["warmup"]
+    assert events == ["warmup", "close"]
 
 
 def test_plugin_injects_websocket_connect_token_issuer_from_scope() -> None:
-    store = InMemoryWebSocketConnectTokenStore()
+    store = MemoryStore()
 
     def clock() -> datetime:
         return datetime(2026, 8, 4, tzinfo=timezone.utc)
@@ -4513,7 +4649,7 @@ def test_local_session_cookie_names_must_be_pairwise_distinct(
         "readable-native",
     ],
 )
-def test_local_session_backend_constraints(  # noqa: PLR0913
+def test_local_session_backend_constraints(
     scopes: set[ScopeType],
     native_max_age: int,
     binding_max_age: int,
@@ -4640,16 +4776,19 @@ def test_local_session_native_backends_have_registry_and_openapi_parity(
 def test_local_token_profile_registers_one_composite_bearer_and_native_openapi(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    capabilities = _local_session_accounts()
+    backend = InMemorySecurityBackend()
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth = LocalAuth.tokens(
-        accounts=cast("Any", capabilities),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-api",  # noqa: S106 - public JWT audience
+        token_audience="local-api",  # noqa: S106
     )
 
     @get("/token")
@@ -4675,14 +4814,17 @@ def test_local_token_profile_registers_one_composite_bearer_and_native_openapi(
     }
 
 
-def test_local_token_profile_extends_one_existing_composite_bearer_owner(
+def test_local_token_profile_composes_with_security_config_bearer(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    capabilities = _local_session_accounts()
+    backend = InMemorySecurityBackend()
     local_private_key, _local_public_key = jwt_key_material["EdDSA"]
     _external_private_key, external_public_key = jwt_key_material["RS256"]
     local_auth = LocalAuth.tokens(
-        accounts=cast("Any", capabilities),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
@@ -4700,9 +4842,6 @@ def test_local_token_profile_extends_one_existing_composite_bearer_owner(
             key=external_public_key,
         ),
     )
-    physical_slot, mechanism_value = CompositeBearerConfig(mechanism_name="bearer", slots=(external_slot,)).build(
-        cast("Any", _CompilerResolver()), scheme_name="bearer"
-    )
 
     @get("/token")
     async def token_handler() -> None:
@@ -4712,7 +4851,9 @@ def test_local_token_profile_extends_one_existing_composite_bearer_owner(
         route_handlers=[token_handler],
         openapi_config=OpenAPIConfig(title="Test", version="1.0"),
         plugins=[
-            SecurityPlugin(SecurityConfig(slots=(physical_slot,), mechanisms=(mechanism_value,), local_auth=local_auth))
+            SecurityPlugin(
+                SecurityConfig(bearer=((external_slot, cast("Any", _CompilerResolver())),), local_auth=local_auth)
+            )
         ],
     )
     middleware = next(item for item in app.middleware if isinstance(item, SecurityMiddlewareWrapper))
@@ -4729,34 +4870,31 @@ def test_local_token_profile_extends_one_existing_composite_bearer_owner(
     }
 
 
-@pytest.mark.parametrize(
-    ("owner_kind", "match"),
-    [
-        ("slot_only", "exactly one composite bearer owner"),
-        ("standalone", "application's sole composite bearer owner"),
-        ("named_composite", "mechanism to be named 'bearer'"),
-    ],
-)
-def test_local_token_profile_rejects_a_second_bearer_owner(
+@pytest.mark.parametrize("owner_kind", ["slot_only", "standalone", "named_composite"])
+@pytest.mark.parametrize("source_kind", ["local_auth", "bearer"])
+def test_competing_manual_bearer_owner_fails_startup(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
     owner_kind: Literal["slot_only", "standalone", "named_composite"],
-    match: str,
+    source_kind: Literal["local_auth", "bearer"],
 ) -> None:
-    capabilities = _local_session_accounts()
+    backend = InMemorySecurityBackend()
     private_key, _public_key = jwt_key_material["EdDSA"]
     local_auth = LocalAuth.tokens(
-        accounts=cast("Any", capabilities),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         secrets=_local_auth_secrets(refresh=True),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="local-active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-api",  # noqa: S106 - public JWT audience
+        token_audience="local-api",  # noqa: S106
     )
+    assert local_auth.bearer_slot is not None
+    assert local_auth.bearer_resolver is not None
 
     if owner_kind == "named_composite":
-        assert local_auth.bearer_slot is not None
-        assert local_auth.bearer_resolver is not None
         physical_slot, composite = CompositeBearerConfig(
             mechanism_name="access", slots=(local_auth.bearer_slot,)
         ).build(local_auth.bearer_resolver, scheme_name="access")
@@ -4774,11 +4912,13 @@ def test_local_token_profile_rejects_a_second_bearer_owner(
             else ()
         )
 
-    with pytest.raises(ImproperlyConfiguredException, match=match):
-        Litestar(
-            route_handlers=[],
-            plugins=[SecurityPlugin(SecurityConfig(slots=slots, mechanisms=mechanisms, local_auth=local_auth))],
-        )
+    config = (
+        SecurityConfig(slots=slots, mechanisms=mechanisms, local_auth=local_auth)
+        if source_kind == "local_auth"
+        else SecurityConfig(slots=slots, mechanisms=mechanisms, bearer=local_auth.bearer_slot)
+    )
+    with pytest.raises(ImproperlyConfiguredException, match=r"authorization\.bearer"):
+        Litestar(route_handlers=[], plugins=[SecurityPlugin(config)])
 
 
 @pytest.mark.parametrize(
@@ -4867,7 +5007,7 @@ async def test_header_csrf_exemption_detects_bare_asgi_session_middleware_cookie
 
     async with (
         app.lifespan(),
-        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client,
     ):
         if cookie is not None:
             client.cookies.set(cookie, "present")
@@ -5230,6 +5370,9 @@ def test_local_auth_tokens_extends_opaque_only_composite_bearer(
     local_audience = "local-api"
     local_auth = LocalAuth.tokens(
         accounts=backend.accounts,
+        credentials=backend.credentials,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
         key_ring=key_ring,
         token_audience=local_audience,
         secrets=LocalAuthSecrets(
@@ -5261,10 +5404,7 @@ def test_local_auth_tokens_extends_opaque_only_composite_bearer(
         async def resolve(self, claims: OpaqueTokenClaims) -> Principal[object]:
             return Principal(id=f"opaque:{claims.subject}")
 
-    slot, mechanism = CompositeBearerConfig(
-        mechanism_name="bearer",
-        slots=(OpaqueTokenSlot(name="opaque", verifier=_OpaqueVerifier(), prefixes=("opaque.",)),),
-    ).build(opaque_resolver=_OpaqueResolver())
+    opaque_slot = OpaqueTokenSlot(name="opaque", verifier=_OpaqueVerifier(), prefixes=("opaque.",))
 
     @get("/me", auth=required("bearer"))
     async def me(request: Request) -> dict[str, str]:
@@ -5273,7 +5413,7 @@ def test_local_auth_tokens_extends_opaque_only_composite_bearer(
     app = Litestar(
         route_handlers=[me],
         openapi_config=OpenAPIConfig(title="API", version="1.0.0"),
-        plugins=[SecurityPlugin(SecurityConfig(slots=(slot,), mechanisms=(mechanism,), local_auth=local_auth))],
+        plugins=[SecurityPlugin(SecurityConfig(bearer=((opaque_slot, _OpaqueResolver()),), local_auth=local_auth))],
     )
     with TestClient(app) as client:
         opaque_resp = client.get("/me", headers={"Authorization": "Bearer opaque.valid"})
@@ -5291,7 +5431,7 @@ def test_configurable_plugin_route_configs_resolve_across_layers() -> None:
     post_v3 = cast("Any", post)
     router_v3 = cast("Any", Router)
 
-    @get_v3("/open", plugin_configs=[SecurityRouteConfig(auth=public())])
+    @get_v3("/open", plugin_configs=[RouteSecurity.public()])
     async def open_route() -> dict[str, str]:
         return {"status": "open"}
 
@@ -5299,34 +5439,32 @@ def test_configurable_plugin_route_configs_resolve_across_layers() -> None:
     async def inherited() -> dict[str, str]:
         return {"status": "excluded"}
 
-    @get_v3("/reauth", plugin_configs=[SecurityRouteConfig(auth=required("a"))])
+    @get_v3("/reauth", plugin_configs=[RouteSecurity.required("a")])
     async def reauth() -> dict[str, str]:
         return {"status": "reauth"}
 
-    @get_v3("/opt-in", plugin_configs=[SecurityRouteConfig(exclude_from_auth=False)])
+    @get_v3("/opt-in", plugin_configs=[RouteSecurity(exclude_from_auth=False)])
     async def opt_in() -> dict[str, str]:
         return {"status": "opt-in"}
 
-    @post_v3("/csrf-forced", plugin_configs=[SecurityRouteConfig(csrf_required=True)])
+    @post_v3("/csrf-forced", plugin_configs=[RouteSecurity(csrf_required=True)])
     async def csrf_forced() -> dict[str, str]:
         return {"status": "csrf"}
 
     class _ConfiguredController(Controller):
         path = "/ctrl"
-        plugin_configs = (SecurityRouteConfig(auth=public()),)
+        plugin_configs = (RouteSecurity.public(),)
 
         @get("/public")
         async def ctrl_public(self) -> dict[str, str]:
             return {"status": "ctrl"}
 
-        @get_v3("/locked", plugin_configs=[SecurityRouteConfig(auth=required("a"))])
+        @get_v3("/locked", plugin_configs=[RouteSecurity.required("a")])
         async def ctrl_locked(self) -> dict[str, str]:
             return {"status": "locked"}
 
     excluded_router = router_v3(
-        path="/excluded",
-        route_handlers=[inherited, reauth, opt_in],
-        plugin_configs=[SecurityRouteConfig(exclude_from_auth=True)],
+        path="/excluded", route_handlers=[inherited, reauth, opt_in], plugin_configs=[RouteSecurity.exempt()]
     )
     app = Litestar(
         route_handlers=[open_route, excluded_router, csrf_forced, _ConfiguredController],
@@ -5349,6 +5487,56 @@ def test_configurable_plugin_route_configs_resolve_across_layers() -> None:
 
 
 @pytest.mark.skipif(not HAS_CONFIGURABLE_PLUGIN, reason="Litestar 3 ConfigurablePlugin / PluginConfig only")
+def test_configurable_plugin_route_headers_and_replace_require() -> None:
+    """Verify native Litestar 3 RouteSecurity header overrides and require replacement."""
+    get_v3 = cast("Any", get)
+    router_v3 = cast("Any", Router)
+    admin = requires_role("admin")
+    reader = requires_scope("read")
+    override_headers = SecurityHeadersConfig(static={"X-Route-Override": "yes"})
+
+    @get_v3("/open", plugin_configs=[RouteSecurity.public()])
+    async def open_route() -> dict[str, str]:
+        return {"status": "open"}
+
+    @get_v3("/replace-req", plugin_configs=[RouteSecurity(require=(reader,), replace_require=True)])
+    async def replace_req() -> dict[str, str]:
+        return {"status": "replaced"}
+
+    @get_v3("/no-headers", plugin_configs=[RouteSecurity.public(headers=False)])
+    async def no_headers() -> dict[str, str]:
+        return {"status": "no-headers"}
+
+    @get_v3("/custom-headers", plugin_configs=[RouteSecurity.public(headers=override_headers)])
+    async def custom_headers() -> dict[str, str]:
+        return {"status": "custom-headers"}
+
+    guarded_router = router_v3(
+        path="/guarded",
+        route_handlers=[open_route, replace_req],
+        plugin_configs=[RouteSecurity.required("a", require=(admin,))],
+    )
+    plugin = SecurityPlugin(
+        replace(_compiler_config(names=("a",)), headers=SecurityHeadersConfig(static={"X-App-Security": "enabled"}))
+    )
+    app = Litestar(route_handlers=[guarded_router, no_headers, custom_headers], openapi_config=None, plugins=[plugin])
+    open_plan = plugin.plan_for(app.route_handler_method_map["/guarded/open"]["GET"])
+    replaced_plan = plugin.plan_for(app.route_handler_method_map["/guarded/replace-req"]["GET"])
+    assert open_plan is not None
+    assert open_plan.require == ()
+    assert replaced_plan is not None
+    assert replaced_plan.require == (reader,)
+
+    with TestClient(app) as client:
+        assert client.get("/guarded/open").status_code == HTTP_200_OK
+        assert client.get("/guarded/replace-req", headers={"x-auth-a": "valid"}).status_code == 403
+        assert "x-app-security" not in client.get("/no-headers").headers
+        overridden = client.get("/custom-headers")
+        assert "x-app-security" not in overridden.headers
+        assert overridden.headers["x-route-override"] == "yes"
+
+
+@pytest.mark.skipif(not HAS_CONFIGURABLE_PLUGIN, reason="Litestar 3 ConfigurablePlugin / PluginConfig only")
 def test_configurable_plugin_route_configs_reject_invalid_wiring() -> None:
     """Verify native Litestar 3 plugin_configs enforce missing-plugin, CSRF scope, and opt conflict errors."""
     get_v3 = cast("Any", get)
@@ -5356,7 +5544,7 @@ def test_configurable_plugin_route_configs_reject_invalid_wiring() -> None:
     router_v3 = cast("Any", Router)
     config = _compiler_config(names=("a",))
 
-    @get_v3("/open", plugin_configs=[SecurityRouteConfig(auth=public())])
+    @get_v3("/open", plugin_configs=[RouteSecurity.public()])
     async def open_route() -> dict[str, str]:
         return {"status": "open"}
 
@@ -5368,7 +5556,7 @@ def test_configurable_plugin_route_configs_reject_invalid_wiring() -> None:
         return None
 
     bad_router = router_v3(
-        path="/bad", route_handlers=[bad_outer_csrf], plugin_configs=[SecurityRouteConfig(csrf_required=True)]
+        path="/bad", route_handlers=[bad_outer_csrf], plugin_configs=[RouteSecurity(csrf_required=True)]
     )
     with pytest.raises(ImproperlyConfiguredException, match="individual HTTP route handlers"):
         Litestar(
@@ -5378,16 +5566,594 @@ def test_configurable_plugin_route_configs_reject_invalid_wiring() -> None:
             plugins=[SecurityPlugin(config)],
         )
 
-    @get_v3("/conflict", auth=public(), plugin_configs=[SecurityRouteConfig(auth=required("a"))])
+    @get_v3("/conflict", auth=public(), plugin_configs=[RouteSecurity.required("a")])
     async def conflict_route() -> None:
         return None
 
-    with pytest.raises(ImproperlyConfiguredException, match="both opt and SecurityRouteConfig"):
+    with pytest.raises(
+        ImproperlyConfiguredException, match="mixes opt and RouteSecurity policy keys on the same layer"
+    ):
         Litestar(route_handlers=[conflict_route], openapi_config=None, plugins=[SecurityPlugin(config)])
 
-    @websocket_v3("/ws-csrf", plugin_configs=[SecurityRouteConfig(csrf_required=True)])
+    @websocket_v3("/ws-csrf", plugin_configs=[RouteSecurity(csrf_required=True)])
     async def ws_csrf(socket: WebSocket) -> None:
         await socket.accept()
 
     with pytest.raises(ImproperlyConfiguredException, match="supported only on HTTP routes"):
         Litestar(route_handlers=[ws_csrf], openapi_config=None, plugins=[SecurityPlugin(config)])
+
+
+def test_route_security_compiles_plans_and_headers_across_litestar_versions() -> None:
+    """Verify RouteSecurity plan compilation, header overrides, and nonce CSP without Litestar 3 skips."""
+    admin = requires_role("admin")
+    reader = requires_scope("read")
+    nonce_headers = SecurityHeadersConfig(
+        static={"X-Route-Header": "applied"},
+        csp=ContentSecurityPolicy(directives={"script-src": ("'self'",)}, nonce_directives=("script-src",)),
+    )
+
+    class _GuardedController(Controller):
+        path = "/r"
+        plugin_configs = (RouteSecurity.required("a", require=(admin,)),)
+
+        @get("/open")
+        async def open_route(self) -> dict[str, str]:
+            return {"status": "open"}
+
+        @get("/exempt")
+        async def exempt_route(self) -> dict[str, str]:
+            return {"status": "exempt"}
+
+        @get("/merged")
+        async def merged_route(self) -> dict[str, str]:
+            return {"status": "merged"}
+
+        @get("/replaced")
+        async def replaced_route(self) -> dict[str, str]:
+            return {"status": "replaced"}
+
+        @get("/nonce")
+        async def nonce_route(self, csp_nonce: csp_nonce) -> dict[str, str]:
+            return {"nonce": csp_nonce}
+
+    cast("Any", _GuardedController.open_route).plugin_configs = [RouteSecurity.public()]
+    cast("Any", _GuardedController.exempt_route).plugin_configs = [RouteSecurity.exempt()]
+    cast("Any", _GuardedController.merged_route).plugin_configs = [RouteSecurity(require=(reader,))]
+    cast("Any", _GuardedController.replaced_route).plugin_configs = [
+        RouteSecurity(require=(reader,), replace_require=True)
+    ]
+    cast("Any", _GuardedController.nonce_route).plugin_configs = [RouteSecurity.public(headers=nonce_headers)]
+
+    plugin = SecurityPlugin(_compiler_config(names=("a",)))
+    app = Litestar(route_handlers=[_GuardedController], openapi_config=None, plugins=[plugin])
+
+    open_plan = plugin.plan_for(app.route_handler_method_map["/r/open"]["GET"])
+    exempt_plan = plugin.plan_for(app.route_handler_method_map["/r/exempt"]["GET"])
+    merged_plan = plugin.plan_for(app.route_handler_method_map["/r/merged"]["GET"])
+    replaced_plan = plugin.plan_for(app.route_handler_method_map["/r/replaced"]["GET"])
+    assert open_plan is not None
+    assert open_plan.require == ()
+    assert exempt_plan is not None
+    assert exempt_plan.require == ()
+    assert exempt_plan.bypass_authentication is True
+    assert merged_plan is not None
+    assert merged_plan.require == (admin, reader)
+    assert replaced_plan is not None
+    assert replaced_plan.require == (reader,)
+
+    with TestClient(app) as client:
+        assert client.get("/r/open").status_code == HTTP_200_OK
+        assert client.get("/r/exempt").status_code == HTTP_200_OK
+        assert client.get("/r/merged").status_code == 401
+        assert client.get("/r/merged", headers={"x-auth-a": "valid"}).status_code == 403
+        nonce_response = client.get("/r/nonce")
+
+    assert nonce_response.status_code == HTTP_200_OK
+    assert nonce_response.headers["x-route-header"] == "applied"
+    assert f"'nonce-{nonce_response.json()['nonce']}'" in nonce_response.headers["content-security-policy"]
+
+
+def test_route_security_header_disable_and_override_with_app_headers() -> None:
+    """Verify RouteSecurity(headers=False) strips app headers and custom headers override them."""
+    app_headers = SecurityHeadersConfig(static={"X-App-Security": "on"})
+    route_headers = SecurityHeadersConfig(static={"X-Route-Only": "yes"})
+
+    @get("/disabled")
+    async def disabled_route() -> dict[str, str]:
+        return {"status": "disabled"}
+
+    @get("/override")
+    async def override_route() -> dict[str, str]:
+        return {"status": "override"}
+
+    cast("Any", disabled_route).plugin_configs = [RouteSecurity.public(headers=False)]
+    cast("Any", override_route).plugin_configs = [RouteSecurity.public(headers=route_headers)]
+    plugin = SecurityPlugin(replace(_compiler_config(names=("a",)), headers=app_headers))
+    app = Litestar(route_handlers=[disabled_route, override_route], openapi_config=None, plugins=[plugin])
+
+    with TestClient(app) as client:
+        disabled = client.get("/disabled")
+        overridden = client.get("/override")
+
+    assert "x-app-security" not in disabled.headers
+    assert "x-app-security" not in overridden.headers
+    assert overridden.headers["x-route-only"] == "yes"
+
+
+def test_route_security_rate_limits_default_store_and_late_route_guard() -> None:
+    """Verify compiled rate_limits auto-bind the default store and guard late unbacked routes."""
+    limit = RateLimitRule(limit=1, window=timedelta(seconds=60))
+
+    @get("/limited")
+    async def limited_route() -> dict[str, str]:
+        return {"status": "limited"}
+
+    cast("Any", limited_route).plugin_configs = [RouteSecurity.public(rate_limits=(limit,))]
+    default_store_app = Litestar(
+        route_handlers=[limited_route], openapi_config=None, plugins=[SecurityPlugin(_compiler_config(names=("a",)))]
+    )
+    with TestClient(default_store_app) as client:
+        assert client.get("/limited").status_code == HTTP_200_OK
+        throttled = client.get("/limited")
+        assert throttled.status_code == 429
+        assert int(throttled.headers["retry-after"]) >= 1
+
+    class _RateLimitedController(Controller):
+        path = "/api"
+        plugin_configs = (RouteSecurity.public(rate_limits=(limit,)),)
+
+        @get("/disabled-limit")
+        async def disabled_limit_route(self) -> dict[str, str]:
+            return {"status": "ok"}
+
+    cast("Any", _RateLimitedController.disabled_limit_route).plugin_configs = [RouteSecurity(rate_limits=False)]
+    plugin = SecurityPlugin(_compiler_config(names=("a",)))
+    app = Litestar(route_handlers=[_RateLimitedController], openapi_config=None, plugins=[plugin])
+    plan = plugin.plan_for(app.route_handler_method_map["/api/disabled-limit"]["GET"])
+    assert plan is not None
+    assert plan.rate_limits is False
+
+    @get("/unbacked")
+    async def unbacked_route() -> dict[str, str]:
+        return {"status": "ok"}
+
+    unbacked_plugin = SecurityPlugin(_compiler_config(names=("a",)))
+    Litestar(route_handlers=[unbacked_route], openapi_config=None, plugins=[unbacked_plugin])
+
+    @get("/late-limited")
+    async def late_limited_route() -> dict[str, str]:
+        return {"status": "late"}
+
+    cast("Any", late_limited_route).plugin_configs = [RouteSecurity.public(rate_limits=(limit,))]
+    with pytest.raises(ImproperlyConfiguredException, match=r"SecurityConfig\.store"):
+        unbacked_plugin.receive_route(HTTPRoute(path="/late-limited", route_handlers=[late_limited_route]))
+
+
+class _FailingRateLimitStore(BaseSecurityStore):
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        del key, value, expires_in
+        msg = "store down"
+        raise RuntimeError(msg)
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        del key, renew_for
+        msg = "store down"
+        raise RuntimeError(msg)
+
+    async def delete(self, key: str) -> None:
+        del key
+        msg = "store down"
+        raise RuntimeError(msg)
+
+    async def delete_all(self) -> None:
+        msg = "store down"
+        raise RuntimeError(msg)
+
+    async def exists(self, key: str) -> bool:
+        del key
+        msg = "store down"
+        raise RuntimeError(msg)
+
+    async def expires_in(self, key: str) -> int | None:
+        del key
+        msg = "store down"
+        raise RuntimeError(msg)
+
+    async def increment(self, key: str, *, window_seconds: int, cost: int = 1) -> int:
+        del key, window_seconds, cost
+        msg = "store down"
+        raise RuntimeError(msg)
+
+
+def test_route_security_rate_limits_enforced_at_runtime() -> None:
+    """Verify compiled rate limits return 429 with Retry-After, isolate subjects, and fail closed as 503."""
+    ip_rule = RateLimitRule(limit=2, window=timedelta(seconds=60), key_by="ip")
+    subject_rule = RateLimitRule(limit=1, window=timedelta(seconds=60), key_by="subject")
+
+    @get("/limited-ip")
+    async def limited_ip() -> dict[str, str]:
+        return {"ok": "ip"}
+
+    @get("/limited-subject")
+    async def limited_subject() -> dict[str, str]:
+        return {"ok": "subject"}
+
+    cast("Any", limited_ip).plugin_configs = [RouteSecurity.public(rate_limits=(ip_rule,))]
+    cast("Any", limited_subject).plugin_configs = [RouteSecurity.required("a", rate_limits=(subject_rule,))]
+
+    store = MemoryStore()
+    slot = _CompilerSlot("slot-a")
+    mechanism_a = AuthenticationMechanism(
+        authenticator=cast("Any", _CompilerAuthenticator("a", "slot-a")), resolver=cast("Any", _CompilerResolver())
+    )
+    app = Litestar(
+        route_handlers=[limited_ip, limited_subject],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(slots=(slot,), mechanisms=(mechanism_a,), store=store))],
+    )
+    with TestClient(app) as client:
+        assert client.get("/limited-ip").status_code == HTTP_200_OK
+        assert client.get("/limited-ip").status_code == HTTP_200_OK
+        throttled = client.get("/limited-ip")
+        assert throttled.status_code == 429
+        assert int(throttled.headers["retry-after"]) >= 1
+
+        assert client.get("/limited-subject", headers={"x-auth-a": "valid"}).status_code == HTTP_200_OK
+        subject_throttled = client.get("/limited-subject", headers={"x-auth-a": "valid"})
+        assert subject_throttled.status_code == 429
+        assert int(subject_throttled.headers["retry-after"]) >= 1
+
+    class _SubjectSlot:
+        name = "slot-sub"
+
+        def extract(self, connection: Any) -> object:
+            value = connection.headers.get("x-sub")
+            return NoCredentials() if value is None else PresentedCredential(value)
+
+    class _SubjectResolver:
+        async def resolve(self, claims: str) -> Principal[object]:
+            return Principal(id=claims)
+
+    class _SubjectAuthenticator:
+        name = "sub-auth"
+        slot = "slot-sub"
+        participates_by_default = True
+
+        async def authenticate(self, credential: str, _connection: object) -> Authenticated[str]:
+            return Authenticated(
+                claims=credential,
+                evidence=AuthenticationEvidence(
+                    mechanism="sub-auth", slot="slot-sub", authenticated_at=datetime.now(timezone.utc)
+                ),
+            )
+
+    @get("/isolated")
+    async def isolated() -> dict[str, str]:
+        return {"ok": "isolated"}
+
+    cast("Any", isolated).plugin_configs = [RouteSecurity.required("sub-auth", rate_limits=(subject_rule,))]
+    isolated_store = MemoryStore()
+    isolated_app = Litestar(
+        route_handlers=[isolated],
+        openapi_config=None,
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    slots=(_SubjectSlot(),),
+                    mechanisms=(
+                        AuthenticationMechanism(
+                            authenticator=cast("Any", _SubjectAuthenticator()), resolver=cast("Any", _SubjectResolver())
+                        ),
+                    ),
+                    store=isolated_store,
+                )
+            )
+        ],
+    )
+    with TestClient(isolated_app) as client:
+        assert client.get("/isolated", headers={"x-sub": "alice"}).status_code == HTTP_200_OK
+        assert client.get("/isolated", headers={"x-sub": "alice"}).status_code == 429
+        assert client.get("/isolated", headers={"x-sub": "bob"}).status_code == HTTP_200_OK
+
+    failing_app = Litestar(
+        route_handlers=[limited_ip],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(store=_FailingRateLimitStore()))],
+    )
+    with TestClient(failing_app) as client:
+        assert client.get("/limited-ip").status_code == HTTP_503_SERVICE_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("opt", "cfg"),
+    [
+        ({"exclude_from_auth": False}, RouteSecurity.required("a")),
+        ({"csrf_required": True}, RouteSecurity.required("a")),
+    ],
+    ids=["exclude-false", "csrf-required"],
+)
+def test_route_security_rejects_same_layer_opt_mixing_and_csrf_scope(
+    opt: dict[str, object], cfg: RouteSecurity
+) -> None:
+    """Verify same-layer opt mixing and outer/non-HTTP csrf_required fail startup."""
+
+    @post("/mix", opt=opt)
+    async def mixed() -> None:
+        return None
+
+    cast("Any", mixed).plugin_configs = [cfg]
+    with pytest.raises(
+        ImproperlyConfiguredException, match="mixes opt and RouteSecurity policy keys on the same layer"
+    ):
+        Litestar(
+            route_handlers=[mixed],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin(_compiler_config(names=("a",)))],
+        )
+
+    class _OuterCSRFController(Controller):
+        path = "/bad"
+        plugin_configs = (RouteSecurity(csrf_required=True),)
+
+        @post("/outer-csrf")
+        async def outer_csrf(self) -> None:
+            return None
+
+    with pytest.raises(ImproperlyConfiguredException, match="individual HTTP route handlers"):
+        Litestar(
+            route_handlers=[_OuterCSRFController],
+            csrf_config=CSRFConfig(secret=token_hex()),
+            openapi_config=None,
+            plugins=[SecurityPlugin(_compiler_config(names=("a",)))],
+        )
+
+    class _WebSocketCSRFController(Controller):
+        path = "/ws"
+        plugin_configs = (RouteSecurity(csrf_required=True),)
+
+        @websocket("/ws-csrf")
+        async def ws_csrf(self, socket: WebSocket) -> None:
+            await socket.accept()
+
+    with pytest.raises(ImproperlyConfiguredException, match="supported only on HTTP routes"):
+        Litestar(
+            route_handlers=[_WebSocketCSRFController],
+            openapi_config=None,
+            plugins=[SecurityPlugin(_compiler_config(names=("a",)))],
+        )
+
+
+class _UnifiedServiceJWKS:
+    def __init__(self, public_key: bytes) -> None:
+        self._public_key = public_key
+
+    async def select_key(self, *_args: object, **_kwargs: object) -> VerificationKey:
+        return VerificationKey(key_id="svc-1", algorithm="RS256", key=self._public_key)
+
+    async def warmup(self, *, now: datetime) -> None:
+        del now
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _UnifiedOpaqueVerifier:
+    def __init__(self, accepted: str) -> None:
+        self._accepted = accepted
+
+    async def verify(self, token: str, *, now: datetime) -> Authenticated[OpaqueTokenClaims] | InvalidCredentials:
+        if token == self._accepted:
+            return Authenticated(
+                claims=OpaqueTokenClaims(
+                    issuer="https://opaque.example",
+                    subject="opaque-user",
+                    audiences=frozenset({"api"}),
+                    client_id="cli",
+                    scopes=frozenset({"read"}),
+                    expires_at=now + timedelta(minutes=5),
+                ),
+                evidence=AuthenticationEvidence(mechanism="bearer", slot="opaque", authenticated_at=now),
+            )
+        return InvalidCredentials()
+
+
+class _UnifiedOpaqueResolver:
+    async def resolve(self, claims: OpaqueTokenClaims) -> Principal[object]:
+        return Principal(id=f"opaque:{claims.subject}")
+
+
+class _UnifiedOAuthStubProvider:
+    name = "stub"
+
+    def build_authorization_url(self, start: object) -> str:
+        del start
+        return "https://idp.example/authorize"
+
+    async def exchange_code(self, *, code: object, transaction: object, now: datetime | None = None) -> object:
+        raise NotImplementedError
+
+    async def resolve_identity(self, tokens: object, *, transaction: object, now: datetime | None = None) -> object:
+        raise NotImplementedError
+
+    async def refresh(
+        self, refresh_token: object, *, current_scopes: frozenset[str] | None = None, now: datetime | None = None
+    ) -> object:
+        raise NotImplementedError
+
+    async def revoke(self, token: object, *, token_type_hint: str | None) -> None:
+        del token, token_type_hint
+
+
+def _assert_unified_cycle(
+    client: TestClient[Litestar],
+    *,
+    account_id: str,
+    csrf_secret: str,
+    password: str,
+    service_token: str,
+    opaque_token: str,
+) -> None:
+    csrf_token = generate_csrf_token(csrf_secret)
+    client.cookies.set("csrftoken", csrf_token)
+    session_login = client.post(
+        "/auth/login",
+        headers={"x-csrftoken": csrf_token},
+        json={"identifier": "person@example.com", "password": password},
+    )
+    assert session_login.status_code == HTTP_200_OK
+    session_me = client.get("/whoami")
+    assert session_me.status_code == HTTP_200_OK
+    assert session_me.json()["id"] == account_id
+
+    client.cookies.clear()
+    token_login = client.post("/auth/token", json={"identifier": "person@example.com", "password": password})
+    assert token_login.status_code == HTTP_200_OK
+    local_token = token_login.json()["access_token"]
+    assert client.get("/whoami", headers={"Authorization": f"Bearer {local_token}"}).json() == {
+        "id": account_id,
+        "slot": "local",
+    }
+    assert client.get("/whoami", headers={"Authorization": f"Bearer {service_token}"}).json() == {
+        "id": "svc-client",
+        "slot": "service-jwt",
+    }
+    assert client.get("/whoami", headers={"Authorization": f"Bearer {opaque_token}"}).json() == {
+        "id": "opaque:opaque-user",
+        "slot": "opaque",
+    }
+    ws_mint = client.get("/mint-ws", headers={"Authorization": f"Bearer {local_token}"})
+    assert ws_mint.status_code == HTTP_200_OK
+    connect_token = ws_mint.json()["token"]
+    with client.websocket_connect(
+        f"/ws?connect_token={connect_token}", headers={"origin": "https://testserver.local"}
+    ) as socket:
+        assert socket.receive_json() == {"id": account_id}
+
+
+async def test_plugin_unified_full_stack_wiring_across_sequential_lifespans(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    backend = InMemorySecurityBackend()
+    local_private, _ = jwt_key_material["EdDSA"]
+    service_private, service_public = jwt_key_material["RS256"]
+    now = datetime.now(timezone.utc)
+    password = "test-local-password"  # noqa: S105
+    opaque_token = "opaque.test-token-placeholder"  # noqa: S105
+    created = await backend.accounts.create_account(
+        RegistrationCommand("person@example.com"),
+        verified=True,
+        now=now,
+        event=SecurityEvent("evt-account", now, "registration", "created"),
+    )
+    assert created.account is not None
+    await backend.credentials.create(
+        build_password_credential(created.account.account_id, await Argon2PasswordHasher().hash(password), now),
+        event=SecurityEvent("evt-password", now, "password", "created"),
+    )
+
+    @get("/whoami", auth=any_of("bearer", "session"))
+    async def whoami(request: Request) -> dict[str, str]:
+        return {"id": request.user.id, "slot": request.auth.evidence[0].slot}
+
+    @get("/mint-ws", auth=required("bearer"))
+    async def mint_ws(
+        websocket_connect_tokens: NamedDependency[WebSocketConnectTokenIssuer],
+        security_context: NamedDependency[SecurityContext],
+        principal: NamedDependency[Principal[object]],
+    ) -> dict[str, str]:
+        issued = await websocket_connect_tokens.issue(
+            "ws_route",
+            principal=principal,
+            context=security_context,
+            origin="https://testserver.local",
+            security_epoch=1,
+        )
+        return {"token": issued.value}
+
+    @websocket("/ws", name="ws_route", auth=required("bearer"))
+    async def ws_route(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_json({"id": socket.user.id})
+        await socket.close()
+
+    csrf_secret = token_hex()
+    _, session_middleware = _native_session_backend("server", max_age=86_400 * 30)
+    config = SecurityConfig(
+        secret=SecretKeyRing.from_secret(b"k" * 32),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        refresh_tokens=backend.refresh_tokens,
+        local_auth=LocalAuth.hybrid(
+            key_ring=LocalKeyRing(
+                issuer="https://local.example",
+                active_signing_key=SigningKey(key_id="local-1", algorithm="EdDSA", private_key=local_private),
+            ),
+            token_audience="local-api",  # noqa: S106
+        ),
+        mfa=MFAConfig(),
+        passkeys=PasskeyConfig(rp_id="testserver.local", origins=("https://testserver.local",)),
+        websocket=WebSocketSecurityConfig(allowed_origins=frozenset({"https://testserver.local"})),
+        oauth=OAuthConfig(
+            providers=(
+                OAuthProviderRegistration(
+                    provider=cast("Any", _UnifiedOAuthStubProvider()),
+                    redirect_uri="https://testserver.local/auth/oauth/stub/callback",
+                    default_scopes=frozenset({"openid"}),
+                ),
+            )
+        ),
+        bearer=(
+            ServiceTokenConfig(
+                issuer="https://svc.example",
+                audiences=frozenset({"svc-api"}),
+                allowed_algorithms=frozenset({"RS256"}),
+                jwks=cast("Any", _UnifiedServiceJWKS(service_public)),
+                jwks_uri="https://svc.example/.well-known/jwks.json",
+            ),
+            (
+                OpaqueTokenSlot(name="opaque", verifier=_UnifiedOpaqueVerifier(opaque_token), prefixes=("opaque.",)),
+                _UnifiedOpaqueResolver(),
+            ),
+        ),
+    )
+    app = Litestar(
+        route_handlers=[whoami, mint_ws, ws_route],
+        csrf_config=CSRFConfig(secret=csrf_secret),
+        middleware=[session_middleware],
+        openapi_config=OpenAPIConfig(title="Unified", version="1.0"),
+        plugins=[SecurityPlugin(config)],
+    )
+    assert "/auth/mfa/totp/enroll" in app.openapi_schema.paths
+    assert "/auth/passkeys/authentication/options" in app.openapi_schema.paths
+    assert "/auth/oauth/{provider}/login" in app.openapi_schema.paths
+
+    service_jwt = jwt.encode(
+        {
+            "iss": "https://svc.example",
+            "sub": "svc-client",
+            "aud": "svc-api",
+            "iat": int(now.timestamp()),
+            "nbf": int((now - timedelta(seconds=1)).timestamp()),
+            "exp": int((now + timedelta(minutes=5)).timestamp()),
+            "client_id": "svc-app",
+            "jti": "svc-jti-1",
+            "scope": "read",
+        },
+        service_private,
+        algorithm="RS256",
+        headers={"kid": "svc-1", "typ": "at+jwt"},
+    )
+    service_token = service_jwt.decode() if isinstance(service_jwt, bytes) else service_jwt
+
+    for _cycle in range(2):
+        with TestClient(app, base_url="https://testserver.local") as client:
+            _assert_unified_cycle(
+                client,
+                account_id=created.account.account_id,
+                csrf_secret=csrf_secret,
+                password=password,
+                service_token=service_token,
+                opaque_token=opaque_token,
+            )

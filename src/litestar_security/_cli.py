@@ -1,56 +1,40 @@
 """CLI commands for Litestar Security."""
 
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar.routes import HTTPRoute
 
 from litestar_security.__metadata__ import __project__, __version__
-from litestar_security._compat import iter_http_handlers, resolve_guards, route_scope_type, unwrap_guard_callable
+from litestar_security._compat import (
+    iter_http_handlers,
+    load_cli_renderer,
+    load_click_primitives,
+    load_litestar_cli_primitives,
+    resolve_guards,
+    route_scope_type,
+    unwrap_guard_callable,
+)
 from litestar_security._internal import SAFE_HTTP_METHODS, resolve_handler_plan
-from litestar_security._typing import MissingDependencyError
 from litestar_security.authentication import is_generated_options_handler
 from litestar_security.guards import AuthorizationPredicate
-
-
-def _load_click() -> Any:  # noqa: ANN401 - returns rich_click or click module dynamically
-    """Load ``rich_click`` when installed, falling back to plain ``click``."""
-    try:
-        return import_module("rich_click")
-    except ImportError:
-        pass
-    try:
-        return import_module("click")
-    except ImportError as exc:
-        package = "click"
-        raise MissingDependencyError(package) from exc
-
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    import click
-    from click import Group
+    from click import Command, Group
     from litestar import Litestar
     from litestar.handlers.base import BaseRouteHandler
     from litestar.routes import BaseRoute
 
     from litestar_security.authentication import SecurityRuntimePlan
 
-    _GROUP_CLASS: type[Group] = Group
-else:
-    click = _load_click()
-    _GROUP_CLASS = getattr(click, "RichGroup", click.Group)
+    security_group: Group
+    routes_command: Command
 
-__all__ = ("register", "routes_command", "security_group")
+__all__ = ("build_cli_app", "register", "routes_command", "security_group")
 
 _COLUMNS = ("Path", "Method", "Policy", "Auth", "CSRF", "Guards")
-
-
-@click.group(name="security", cls=_GROUP_CLASS, help="Litestar Security operations.", no_args_is_help=True)
-@click.version_option(version=__version__, prog_name=__project__)
-def security_group() -> None:
-    """Manage Litestar Security integrations."""
+_CLI_OBJECTS: dict[str, tuple[Any, Any]] = {}
 
 
 def _policy_name(plan: "SecurityRuntimePlan | None") -> str:
@@ -63,7 +47,7 @@ def _policy_name(plan: "SecurityRuntimePlan | None") -> str:
     return "optional" if plan.allow_anonymous else "required"
 
 
-def _inherited_guards(route_handler: "BaseRouteHandler") -> tuple[str, ...]:
+def _inherited_guards(route_handler: "BaseRouteHandler", plan: "SecurityRuntimePlan | None" = None) -> tuple[str, ...]:
     """Name every guard the handler inherits, unwrapping ``AsyncCallable`` and deduplicating.
 
     Security predicates are frozen dataclasses whose ``repr`` names the grant
@@ -71,7 +55,10 @@ def _inherited_guards(route_handler: "BaseRouteHandler") -> tuple[str, ...]:
     """
     seen: list[str] = []
     seen_ids: set[int] = set()
-    for raw_guard in resolve_guards(route_handler):
+    raw_guards: list[object] = list(resolve_guards(route_handler))
+    if plan is not None:
+        raw_guards.extend(cast("tuple[object, ...]", getattr(plan, "require", ())))
+    for raw_guard in raw_guards:
         guard = unwrap_guard_callable(raw_guard)
         guard_id = id(guard)
         if guard_id in seen_ids:
@@ -108,37 +95,8 @@ def _plan_for(app: "Litestar", route_handler: "BaseRouteHandler") -> "SecurityRu
     return cast("SecurityRuntimePlan | None", resolve_handler_plan(app, route_handler))
 
 
-def _render_plain(rows: "Sequence[tuple[str, ...]]", summary: str, warning: str | None) -> None:
-    widths = [
-        max(len(column), *(len(row[index]) for row in rows)) if rows else len(column)
-        for index, column in enumerate(_COLUMNS)
-    ]
-    click.echo("Litestar Security route posture")
-    header = "  ".join(column.ljust(widths[index]) for index, column in enumerate(_COLUMNS))
-    click.echo(header)
-    click.echo("  ".join("-" * width for width in widths))
-    for row in rows:
-        click.echo("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
-    click.echo(summary)
-    if warning is not None:
-        click.echo(warning)
-
-
-def _rich_renderer() -> tuple[Any, Any] | None:
-    try:
-        from rich import get_console  # noqa: PLC0415 - rich is an optional renderer loaded only when available
-        from rich.table import Table  # noqa: PLC0415 - rich is an optional renderer loaded only when available
-    except ImportError:
-        return None
-    return get_console(), Table
-
-
 def _render_output(rows: "Sequence[tuple[str, ...]]", summary: str, warning: str | None) -> None:
-    renderer = _rich_renderer()
-    if renderer is None:
-        _render_plain(rows, summary, warning)
-        return
-    console, table_cls = renderer
+    console, table_cls = load_cli_renderer(load_click_primitives().echo)
     table = table_cls(title="Litestar Security route posture", header_style="bold")
     for column in _COLUMNS:
         table.add_column(column)
@@ -150,14 +108,7 @@ def _render_output(rows: "Sequence[tuple[str, ...]]", summary: str, warning: str
         console.print(warning)
 
 
-@security_group.command(name="routes")
-def routes_command(app: "Litestar") -> None:
-    """Display the compiled security posture of every registered route.
-
-    ``app`` is supplied by Litestar. This group is published as a
-    ``litestar.commands`` entry point, so the root CLI group wraps its
-    subcommands and injects the application.
-    """
+def _routes_command(app: "Litestar") -> None:
     rows: list[tuple[str, ...]] = []
     excluded = 0
     excluded_with_guards = 0
@@ -167,7 +118,7 @@ def routes_command(app: "Litestar") -> None:
             total += 1
             plan = _plan_for(app, route_handler)
             policy = _policy_name(plan)
-            guards = _inherited_guards(route_handler)
+            guards = _inherited_guards(route_handler, plan)
             if policy == "exclude":
                 excluded += 1
                 if guards:
@@ -205,11 +156,64 @@ def routes_command(app: "Litestar") -> None:
     _render_output(rows, summary, warning)
 
 
+def build_cli_app() -> Any:
+    """Lazily build and cache the ``security`` CLI group and its commands.
+
+    Importing ``litestar.cli`` can trigger ``litestar.commands`` entry-point
+    discovery and re-enter ``build_cli_app``; re-checking ``_CLI_OBJECTS`` after
+    loading primitives guarantees a single cached command group object.
+    """
+    cached = _CLI_OBJECTS.get("app")
+    if cached is not None:
+        return cached[0]
+    litestar_cli = load_litestar_cli_primitives()
+    cached = _CLI_OBJECTS.get("app")
+    if cached is not None:
+        return cached[0]
+    click_mod = litestar_cli.click.module
+
+    def _security_group() -> None:
+        """Manage Litestar Security integrations."""
+
+    def _routes(app: "Litestar") -> None:
+        """Display the compiled security posture of every registered route.
+
+        ``app`` is supplied by Litestar. Using ``LitestarGroup`` ensures the
+        application is injected both through entry-point discovery and through
+        ``SecurityPlugin.on_cli_init``.
+        """
+        _routes_command(app)
+
+    group = click_mod.group(
+        name="security", cls=litestar_cli.group, help="Litestar Security operations.", no_args_is_help=True
+    )(click_mod.version_option(version=__version__, prog_name=__project__)(_security_group))
+    routes = group.command(name="routes")(_routes)
+    _CLI_OBJECTS["app"] = (group, routes)
+    return group
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily build and expose ``security_group`` and ``routes_command``."""
+    if name in {"security_group", "routes_command"}:
+        build_cli_app()
+        cached = _CLI_OBJECTS.get("app")
+        if cached is not None:
+            return cached[0] if name == "security_group" else cached[1]
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    """Include lazy CLI attributes in module introspection."""
+    return sorted({*globals(), *__all__})
+
+
 def register(cli: "Group") -> None:
     """Attach the security command group to a Click group once.
 
     Args:
         cli: The Click group to attach to. Calling this repeatedly is safe.
     """
-    if security_group.name not in cli.commands:
-        cli.add_command(security_group)
+    group = build_cli_app()
+    if group.name not in cli.commands:
+        cli.add_command(group)

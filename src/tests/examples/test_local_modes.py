@@ -1,71 +1,29 @@
 """Integration tests for runnable local-auth example modes."""
 
-from dataclasses import dataclass
 from typing import Literal, cast
 
 import pytest
 from examples import app as example_app
 from examples.app import create_app
-from examples.support import build_local_auth
+from examples.support import build_local_auth, example_backend, example_secret_keyring
 from litestar.middleware import DefineMiddleware
 from litestar.middleware.session.base import SessionMiddleware
 from litestar.routes import HTTPRoute
 from litestar.testing import TestClient
 
-from litestar_security import MFAConfig, SecurityConfig, SecurityPlugin
-from litestar_security.accounts import (
-    LocalAuthMode,
-    LoginMethod,
-    ProtectedSecret,
-    RecoveryCodePepper,
-    RevokeLoginMethodOutcome,
-    RevokeLoginMethodStatus,
-    SecurityEvent,
-)
-from litestar_security.testing import InMemoryMFALoginChallengeStore, InMemoryMFAStore
+from litestar_security import MFAConfig, SecretKeyRing, SecurityConfig, SecurityPlugin
+from litestar_security.accounts import LocalAuthMode, RecoveryCodePepper
+from litestar_security.testing import InMemorySecurityBackend
 
 
-@dataclass(slots=True)
-class _MFASecretProtector:
-    """Minimal reversible protector for the example route-registration matrix."""
-
-    active_key_version: str = "example-mfa"
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedSecret:
-        return ProtectedSecret(ciphertext=associated_data + secret, key_version=self.active_key_version)
-
-    async def unprotect(self, protected: ProtectedSecret, *, associated_data: bytes) -> bytes:
-        assert protected.ciphertext.startswith(associated_data)
-        return protected.ciphertext.removeprefix(associated_data)
-
-
-class _MFAStore(InMemoryMFAStore):
-    """Supply the login-method port required when the example opts into login MFA."""
-
-    __slots__ = ()
-
-    async def list_methods(self, _account_id: str) -> tuple[LoginMethod, ...]:
-        return tuple(self.login_methods.values())
-
-    async def register_login_method(self, _account_id: str, method: LoginMethod, *, event: SecurityEvent) -> None:
-        self.login_methods[method.method_id] = method
-        self.events.append(event)
-
-    async def revoke_login_method(
-        self, _account_id: str, _method_id: str, *, require_remaining: bool = True, event: SecurityEvent
-    ) -> RevokeLoginMethodOutcome:
-        del require_remaining, event
-        return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.NOT_FOUND)
-
-
-def _mfa_config(*, require_at_login: bool) -> MFAConfig:
-    store = _MFAStore()
+def _mfa_config(*, backend: InMemorySecurityBackend, secret: SecretKeyRing, require_at_login: bool) -> MFAConfig:
     return MFAConfig(
-        store=store,
-        secret_protector=_MFASecretProtector(),
-        recovery_peppers=(RecoveryCodePepper("example-mfa", b"m" * 32),),
-        login_methods=store,
-        login_challenge_store=InMemoryMFALoginChallengeStore(),
+        credentials=backend.credentials,
+        store=backend.store,
+        secret_protector=secret.aead("totp-secret"),
+        recovery_peppers=tuple(
+            RecoveryCodePepper(key.key_version, key.key) for key in secret.key_versions("recovery-codes")
+        ),
         require_at_login=require_at_login,
         register_routes=False,
     )
@@ -135,11 +93,22 @@ def test_local_hybrid_example_adds_mfa_completion_paths_only_when_enabled(
 ) -> None:
     """The opt-in hybrid profile exposes both completion transports on distinct paths."""
     monkeypatch.setenv("LITESTAR_SECURITY_EXAMPLE", "local-hybrid")
-    local_auth = build_local_auth("local-hybrid")
+    backend = example_backend()
+    secret = example_secret_keyring()
+    local_auth = build_local_auth("local-hybrid", backend=backend, secret=secret)
     monkeypatch.setattr(
         example_app,
         "_build_security_config",
-        lambda _mode: SecurityConfig(local_auth=local_auth, mfa=_mfa_config(require_at_login=profile == "mfa")),
+        lambda _mode: SecurityConfig(
+            secret=secret,
+            store=backend.store,
+            accounts=backend.accounts,
+            credentials=backend.credentials,
+            sessions=backend.sessions,
+            refresh_tokens=backend.refresh_tokens,
+            local_auth=local_auth,
+            mfa=_mfa_config(backend=backend, secret=secret, require_at_login=profile == "mfa"),
+        ),
     )
 
     app = create_app()
@@ -156,7 +125,7 @@ def test_local_session_example_completes_registration_login_and_logout(monkeypat
     assert local_auth is not None
     csrf = app.csrf_config
     assert csrf is not None
-    password = "example password 123"  # noqa: S105 - local example credential
+    password = "example password 123"  # noqa: S105
 
     with TestClient(app) as client:
         assert client.get("/csrf").status_code == 200
@@ -182,7 +151,7 @@ def test_local_token_example_rotates_and_revokes_refresh_token(monkeypatch: pyte
     plugin = cast("SecurityPlugin[object]", app.plugins.init[0])
     local_auth = plugin.config.local_auth
     assert local_auth is not None
-    password = "example password 123"  # noqa: S105 - local example credential
+    password = "example password 123"  # noqa: S105
 
     with TestClient(app) as client:
         assert (

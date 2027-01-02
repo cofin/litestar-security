@@ -1,8 +1,8 @@
 """Password login and reauthentication services."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from litestar.exceptions import ImproperlyConfiguredException
 
@@ -20,6 +20,7 @@ from litestar_security.accounts._passwords import PasswordHasher
 from litestar_security.accounts._rate_limits import RateLimited, RateLimitGuard
 from litestar_security.accounts._records import (
     DEFAULT_REAUTHENTICATION_TTL,
+    CredentialState,
     LocalAccountState,
     NoOpSecurityEventSink,
     PasswordReauthenticationProof,
@@ -29,7 +30,7 @@ from litestar_security.accounts._records import (
     lifecycle_event,
     normalize_identifier,
 )
-from litestar_security.accounts._stores import AccountLookup, PasswordCredentialStore
+from litestar_security.accounts._stores import AccountStore, CredentialStore
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 
 if TYPE_CHECKING:
@@ -42,10 +43,11 @@ UserT = TypeVar("UserT")
 
 
 @dataclass(frozen=True, slots=True)
-class PasswordReauthenticationService:
+class PasswordReauthenticationService(Generic[UserT]):
     """Verify a current password and emit short-lived password evidence."""
 
-    accounts: PasswordCredentialStore = field(repr=False)
+    accounts: AccountStore[UserT] = field(repr=False)
+    credentials: CredentialStore = field(repr=False)
     hasher: PasswordHasher = field(repr=False)
     evidence_ttl: timedelta = DEFAULT_REAUTHENTICATION_TTL
     clock: "Callable[[], datetime]" = field(default=utc_now, repr=False, compare=False)
@@ -55,13 +57,17 @@ class PasswordReauthenticationService:
     def __post_init__(self) -> None:
         """Validate structural ports and the bounded evidence lifetime."""
         accounts_value: object = object.__getattribute__(self, "accounts")
+        credentials_value: object = object.__getattribute__(self, "credentials")
         hasher_value: object = object.__getattribute__(self, "hasher")
         evidence_ttl_value: object = object.__getattribute__(self, "evidence_ttl")
         clock_value: object = object.__getattribute__(self, "clock")
         events_value: object = object.__getattribute__(self, "events")
         event_ids_value: object = object.__getattribute__(self, "event_ids")
-        if not isinstance(accounts_value, PasswordCredentialStore):
-            msg = "Password reauthentication accounts must implement PasswordCredentialStore"
+        if not isinstance(accounts_value, AccountStore):
+            msg = "Password reauthentication accounts must implement AccountStore"
+            raise ImproperlyConfiguredException(detail=msg)
+        if not isinstance(credentials_value, CredentialStore):
+            msg = "Password reauthentication credentials must implement CredentialStore"
             raise ImproperlyConfiguredException(detail=msg)
         if not isinstance(hasher_value, PasswordHasher):
             msg = "Password reauthentication hasher must implement PasswordHasher"
@@ -83,7 +89,7 @@ class PasswordReauthenticationService:
             msg = "Password reauthentication event id factory must be callable"
             raise ImproperlyConfiguredException(detail=msg)
 
-    async def verify(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+    async def verify(  # noqa: PLR0911
         self, account_id: str, password: str, *, now: datetime | None = None
     ) -> PasswordReauthenticationProof | InvalidCredentials | VerificationUnavailable:
         """Return an account- and epoch-bound proof or one sanitized domain outcome.
@@ -103,47 +109,60 @@ class PasswordReauthenticationService:
             return InvalidCredentials()
         try:
             authenticated_at = aware_utc_time(self.clock() if now is None else now)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         read_unavailable = False
+        account: LocalAccountState[UserT] | None = None
+        credential: CredentialState | None = None
         try:
-            state = await self.accounts.get_password_state(normalized_account_id)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
-            state = None
+            account = await self.accounts.get_by_id(normalized_account_id)
+            credential = await self.credentials.get(normalized_account_id, "password", "password")
+        except Exception:  # noqa: BLE001
+            account = None
+            credential = None
             read_unavailable = True
-        encoded_hash = state.password_hash if state is not None else None
+        raw_hash = credential.data.get("password_hash") if account is not None and credential is not None else None
+        encoded_hash = raw_hash if isinstance(raw_hash, str) else None
         try:
             result = await self.hasher.verify(encoded_hash, password)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if read_unavailable:
             return VerificationUnavailable()
-        if not result.verified or encoded_hash is None or state is None:
+        if not result.verified or encoded_hash is None or account is None or credential is None:
             if result.status is PasswordVerificationStatus.MALFORMED:
                 await self._emit_malformed(normalized_account_id, authenticated_at)
             return InvalidCredentials()
-        if not state.active or not state.verified:
+        if not account.active or not account.verified:
             return InvalidCredentials()
         if result.replacement_hash is not None and not await self._rehash(
-            normalized_account_id, encoded_hash, result.replacement_hash, authenticated_at
+            normalized_account_id, credential, result.replacement_hash, authenticated_at
         ):
             return VerificationUnavailable()
         return PasswordReauthenticationProof(
             account_id=normalized_account_id,
-            security_epoch=state.security_epoch,
+            security_epoch=account.security_epoch,
             authenticated_at=authenticated_at,
             expires_at=authenticated_at + self.evidence_ttl,
         )
 
-    async def _rehash(self, account_id: str, expected_hash: str, replacement_hash: str, occurred_at: datetime) -> bool:
+    async def _rehash(
+        self, account_id: str, credential: CredentialState, replacement_hash: str, occurred_at: datetime
+    ) -> bool:
         try:
             event = lifecycle_event(
                 self.event_ids, occurred_at, operation=PASSWORD_REHASH, outcome=OUTCOME_UPDATED, account_id=account_id
             )
-            replaced: object = await self.accounts.compare_and_replace_password(
-                account_id, expected_hash, replacement_hash, event=event
+            updated = replace(
+                credential,
+                data={"password_hash": replacement_hash},
+                version=credential.version + 1,
+                updated_at=occurred_at,
             )
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+            replaced: object = await self.credentials.compare_and_update(
+                account_id, "password", "password", expected_version=credential.version, updated=updated, event=event
+            )
+        except Exception:  # noqa: BLE001
             return False
         return replaced is True
 
@@ -162,24 +181,29 @@ class PasswordReauthenticationService:
 class PasswordLoginService(Generic[UserT]):
     """Authenticate one normalized identifier with exactly one password-work class."""
 
-    accounts: AccountLookup[UserT] = field(repr=False)
+    accounts: AccountStore[UserT] = field(repr=False)
+    credentials: CredentialStore = field(repr=False)
     hasher: PasswordHasher = field(repr=False)
     normalizer: "Callable[[str], str]" = field(default=normalize_identifier, repr=False, compare=False)
     rate_limits: RateLimitGuard | None = field(default=None, repr=False, compare=False)
     clock: "Callable[[], datetime]" = field(default=utc_now, repr=False, compare=False)
     events: SecurityEventSink = field(default_factory=NoOpSecurityEventSink, repr=False, compare=False)
     event_ids: "Callable[[], str]" = field(default=new_event_id, repr=False, compare=False)
-    _reauthentication: PasswordReauthenticationService = field(init=False, repr=False, compare=False)
+    _reauthentication: PasswordReauthenticationService[UserT] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate the minimal lookup, password, limiting, and audit capabilities once."""
+        """Validate the minimal lookup, credential, password, limiting, and audit capabilities once."""
         accounts_value: object = object.__getattribute__(self, "accounts")
+        credentials_value: object = object.__getattribute__(self, "credentials")
         hasher_value: object = object.__getattribute__(self, "hasher")
         normalizer_value: object = object.__getattribute__(self, "normalizer")
         rate_limits_value: object = object.__getattribute__(self, "rate_limits")
         events_value: object = object.__getattribute__(self, "events")
-        if not isinstance(accounts_value, AccountLookup) or not isinstance(accounts_value, PasswordCredentialStore):
-            msg = "Password login accounts must implement AccountLookup and PasswordCredentialStore"
+        if not isinstance(accounts_value, AccountStore):
+            msg = "Password login accounts must implement AccountStore"
+            raise ImproperlyConfiguredException(detail=msg)
+        if not isinstance(credentials_value, CredentialStore):
+            msg = "Password login credentials must implement CredentialStore"
             raise ImproperlyConfiguredException(detail=msg)
         if not isinstance(hasher_value, PasswordHasher):
             msg = "Password login hasher must implement PasswordHasher"
@@ -202,7 +226,8 @@ class PasswordLoginService(Generic[UserT]):
             self,
             "_reauthentication",
             PasswordReauthenticationService(
-                accounts=cast("PasswordCredentialStore", accounts_value),
+                accounts=self.accounts,
+                credentials=self.credentials,
                 hasher=self.hasher,
                 clock=self.clock,
                 events=self.events,
@@ -235,7 +260,7 @@ class PasswordLoginService(Generic[UserT]):
         lookup_unavailable = False
         try:
             normalized_identifier = self.normalizer(identifier)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             lookup_unavailable = True
         limited = await self._check_rate_limit(client_key, normalized_identifier)
         if limited is not None:
@@ -266,7 +291,7 @@ class PasswordLoginService(Generic[UserT]):
             return None, unavailable
         try:
             return await self.accounts.find_for_login(normalized_identifier), False
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             return None, True
 
     async def _absent_account_outcome(
@@ -275,7 +300,7 @@ class PasswordLoginService(Generic[UserT]):
         """Run dummy password verification so absent accounts share constant-work timing."""
         try:
             await self.hasher.verify(None, password)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if unavailable:
             return VerificationUnavailable()

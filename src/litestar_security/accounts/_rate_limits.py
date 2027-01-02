@@ -13,30 +13,27 @@ which is what stops one account being targeted from many addresses. Neither
 bucket ever receives a raw identifier, password, or token.
 
 :class:`RateLimiter` is a port. :class:`StoreRateLimiter` is the bundled
-implementation over a native Litestar :class:`~litestar.stores.base.Store`,
-resolved by name from the application store registry. A shared backend shares
-bucket values, but the native store contract has no compare-and-increment, so
-the bundled read-modify-write implementation is exact only within one process.
+implementation over a Litestar :class:`~litestar.stores.base.Store` (including
+``MemoryStore``, ``FileStore``, ``RedisStore``, ``ValkeyStore``, or a
+:class:`~litestar_security._store.BaseSecurityStore` with atomic hooks),
+resolved by name from the application store registry.
 In ``DEFAULT_RATE_LIMIT_POLICIES``, second-factor re-verifications of an
 already-authenticated principal (``PASSWORD_VERIFY``) and single-use
 ``VERIFICATION_CONSUME`` attempts match ``MFA_TOTP_VERIFY``'s five-minute cadence.
 """
 
-import asyncio
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from hashlib import sha256
 from hmac import digest as hmac_digest
 from logging import getLogger
-from math import ceil
-from threading import Lock
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.stores.base import Store
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, aware_utc
+from litestar_security._store import DEFAULT_STORE_NAME, _SecurityStore, coerce_store
 from litestar_security.accounts._internal import (
     MINIMUM_PEPPER_BYTES,
     aware_utc_time,
@@ -76,12 +73,10 @@ from litestar_security.authentication import VerificationUnavailable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
-    from types import TracebackType
 
 
 __all__ = (
     "DEFAULT_RATE_LIMIT_POLICIES",
-    "RATE_LIMIT_STORE_NAME",
     "RateLimitAttempt",
     "RateLimitDecision",
     "RateLimitGuard",
@@ -95,82 +90,11 @@ __all__ = (
 
 _LOGGER = getLogger(__name__)
 
-RATE_LIMIT_STORE_NAME = "litestar_security.rate_limits"
-
 _SUBJECT_DIGEST_LABEL = b"litestar-security/rate-limit/subject"
 _MAXIMUM_WINDOW = timedelta(days=1)
 _MAXIMUM_LIMIT = 1_000_000
 _MAXIMUM_COST = 1_000
 _MAXIMUM_KEY_TEXT = 512
-
-
-class _ProcessAsyncLock:
-    """Process-wide async mutex that wakes waiters across event loops without polling."""
-
-    __slots__ = ("_guard", "_held", "_waiters")
-
-    def __init__(self) -> None:
-        self._guard = Lock()
-        self._held = False
-        self._waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
-
-    def is_locked(self) -> bool:
-        with self._guard:
-            return self._held
-
-    async def acquire(self) -> None:
-        loop = asyncio.get_running_loop()
-        with self._guard:
-            if not self._held:
-                self._held = True
-                return
-            waiter: asyncio.Future[None] = loop.create_future()
-            self._waiters.append((loop, waiter))
-        try:
-            await waiter
-        except BaseException:
-            with self._guard:
-                try:
-                    self._waiters.remove((loop, waiter))
-                except ValueError:
-                    if waiter.done() and not waiter.cancelled():
-                        self._handoff_locked()
-            raise
-
-    def release(self) -> None:
-        with self._guard:
-            self._handoff_locked()
-
-    async def __aenter__(self) -> None:
-        await self.acquire()
-
-    async def __aexit__(
-        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: "TracebackType | None"
-    ) -> None:
-        del exc_type, exc_value, traceback
-        self.release()
-
-    def _handoff_locked(self) -> None:
-        while self._waiters:
-            loop, waiter = self._waiters.popleft()
-            if waiter.done() or loop.is_closed():
-                continue
-            try:
-                loop.call_soon_threadsafe(self._grant_waiter, waiter)
-            except RuntimeError:  # pragma: no cover - loop closed concurrently
-                continue
-            return
-        self._held = False
-
-    def _grant_waiter(self, waiter: asyncio.Future[None]) -> None:
-        if not waiter.done():
-            waiter.set_result(None)
-            return
-        with self._guard:
-            self._handoff_locked()
-
-
-_PROCESS_RATE_LIMIT_LOCK = _ProcessAsyncLock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,7 +117,7 @@ class RateLimitPolicy:
             msg = "Rate limit must be a positive bounded integer"
             raise ImproperlyConfiguredException(detail=msg)
         if (
-            not isinstance(window_value, timedelta)  # pyright: ignore[reportUnnecessaryIsInstance] - runtime port
+            not isinstance(window_value, timedelta)
             or self.window <= timedelta(0)
             or self.window > _MAXIMUM_WINDOW
             or self.window.microseconds
@@ -278,7 +202,7 @@ class RateLimitDecision:
         if allowed_value.__class__ is not bool:
             msg = "Rate limit decision must be boolean"
             raise ValueError(msg)
-        if retry_value is not None and (retry_value.__class__ is not int or retry_value < 1):
+        if self.retry_after is not None and (retry_value.__class__ is not int or self.retry_after < 1):
             msg = "Rate limit retry-after must be a positive whole number of seconds"
             raise ValueError(msg)
         if self.allowed and retry_value is not None:
@@ -346,77 +270,75 @@ class UnlimitedRateLimiter:
 
 @dataclass(slots=True)
 class StoreRateLimiter:
-    """Fixed-window limiter over a native Litestar store.
+    """Fixed-window limiter over a Litestar :class:`~litestar.stores.base.Store`.
 
-    The store is resolved by name from the application registry during startup,
-    so an unconfigured name yields Litestar's in-memory default. A process-wide
-    lock serializes every bundled limiter instance's read-modify-write operation,
-    making counting exact within one process. Native stores expose no
-    compare-and-increment, however, so a shared backend is not atomic across
-    worker processes or machines. Multi-process deployments must supply a
-    :class:`RateLimiter` backed by an atomic primitive and verify it with
+    Plain Litestar stores serialize read-modify-write operations in-process
+    through :class:`~litestar_security._store._ProcessAsyncLock`. Multi-process
+    deployments should supply a :class:`~litestar_security._store.BaseSecurityStore`
+    (or a store implementing atomic ``increment``) or a custom
+    :class:`RateLimiter`, verified with
     :func:`litestar_security.testing.assert_rate_limiter_conformance`.
 
     Args:
         policies: Budget per operation. Operations absent from the mapping are
             not limited by this limiter.
         store_name: Registry name resolved during application startup.
-        store: Pre-resolved store, bypassing registry resolution.
-        clock: Source of the current time.
+        store: Pre-resolved Litestar store, bypassing registry resolution.
+        clock: Source of the current timezone-aware UTC time.
     """
 
     policies: "Mapping[str, RateLimitPolicy]" = field(default_factory=lambda: DEFAULT_RATE_LIMIT_POLICIES)
-    store_name: str = RATE_LIMIT_STORE_NAME
-    store: Store | None = field(default=None, repr=False)
+    store_name: str = DEFAULT_STORE_NAME
+    store: Store | _SecurityStore | None = field(default=None, repr=False)
     clock: "Callable[[], datetime]" = field(default=utc_now, repr=False, compare=False)
-    _lock: _ProcessAsyncLock = field(
-        default_factory=lambda: _PROCESS_RATE_LIMIT_LOCK, init=False, repr=False, compare=False
-    )
+    _store: _SecurityStore | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate the store name, policies, and clock, then freeze the mapping."""
+        """Validate the store name, store, policies, and clock, then freeze the mapping."""
         store_value: object = self.store
         if not strict_text(self.store_name):
             msg = "Rate limit store name must be non-empty text"
-            raise ImproperlyConfiguredException(detail=msg)
-        if store_value is not None and not isinstance(store_value, Store):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime port
-            msg = "Rate limit store must be a Litestar Store"
             raise ImproperlyConfiguredException(detail=msg)
         clock_value: object = self.clock
         if not callable(clock_value):
             msg = "Rate limit clock must be callable"
             raise ImproperlyConfiguredException(detail=msg)
+        if store_value is not None:
+            self._store = self._wrap_store(store_value)
         policies = dict(self.policies)
         if any(not strict_text(name) or policy.__class__ is not RateLimitPolicy for name, policy in policies.items()):
             msg = "Rate limit policies must map operation names to RateLimitPolicy values"
             raise ImproperlyConfiguredException(detail=msg)
         self.policies = FrozenDict(policies)
 
-    def bind(self, store: Store) -> None:
+    def _wrap_store(self, store: object) -> _SecurityStore:
+        return coerce_store(
+            cast("Store | _SecurityStore", store),
+            clock=self.clock,
+            store_name=self.store_name,
+            label="Rate limit store",
+        )
+
+    def bind(self, store: Store | _SecurityStore) -> None:
         """Attach the store resolved from the application registry at startup.
 
         Args:
-            store: The store to count in. A shared backend shares bucket values,
-                but cannot make this read-modify-write implementation atomic
-                across worker processes.
+            store: A Litestar store (wrapped once in ``_SecurityStore``) or an
+                existing internal security store.
 
         Raises:
             ImproperlyConfiguredException: If the value is not a Litestar store.
         """
-        store_value: object = store
-        if not isinstance(store_value, Store):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime port
-            msg = "Rate limit store must be a Litestar Store"
-            raise ImproperlyConfiguredException(detail=msg)
+        security_store = self._wrap_store(store)
         self.store = store
+        self._store = security_store
 
     async def acquire(self, request: RateLimitAttempt) -> RateLimitDecision:
         """Consume one attempt from every configured bucket for the operation.
 
-        A process-wide lock makes the complete multi-bucket accounting operation
-        exact across bundled limiter instances in this process. The underlying
-        store has no compare-and-increment, so deployments spanning multiple
-        processes or machines must provide an atomic :class:`RateLimiter` and
-        verify it with :func:`litestar_security.testing.assert_rate_limiter_conformance`.
+        Each bucket delegates to ``_SecurityStore.increment`` under the
+        ``"rate_limit"`` namespace. The clock is checked for timezone awareness
+        before incrementing so a naive clock always fails closed.
 
         Args:
             request: The operation, buckets, and cost to charge.
@@ -428,46 +350,30 @@ class StoreRateLimiter:
         Raises:
             RuntimeError: If the store has not been resolved, or a stored counter
                 cannot be read as an integer.
+            ValueError: If the configured clock returns a naive datetime.
         """
         policy = self.policies.get(request.operation)
         if policy is None:
             return RateLimitDecision(allowed=True)
-        store = self.store
-        if store is None:
+        security_store = self._store
+        if security_store is None:
             msg = "Rate limit store has not been resolved"
             raise RuntimeError(msg)
-        async with self._lock:
-            now = self.clock()
-            retry_after = 0
-            for kind, value in (("c", request.client_key), ("s", request.subject_digest)):
-                if value is None:
-                    continue
-                exhausted = await self._consume(store, request, policy, kind=kind, value=value, now=now)
-                if exhausted is not None:
-                    retry_after = max(retry_after, exhausted)
-            if retry_after:
-                return RateLimitDecision(allowed=False, retry_after=retry_after)
-            return RateLimitDecision(allowed=True)
-
-    async def _consume(  # noqa: PLR0913 - one bucket read/write; every input is named
-        self, store: Store, request: RateLimitAttempt, policy: RateLimitPolicy, *, kind: str, value: str, now: datetime
-    ) -> int | None:
+        aware_utc(self.clock(), message="Rate limit clock must return a timezone-aware datetime")
         window = int(policy.window.total_seconds())
-        elapsed = now.timestamp()
-        slot = int(elapsed // window)
-        bucket = sha256(f"{request.operation}\x00{kind}\x00{value}".encode()).hexdigest()
-        key = f"{self.store_name}:{slot}:{bucket}"
-        raw = await store.get(key)
-        try:
-            used = int(raw) if raw is not None else 0
-        except ValueError:
-            msg = "Rate limit counter is unreadable"
-            raise RuntimeError(msg) from None
-        used += request.cost
-        await store.set(key, str(used).encode("ascii"), expires_in=window)
-        if used <= policy.limit:
-            return None
-        return max(1, ceil((slot + 1) * window - elapsed))
+        retry_after = 0
+        for kind, value in (("c", request.client_key), ("s", request.subject_digest)):
+            if value is None:
+                continue
+            bucket_key = sha256(f"{request.operation}\x00{kind}\x00{value}".encode()).hexdigest()
+            used, wait = await security_store.increment(
+                "rate_limit", bucket_key, window_seconds=window, cost=request.cost
+            )
+            if used > policy.limit:
+                retry_after = max(retry_after, 1, wait)
+        if retry_after > 0:
+            return RateLimitDecision(allowed=False, retry_after=retry_after)
+        return RateLimitDecision(allowed=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,10 +440,10 @@ class RateLimitGuard:
                 subject_digest=self.subject_digest(identifier) if identifier is not None else None,
             )
             decision: object = await self.limiter.acquire(request)
-        except Exception:  # noqa: BLE001 - an unavailable limiter must fail closed, not open
-            _LOGGER.error("Rate limiter unavailable for %s", operation)  # noqa: TRY400 - omit untrusted details
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Rate limiter unavailable for %s", operation)  # noqa: TRY400
             return VerificationUnavailable()
-        if not isinstance(decision, RateLimitDecision):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime port
+        if not isinstance(decision, RateLimitDecision):
             _LOGGER.error("Rate limiter returned an unusable decision for %s", operation)
             return VerificationUnavailable()
         if decision.allowed:
@@ -570,8 +476,8 @@ class RateLimitGuard:
                 operation=operation,
                 outcome=OUTCOME_RATE_LIMITED,
             )
-        except Exception:  # noqa: BLE001 - a failed clock or id factory cannot change a settled denial
-            _LOGGER.error("Rate limit event could not be built for %s", operation)  # noqa: TRY400 - omit details
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Rate limit event could not be built for %s", operation)  # noqa: TRY400
             return
         await emit_security_event(self.events, event)
 

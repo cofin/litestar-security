@@ -8,14 +8,17 @@ from typing import Any, cast
 
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.memory import MemoryStore
 
 import litestar_security.accounts as accounts_module
 import litestar_security.accounts._access_tokens as access_tokens_module
+from litestar_security._store import resolve_security_store
 from litestar_security.accounts.operations import LOGIN, RATE_LIMITED_OPERATIONS, REGISTRATION
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence, AuthorizationSnapshot, Principal
 from litestar_security.providers.jwt import JWTClaims, JWTValidationConfig, LocalKeyRing, build_access_token_claims
 from litestar_security.providers.jwt import _claims as jwt_claims
+from litestar_security.testing import FakeClock, InMemorySecurityBackend
 from tests.fixtures.accounts import (
     InvalidAssuranceVerifier,
     PasswordLogin,
@@ -192,7 +195,7 @@ async def test_token_login_preserves_password_assurance_at_refresh_issuance() ->
     account = _local_access_account()
     issued_at = _JWT_NOW + timedelta(minutes=1)
     response = accounts_module.TokenPair(
-        access_token="e30.e30.YQ",  # noqa: S106 - compact public test JWT
+        access_token="e30.e30.YQ",  # noqa: S106
         refresh_token=(
             accounts_module.RefreshTokenCodec(pepper=b"p" * 32, entropy=_RefreshEntropy()).issue().refresh_token
         ),
@@ -202,6 +205,7 @@ async def test_token_login_preserves_password_assurance_at_refresh_issuance() ->
     refresh_tokens = RefreshTokens(issued_at=issued_at, account=account, response=response)
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", object()),
+        credentials=cast("Any", object()),
         password_login=cast("Any", PasswordLogin(account)),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -223,6 +227,7 @@ async def test_token_login_fails_closed_when_refresh_issuance_clock_is_unavailab
 
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", object()),
+        credentials=cast("Any", object()),
         password_login=cast("Any", PasswordLogin(account)),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -263,7 +268,7 @@ async def test_local_bearer_identity_resolution_checks_account_and_exact_epoch(
         expires_at=_JWT_NOW + timedelta(minutes=10),
         issued_at=_JWT_NOW,
         not_before=None,
-        token_id="access-token-1",  # noqa: S106 - public JWT identifier
+        token_id="access-token-1",  # noqa: S106
         client_id="local",
         scopes=frozenset(),
         raw={"se": epoch},
@@ -280,56 +285,129 @@ async def test_local_bearer_identity_resolution_checks_account_and_exact_epoch(
         )
 
 
-@pytest.mark.parametrize(
-    ("revoked", "expected"),
-    [(False, Principal), (True, InvalidCredentials), (VerificationUnavailable(), VerificationUnavailable)],
-)
-async def test_local_bearer_checks_access_token_revocation(local_key_ring: LocalKeyRing, revoked, expected) -> None:
-    seen = []
-
-    class Revocations:
-        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
-            seen.append((jti, subject))
-            return revoked
-
+async def test_local_bearer_revocation_rejects_non_store_and_missing_jti(local_key_ring: LocalKeyRing) -> None:
     _, verified = await _issue_and_verify_minimal_access_token(local_key_ring)
-    resolver = accounts_module.LocalBearerIdentityResolver(
-        accounts=_LocalAccessStore(_local_access_account()), revocation=Revocations()
+    accounts = InMemorySecurityBackend(clock=lambda: _JWT_NOW).accounts
+    accounts.seed_account(
+        account_id="account-1",
+        normalized_identifier="person@example.com",
+        display_name="Local Person",
+        security_epoch=3,
+        user={"safe": "application object"},
     )
 
-    assert isinstance(await resolver.resolve(verified.claims), expected)
-    assert seen == [("access-token-1", "account-1")]
+    with pytest.raises(ImproperlyConfiguredException, match="Litestar Store"):
+        accounts_module.LocalBearerIdentityResolver(accounts=accounts, revocation=cast("Any", object()))
+
+    resolver = accounts_module.LocalBearerIdentityResolver(accounts=accounts, revocation=MemoryStore())
+    assert isinstance(await resolver.resolve(replace(verified.claims, token_id=None)), InvalidCredentials)
 
 
-async def test_local_bearer_revocation_fails_closed_on_errors_and_missing_jti(local_key_ring: LocalKeyRing) -> None:
+async def test_revoke_access_token_uses_store_revoked_jti_until_expiry(local_key_ring: LocalKeyRing) -> None:
+    clock = FakeClock(_JWT_NOW)
+    backend = InMemorySecurityBackend(clock=clock)
+    backend.accounts.seed_account(
+        account_id="account-1",
+        normalized_identifier="person@example.com",
+        display_name="Local Person",
+        security_epoch=3,
+        user={"safe": "application object"},
+    )
+    store = backend.store
+    security_store = resolve_security_store(store, clock=clock)
     _, verified = await _issue_and_verify_minimal_access_token(local_key_ring)
+    resolver = access_tokens_module.LocalBearerIdentityResolver(
+        accounts=backend.accounts, revocation=store, clock=clock
+    )
 
-    with pytest.raises(ImproperlyConfiguredException, match="AccessTokenRevocationStore"):
-        accounts_module.LocalBearerIdentityResolver(
-            accounts=_LocalAccessStore(_local_access_account()), revocation=cast("Any", object())
+    assert isinstance(await resolver.resolve(verified.claims), Principal)
+    assert isinstance(await resolver.resolve(replace(verified.claims, token_id=None)), InvalidCredentials)
+
+    expires_at = _JWT_NOW + timedelta(minutes=10)
+    assert await access_tokens_module.revoke_access_token(
+        store, jti="access-token-1", subject="account-1", expires_at=expires_at, now=_JWT_NOW
+    )
+    assert await security_store.get("revoked_jti", "access-token-1") == b"account-1"
+    assert isinstance(await resolver.resolve(verified.claims), InvalidCredentials)
+
+    clock.advance(timedelta(minutes=9, seconds=59))
+    assert await security_store.get("revoked_jti", "access-token-1") == b"account-1"
+    assert isinstance(await resolver.resolve(verified.claims), InvalidCredentials)
+
+    clock.advance(timedelta(seconds=1))
+    assert await security_store.get("revoked_jti", "access-token-1") is None
+    assert isinstance(await resolver.resolve(verified.claims), Principal)
+
+
+@pytest.mark.parametrize("delta", [timedelta(0), timedelta(seconds=-5)])
+async def test_revoke_access_token_skips_write_when_already_expired(delta: timedelta) -> None:
+    clock = FakeClock(_JWT_NOW)
+    store = MemoryStore()
+
+    written = await access_tokens_module.revoke_access_token(
+        store, jti="test-token-placeholder", subject="account-1", expires_at=_JWT_NOW + delta, now=_JWT_NOW
+    )
+
+    assert written is False
+    assert await resolve_security_store(store, clock=clock).get("revoked_jti", "test-token-placeholder") is None
+
+
+@pytest.mark.parametrize(
+    ("store_override", "jti", "subject", "expires_at", "now", "exc_type"),
+    [
+        (
+            object(),
+            "test-token-placeholder",
+            "account-1",
+            _JWT_NOW + timedelta(minutes=1),
+            _JWT_NOW,
+            ImproperlyConfiguredException,
+        ),
+        (None, " ", "account-1", _JWT_NOW + timedelta(minutes=1), _JWT_NOW, ValueError),
+        (None, "test-token-placeholder", " ", _JWT_NOW + timedelta(minutes=1), _JWT_NOW, ValueError),
+        (None, "test-token-placeholder", "account-1", datetime(2026, 7, 26, 12, 5), _JWT_NOW, ValueError),  # noqa: DTZ001
+        (
+            None,
+            "test-token-placeholder",
+            "account-1",
+            _JWT_NOW + timedelta(minutes=1),
+            datetime(2026, 7, 26, 12, 0),  # noqa: DTZ001
+            ValueError,
+        ),
+    ],
+)
+async def test_revoke_access_token_validates_inputs(  # noqa: PLR0917
+    store_override: object, jti: str, subject: str, expires_at: datetime, now: datetime, exc_type: type[Exception]
+) -> None:
+    store = MemoryStore() if store_override is None else store_override
+    with pytest.raises(exc_type):
+        await access_tokens_module.revoke_access_token(
+            cast("Any", store), jti=jti, subject=subject, expires_at=expires_at, now=now
         )
 
-    class FailingRevocations:
-        async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | VerificationUnavailable:
-            del jti, subject
-            msg = "store offline"
+
+async def test_local_bearer_store_revocation_fails_closed_on_store_error(local_key_ring: LocalKeyRing) -> None:
+    backend = InMemorySecurityBackend(clock=FakeClock(_JWT_NOW))
+    backend.accounts.seed_account(
+        account_id="account-1",
+        normalized_identifier="person@example.com",
+        display_name="Local Person",
+        security_epoch=3,
+        user={"safe": "application object"},
+    )
+
+    class FailingStore(MemoryStore):
+        async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+            del key, renew_for
+            msg = "store backend offline"
             raise RuntimeError(msg)
 
-    class NonBoolRevocations:
-        async def is_access_token_revoked(self, jti: str, *, subject: str) -> Any:
-            del jti, subject
-            return 1
-
-    failing_resolver = accounts_module.LocalBearerIdentityResolver(
-        accounts=_LocalAccessStore(_local_access_account()), revocation=FailingRevocations()
+    _, verified = await _issue_and_verify_minimal_access_token(local_key_ring)
+    resolver = access_tokens_module.LocalBearerIdentityResolver(
+        accounts=backend.accounts, revocation=FailingStore(), clock=FakeClock(_JWT_NOW)
     )
-    assert isinstance(await failing_resolver.resolve(verified.claims), VerificationUnavailable)
-    assert isinstance(await failing_resolver.resolve(replace(verified.claims, token_id=None)), InvalidCredentials)
 
-    non_bool_resolver = accounts_module.LocalBearerIdentityResolver(
-        accounts=_LocalAccessStore(_local_access_account()), revocation=NonBoolRevocations()
-    )
-    assert isinstance(await non_bool_resolver.resolve(verified.claims), VerificationUnavailable)
+    assert isinstance(await resolver.resolve(verified.claims), VerificationUnavailable)
 
 
 def test_standard_rate_limit_operations_are_public() -> None:
@@ -340,13 +418,14 @@ def test_standard_rate_limit_operations_are_public() -> None:
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"accounts": object()}, "AccountLookup"),
+        ({"accounts": object()}, "AccountStore"),
         ({"hasher": object()}, "PasswordHasher"),
         ({"normalizer": None}, "normalizer"),
     ],
 )
 def test_password_login_rejects_invalid_configuration(kwargs: dict[str, object], match: str) -> None:
-    values = {"accounts": _LocalAccessStore(_local_access_account()), "hasher": _PasswordHasher(), **kwargs}
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
+    values = {"accounts": backend.accounts, "credentials": backend.credentials, "hasher": _PasswordHasher(), **kwargs}
 
     with pytest.raises(ImproperlyConfiguredException, match=match):
         accounts_module.PasswordLoginService(**values)  # type: ignore[arg-type]
@@ -361,8 +440,11 @@ async def test_password_login_dummy_work_handles_empty_identifiers_and_worker_fa
     unavailable: bool,  # noqa: FBT001
     expected_type: type[object],
 ) -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _JWT_NOW)
     hasher = _PasswordHasher(unavailable=unavailable)
-    service = accounts_module.PasswordLoginService(accounts=_LocalAccessStore(None), hasher=hasher)
+    service = accounts_module.PasswordLoginService(
+        accounts=backend.accounts, credentials=backend.credentials, hasher=hasher
+    )
 
     outcome = await service.authenticate(identifier, "presented secret", now=_JWT_NOW)
 
@@ -467,7 +549,7 @@ def test_local_access_token_issuer_rejects_invalid_configuration(kwargs: dict[st
         ),
     ],
 )
-async def test_local_access_token_issuer_maps_invalid_and_unavailable_composition(  # noqa: PLR0913 - one composition matrix per parametrized case
+async def test_local_access_token_issuer_maps_invalid_and_unavailable_composition(
     *,
     account: accounts_module.LocalAccountState[object],
     signer: _AccessSigner,
@@ -486,7 +568,7 @@ async def test_local_access_token_issuer_maps_invalid_and_unavailable_compositio
 
 
 def test_local_bearer_resolver_rejects_missing_capabilities() -> None:
-    with pytest.raises(ImproperlyConfiguredException, match="AccountLookup and SecurityEpochStore"):
+    with pytest.raises(ImproperlyConfiguredException, match="AccountStore"):
         accounts_module.LocalBearerIdentityResolver(accounts=object())  # type: ignore[arg-type]
 
 

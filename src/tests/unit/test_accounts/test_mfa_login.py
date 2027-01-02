@@ -1,34 +1,161 @@
 """Unit coverage for pre-authentication MFA challenges."""
 
 import hmac
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pyotp
 import pytest
+from anyio import create_task_group
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.memory import MemoryStore
 
 import litestar_security.accounts as accounts_module
+import litestar_security.accounts._mfa as mfa_module
 import litestar_security.accounts._mfa_login as mfa_login_module
 import litestar_security.accounts._rate_limits as rate_limits_module
 import litestar_security.testing as testing_module
+from litestar_security._store import BaseSecurityStore, resolve_security_store
+from litestar_security.accounts._internal import encode_random
 from litestar_security.accounts._mfa_login import MFARequired
 from litestar_security.accounts._operations import LOGIN_MFA
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
-from tests.fixtures.accounts import (
-    FailingMFALoginChallengeStore,
-    MFALoginVerificationService,
-    MFAProtector,
-    MFAStore,
-    RecoveryLoginMethods,
-    ScriptedTOTPVerificationService,
-    build_mfa_service,
-)
+from tests.fixtures.accounts import MFAProtector
 
 _NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
+_MFA_ENCODED_SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+
+def _build_mfa(
+    *,
+    credentials: testing_module.InMemoryCredentialStore | None = None,
+    store: MemoryStore | None = None,
+    protector: MFAProtector | None = None,
+    clock: Callable[[], datetime] | None = None,
+    secret_generator: Callable[[], str] | None = None,
+    identifiers: Callable[[], str] | None = None,
+) -> accounts_module.MFAService:
+    resolved_clock = (lambda: _NOW) if clock is None else clock
+    identifier_values = iter(("enrollment-1", "method-1"))
+    return accounts_module.MFAService(
+        credentials=testing_module.InMemoryCredentialStore() if credentials is None else credentials,
+        store=MemoryStore() if store is None else store,
+        secret_protector=MFAProtector() if protector is None else protector,
+        clock=resolved_clock,
+        secret_generator=(lambda: _MFA_ENCODED_SEED) if secret_generator is None else secret_generator,
+        identifiers=identifier_values.__next__ if identifiers is None else identifiers,
+    )
+
+
+class _FailingStore(BaseSecurityStore):
+    def __init__(self, *, fail_put: bool = False, fail_pop: bool = False, reject_put: bool = False) -> None:
+        self._inner = MemoryStore()
+        self.fail_put = fail_put
+        self.fail_pop = fail_pop
+        self.reject_put = reject_put
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        if self.fail_put:
+            raise OSError
+        await self._inner.set(key, value, expires_in=expires_in)
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        return await self._inner.get(key, renew_for=renew_for)
+
+    async def delete(self, key: str) -> None:
+        await self._inner.delete(key)
+
+    async def delete_all(self) -> None:
+        await self._inner.delete_all()
+
+    async def exists(self, key: str) -> bool:
+        return await self._inner.exists(key)
+
+    async def expires_in(self, key: str) -> int | None:
+        return await self._inner.expires_in(key)
+
+    async def set_if_absent(self, key: str, value: bytes, *, expires_in: timedelta) -> bool:
+        if self.fail_put:
+            raise OSError
+        if self.reject_put:
+            return False
+        return await super().set_if_absent(key, value, expires_in=expires_in)
+
+    async def pop(self, key: str) -> bytes | None:
+        if self.fail_pop:
+            raise OSError
+        return await super().pop(key)
+
+
+class _FailingCredentialStore(testing_module.InMemoryCredentialStore):
+    def __init__(self, *, fail_list: bool = False) -> None:
+        super().__init__()
+        self.fail_list = fail_list
+        self.list_calls: list[tuple[str, str | None]] = []
+
+    async def list_for_account(
+        self, account_id: str, *, kind: accounts_module.CredentialKind | None = None
+    ) -> tuple[accounts_module.CredentialState, ...]:
+        self.list_calls.append((account_id, kind))
+        if self.fail_list:
+            raise OSError
+        return await super().list_for_account(account_id, kind=kind)
+
+
+class _MFALoginVerificationDouble(mfa_module.MFAService):
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__(
+            credentials=testing_module.InMemoryCredentialStore(),
+            store=MemoryStore(),
+            secret_protector=MFAProtector(),
+            clock=lambda: _NOW,
+        )
+        self.calls: list[tuple[str, str, str | None, str]] = []
+        self.fail = fail
+
+    async def verify_totp(
+        self, account_id: str, method_id: str, code: str
+    ) -> AuthenticationEvidence | InvalidCredentials | VerificationUnavailable:
+        self.calls.append(("totp", account_id, method_id, code))
+        if self.fail:
+            raise OSError
+        return AuthenticationEvidence(mechanism="totp", slot="mfa", authenticated_at=_NOW, methods=frozenset({"totp"}))
+
+    async def consume_recovery_code(
+        self, account_id: str, code: str
+    ) -> AuthenticationEvidence | InvalidCredentials | VerificationUnavailable:
+        self.calls.append(("recovery-code", account_id, None, code))
+        if self.fail:
+            raise OSError
+        return AuthenticationEvidence(
+            mechanism="recovery-code", slot="mfa", authenticated_at=_NOW, methods=frozenset({"recovery-code"})
+        )
+
+
+class _ScriptedTOTPDouble(mfa_module.MFAService):
+    def __init__(self, *, accepted_code: str, now: datetime) -> None:
+        super().__init__(
+            credentials=testing_module.InMemoryCredentialStore(),
+            store=MemoryStore(),
+            secret_protector=MFAProtector(),
+            clock=lambda: now,
+        )
+        self.accepted_code = accepted_code
+        self.now = now
+        self.codes: list[str] = []
+
+    async def verify_totp(
+        self, _account_id: str, _method_id: str, code: str
+    ) -> AuthenticationEvidence | InvalidCredentials:
+        self.codes.append(code)
+        if code != self.accepted_code:
+            return InvalidCredentials()
+        return AuthenticationEvidence(mechanism="totp", slot="mfa", authenticated_at=self.now)
 
 
 def test_mfa_login_outcome_is_secret_safe_and_rate_limited() -> None:
@@ -75,10 +202,10 @@ def test_mfa_login_challenge_enforces_exact_positive_ten_minute_lifetime(lifetim
 
 async def test_mfa_login_issue_derives_a_domain_separated_digest_and_consumes_once() -> None:
     secrets = accounts_module.LocalAuthSecrets.session(purpose_token_pepper=b"p" * 32)
-    store = testing_module.InMemoryMFALoginChallengeStore()
+    store = MemoryStore()
     service = mfa_login_module.MFALoginService(
         store=store,
-        mfa=build_mfa_service(MFAStore(), MFAProtector(), now=_NOW),
+        mfa=_build_mfa(),
         pepper=secrets.mfa_login_pepper,
         clock=lambda: _NOW,
         entropy=lambda size: b"x" * size,
@@ -97,7 +224,7 @@ async def test_mfa_login_issue_derives_a_domain_separated_digest_and_consumes_on
     )
     assert isinstance(issued, MFARequired)
     expected_digest = hmac.digest(secrets.mfa_login_pepper, issued.challenge.encode("ascii"), "sha256")
-    assert tuple(store.challenges) == (expected_digest,)
+    assert await resolve_security_store(store, clock=lambda: _NOW).get("mfa_login", expected_digest.hex()) is not None
     assert isinstance(
         await service.consume(issued.challenge, account_id="account-1", security_epoch=0, client_key="127.0.0.1"),
         accounts_module.MFALoginChallenge,
@@ -108,20 +235,67 @@ async def test_mfa_login_issue_derives_a_domain_separated_digest_and_consumes_on
     )
 
 
-async def test_mfa_login_store_burns_expired_and_missing_challenges() -> None:
-    store = testing_module.InMemoryMFALoginChallengeStore()
-    expired = accounts_module.MFALoginChallenge(
-        challenge_digest=b"e" * 32,
-        account_id="account-1",
-        security_epoch=0,
-        client_key=None,
-        issued_at=_NOW - timedelta(minutes=1),
-        expires_at=_NOW,
+async def test_mfa_login_concurrent_consume_allows_one_winner() -> None:
+    store = MemoryStore()
+    service = mfa_login_module.MFALoginService(
+        store=store, mfa=_build_mfa(), pepper=b"p" * 32, clock=lambda: _NOW, entropy=lambda size: b"z" * size
     )
-    await store.put(expired)
-    assert await store.consume(b"e" * 32, account_id="account-1", security_epoch=0, now=_NOW) is None
-    assert await store.consume(b"m" * 32, account_id="account-1", security_epoch=0, now=_NOW) is None
-    assert store.challenges == {}
+    account = accounts_module.LocalAccountState(
+        account_id="account-1",
+        normalized_identifier="person@example.com",
+        display_name="Person",
+        active=True,
+        verified=True,
+        security_epoch=0,
+    )
+    issued = await service.issue(account, client_key="client")
+    assert isinstance(issued, MFARequired)
+    outcomes: list[object] = []
+
+    async def consume() -> None:
+        outcomes.append(
+            await service.consume(issued.challenge, account_id="account-1", security_epoch=0, client_key="client")
+        )
+
+    async with create_task_group() as task_group:
+        task_group.start_soon(consume)
+        task_group.start_soon(consume)
+
+    assert sum(isinstance(outcome, accounts_module.MFALoginChallenge) for outcome in outcomes) == 1
+    assert sum(outcome == InvalidCredentials() for outcome in outcomes) == 1
+
+
+async def test_mfa_login_store_burns_expired_and_missing_challenges() -> None:
+    current = [_NOW]
+    store = MemoryStore()
+    service = mfa_login_module.MFALoginService(
+        store=store,
+        mfa=_build_mfa(clock=lambda: current[0]),
+        pepper=b"p" * 32,
+        clock=lambda: current[0],
+        entropy=lambda size: b"e" * size,
+    )
+    account = accounts_module.LocalAccountState(
+        account_id="account-1",
+        normalized_identifier="person@example.com",
+        display_name="Person",
+        active=True,
+        verified=True,
+        security_epoch=0,
+    )
+    issued = await service.issue(account, client_key=None)
+    assert isinstance(issued, MFARequired)
+    current[0] = _NOW + timedelta(minutes=6)
+    assert (
+        await service.consume(issued.challenge, account_id="account-1", security_epoch=0, client_key=None)
+        == InvalidCredentials()
+    )
+    assert (
+        await service.consume("missing-challenge", account_id="account-1", security_epoch=0, client_key=None)
+        == InvalidCredentials()
+    )
+    expected_digest = hmac.digest(b"p" * 32, issued.challenge.encode("ascii"), "sha256")
+    assert await resolve_security_store(store, clock=lambda: _NOW).get("mfa_login", expected_digest.hex()) is None
 
 
 @pytest.mark.parametrize(
@@ -134,10 +308,8 @@ async def test_mfa_login_store_burns_expired_and_missing_challenges() -> None:
 async def test_mfa_login_verifies_only_the_selected_factor(
     method: str, method_id: str | None, expected_call: tuple[str, str, str | None, str]
 ) -> None:
-    mfa = MFALoginVerificationService()
-    service = mfa_login_module.MFALoginService(
-        store=testing_module.InMemoryMFALoginChallengeStore(), mfa=mfa, pepper=b"p" * 32
-    )
+    mfa = _MFALoginVerificationDouble()
+    service = mfa_login_module.MFALoginService(store=MemoryStore(), mfa=mfa, pepper=b"p" * 32)
     record = accounts_module.MFALoginChallenge(
         challenge_digest=b"d" * 32,
         account_id="account-1",
@@ -153,7 +325,7 @@ async def test_mfa_login_verifies_only_the_selected_factor(
     assert await service.verify(record, method="unknown", method_id=None, code="123456") == InvalidCredentials()
     assert await service.verify(record, method="totp", method_id=None, code="123456") == InvalidCredentials()
     assert mfa.calls == [expected_call]
-    unavailable = replace(service, mfa=MFALoginVerificationService(fail=True))
+    unavailable = replace(service, mfa=_MFALoginVerificationDouble(fail=True))
     assert (
         await unavailable.verify(record, method=method, method_id=method_id, code="123456") == VerificationUnavailable()
     )
@@ -168,15 +340,11 @@ async def test_mfa_login_verifies_only_the_selected_factor(
         ({"methods": frozenset()}, "methods"),
         ({"ttl": timedelta()}, "lifetime"),
         ({"clock": object()}, "callable"),
-        ({"login_methods": object()}, "login methods"),
+        ({"credentials": object()}, "credentials"),
     ],
 )
 def test_mfa_login_service_rejects_incomplete_or_unbounded_dependencies(kwargs: dict[str, object], match: str) -> None:
-    values: dict[str, object] = {
-        "store": testing_module.InMemoryMFALoginChallengeStore(),
-        "mfa": build_mfa_service(MFAStore(), MFAProtector()),
-        "pepper": b"p" * 32,
-    }
+    values: dict[str, object] = {"store": MemoryStore(), "mfa": _build_mfa(), "pepper": b"p" * 32}
     values.update(kwargs)
     with pytest.raises(ImproperlyConfiguredException, match=match):
         mfa_login_module.MFALoginService(**values)  # type: ignore[arg-type]
@@ -192,19 +360,30 @@ async def test_mfa_login_service_fail_closes_invalid_inputs_and_collaborators() 
         security_epoch=0,
     )
     service = mfa_login_module.MFALoginService(
-        store=testing_module.InMemoryMFALoginChallengeStore(),
-        mfa=build_mfa_service(MFAStore(), MFAProtector()),
-        pepper=b"p" * 32,
-        entropy=lambda _size: b"short",
+        store=MemoryStore(), mfa=_build_mfa(), pepper=b"p" * 32, clock=lambda: _NOW, entropy=lambda _size: b"short"
     )
     assert await service.issue(account, client_key="client") == VerificationUnavailable()
     assert await service.issue(replace(account, account_id="\ud800"), client_key="client") == VerificationUnavailable()
-    failing = replace(service, store=FailingMFALoginChallengeStore(), entropy=lambda size: b"x" * size)
+    failing = replace(service, store=_FailingStore(fail_put=True, fail_pop=True), entropy=lambda size: b"x" * size)
     assert await failing.issue(account, client_key=None) == VerificationUnavailable()
     assert (
         await failing.consume("challenge", account_id="account-1", security_epoch=0, client_key=None)
         == VerificationUnavailable()
     )
+    rejecting = replace(service, store=_FailingStore(reject_put=True), entropy=lambda size: b"x" * size)
+    assert await rejecting.issue(account, client_key=None) == VerificationUnavailable()
+    corrupt_store = MemoryStore()
+    corrupt_security_store = resolve_security_store(corrupt_store, clock=lambda: _NOW)
+    corrupt_digest = hmac.new(b"p" * 32, b"challenge", sha256).digest().hex()
+    for bad_payload in (b"{bad-json", b'{"account_id":1}'):
+        await corrupt_security_store.put(
+            "mfa_login", corrupt_digest, bad_payload, ttl=timedelta(minutes=5), overwrite=True
+        )
+        corrupt_service = replace(service, store=corrupt_store, entropy=lambda size: b"x" * size)
+        assert (
+            await corrupt_service.consume("challenge", account_id="account-1", security_epoch=0, client_key=None)
+            == VerificationUnavailable()
+        )
 
 
 async def test_local_auth_mfa_completion_gates_issuance_and_reuses_one_client_key() -> None:
@@ -242,7 +421,7 @@ async def test_local_auth_mfa_completion_gates_issuance_and_reuses_one_client_ke
         return AuthenticationEvidence(mechanism="totp", slot="mfa", authenticated_at=_NOW, methods=frozenset({"totp"}))
 
     async def establish(
-        _request: object, _account: object, *, evidence: AuthenticationEvidence
+        _request: object, _account: object, *, evidence: AuthenticationEvidence, **_kwargs: object
     ) -> accounts_module.SessionAuthentication:
         calls.append("establish")
         assert evidence.methods == frozenset({"password", "totp"})
@@ -258,6 +437,7 @@ async def test_local_auth_mfa_completion_gates_issuance_and_reuses_one_client_ke
 
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", SimpleNamespace(get_by_id=get_by_id)),
+        credentials=cast("Any", object()),
         password_login=cast("Any", object()),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -323,6 +503,7 @@ async def test_local_auth_mfa_completion_fail_closes_collaborator_failures(failu
 
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", SimpleNamespace(get_by_id=lambda _account_id: boundary("account", account))),
+        credentials=cast("Any", object()),
         password_login=cast("Any", object()),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -369,16 +550,51 @@ def test_local_mfa_wire_representations_redact_challenge_and_factor_proof() -> N
     assert "factor-secret" not in repr(completion)
 
 
+@pytest.mark.parametrize("changed", ["account", "epoch", "client_key", "expired"])
+async def test_mfa_login_burns_challenge_on_binding_mismatch_or_expiry(changed: str) -> None:
+    current = [_NOW]
+    store = MemoryStore()
+    service = mfa_login_module.MFALoginService(
+        store=store,
+        mfa=_build_mfa(clock=lambda: current[0]),
+        pepper=b"p" * 32,
+        clock=lambda: current[0],
+        entropy=lambda size: b"x" * size,
+    )
+    account = accounts_module.LocalAccountState(
+        account_id="account-1",
+        normalized_identifier="person@example.com",
+        display_name="Person",
+        active=True,
+        verified=True,
+        security_epoch=2,
+    )
+    issued = await service.issue(account, client_key="client")
+    assert isinstance(issued, MFARequired)
+    if changed == "expired":
+        current[0] = _NOW + timedelta(minutes=6)
+    assert (
+        await service.consume(
+            issued.challenge,
+            account_id="account-2" if changed == "account" else "account-1",
+            security_epoch=3 if changed == "epoch" else 2,
+            client_key="other-client" if changed == "client_key" else "client",
+        )
+        == InvalidCredentials()
+    )
+    current[0] = _NOW
+    assert (
+        await service.consume(issued.challenge, account_id="account-1", security_epoch=2, client_key="client")
+        == InvalidCredentials()
+    )
+
+
 async def test_mfa_login_rejects_malformed_challenges_and_burns_client_key_mismatches() -> None:
     """Malformed input does not reach the store, while a binding mismatch burns it."""
     now = _NOW
-    store = testing_module.InMemoryMFALoginChallengeStore()
+    store = MemoryStore()
     service = mfa_login_module.MFALoginService(
-        store=store,
-        mfa=build_mfa_service(MFAStore(), MFAProtector(), now=now),
-        pepper=b"p" * 32,
-        clock=lambda: now,
-        entropy=lambda size: b"x" * size,
+        store=store, mfa=_build_mfa(), pepper=b"p" * 32, clock=lambda: now, entropy=lambda size: b"x" * size
     )
     account = accounts_module.LocalAccountState(
         account_id="account-1",
@@ -449,6 +665,7 @@ async def test_local_auth_mfa_completion_stops_before_challenge_for_limited_or_i
 
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", SimpleNamespace(get_by_id=get_by_id)),
+        credentials=cast("Any", object()),
         password_login=cast("Any", object()),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -471,11 +688,7 @@ async def test_local_auth_mfa_completion_stops_before_challenge_for_limited_or_i
 
 
 async def test_mfa_login_helper_boundaries_fail_closed_without_secret_processing() -> None:
-    service = mfa_login_module.MFALoginService(
-        store=testing_module.InMemoryMFALoginChallengeStore(),
-        mfa=build_mfa_service(MFAStore(), MFAProtector()),
-        pepper=b"p" * 32,
-    )
+    service = mfa_login_module.MFALoginService(store=MemoryStore(), mfa=_build_mfa(), pepper=b"p" * 32)
     assert (
         await service.issue(cast("Any", SimpleNamespace(account_id="\ud800", security_epoch=0)), client_key=None)
         == VerificationUnavailable()
@@ -531,6 +744,7 @@ async def test_local_auth_mfa_completion_rejects_an_epoch_advance_before_issuanc
 
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", SimpleNamespace(get_by_id=get_by_id)),
+        credentials=cast("Any", object()),
         password_login=cast("Any", object()),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -561,13 +775,9 @@ async def test_local_auth_mfa_completion_burns_a_wrong_factor_before_a_retry() -
         verified=True,
         security_epoch=0,
     )
-    factors = ScriptedTOTPVerificationService(accepted_code="correct", now=_NOW)
+    factors = _ScriptedTOTPDouble(accepted_code="correct", now=_NOW)
     mfa_login = mfa_login_module.MFALoginService(
-        store=testing_module.InMemoryMFALoginChallengeStore(),
-        mfa=factors,
-        pepper=b"p" * 32,
-        clock=lambda: _NOW,
-        entropy=lambda _size: b"x" * 32,
+        store=MemoryStore(), mfa=factors, pepper=b"p" * 32, clock=lambda: _NOW, entropy=lambda _size: b"x" * 32
     )
 
     async def get_by_id(_account_id: str) -> object:
@@ -578,6 +788,7 @@ async def test_local_auth_mfa_completion_burns_a_wrong_factor_before_a_retry() -
 
     service = accounts_module.LocalAuthService(
         accounts=cast("Any", SimpleNamespace(get_by_id=get_by_id)),
+        credentials=cast("Any", object()),
         password_login=cast("Any", object()),
         password_reauthentication=cast("Any", object()),
         password_change=cast("Any", object()),
@@ -604,24 +815,12 @@ async def test_local_auth_mfa_completion_burns_a_wrong_factor_before_a_retry() -
     assert factors.codes == ["wrong"]
 
 
-class _ScriptedLoginMethodStore(RecoveryLoginMethods):
-    """Login-method store returning configured methods or raising on list."""
-
-    def __init__(self, methods: tuple[accounts_module.LoginMethod, ...] = (), *, fail_list: bool = False) -> None:
-        super().__init__(accounts_module.RevokeLoginMethodOutcome(accounts_module.RevokeLoginMethodStatus.REVOKED))
-        self.methods = methods
-        self.fail_list = fail_list
-        self.list_calls: list[str] = []
-
-    async def list_methods(self, account_id: str) -> tuple[accounts_module.LoginMethod, ...]:
-        self.list_calls.append(account_id)
-        if self.fail_list:
-            raise OSError
-        return self.methods
-
-
 class _StrSubclass(str):
     __slots__ = ()
+
+
+def _seed_event() -> accounts_module.SecurityEvent:
+    return accounts_module.SecurityEvent(event_id="ev-seed", occurred_at=_NOW, operation="seed", outcome="created")
 
 
 async def test_mfa_login_issue_populates_sorted_totp_method_ids_and_fails_closed_before_put() -> None:
@@ -633,18 +832,22 @@ async def test_mfa_login_issue_populates_sorted_totp_method_ids_and_fails_closed
         verified=True,
         security_epoch=0,
     )
-    methods_store = _ScriptedLoginMethodStore((
-        accounts_module.LoginMethod(method_id="password-1", kind="password", created_at=_NOW),
-        accounts_module.LoginMethod(method_id="totp-b", kind="totp", created_at=_NOW),
-        accounts_module.LoginMethod(method_id="passkey-1", kind="passkey", created_at=_NOW),
-        accounts_module.LoginMethod(method_id="totp-a", kind="totp", created_at=_NOW),
-    ))
-    store = testing_module.InMemoryMFALoginChallengeStore()
+    credentials = _FailingCredentialStore()
+    for cred_id, kind in (("password-1", "password"), ("totp-b", "totp"), ("passkey-1", "passkey"), ("totp-a", "totp")):
+        assert await credentials.create(
+            accounts_module.CredentialState(
+                credential_id=cred_id,
+                account_id="account-1",
+                kind=cast("accounts_module.CredentialKind", kind),
+                data={},
+                created_at=_NOW,
+            ),
+            event=_seed_event(),
+        )
+    store = MemoryStore()
     service = mfa_login_module.MFALoginService(
         store=store,
-        mfa=accounts_module.MFAService(
-            store=MFAStore(), secret_protector=MFAProtector(), clock=lambda: _NOW, login_methods=methods_store
-        ),
+        mfa=_build_mfa(credentials=credentials),
         pepper=b"p" * 32,
         clock=lambda: _NOW,
         entropy=lambda size: b"x" * size,
@@ -652,26 +855,29 @@ async def test_mfa_login_issue_populates_sorted_totp_method_ids_and_fails_closed
     issued = await service.issue(account, client_key="127.0.0.1")
     assert isinstance(issued, MFARequired)
     assert issued.totp_method_ids == ("totp-a", "totp-b")
-    assert methods_store.list_calls == ["account-1"]
+    assert credentials.list_calls == [("account-1", "totp")]
 
-    recovery_only = replace(service, methods=frozenset({"recovery-code"}))
+    recovery_only = replace(service, methods=frozenset({"recovery-code"}), entropy=lambda size: b"w" * size)
     recovery_issued = await recovery_only.issue(account, client_key="127.0.0.1")
     assert isinstance(recovery_issued, MFARequired)
     assert recovery_issued.totp_method_ids == ()
-    assert methods_store.list_calls == ["account-1"]
+    assert credentials.list_calls == [("account-1", "totp")]
 
-    failing_store = testing_module.InMemoryMFALoginChallengeStore()
-    failing_methods = _ScriptedLoginMethodStore(fail_list=True)
+    failing_store = MemoryStore()
+    failing_credentials = _FailingCredentialStore(fail_list=True)
     failing_service = mfa_login_module.MFALoginService(
         store=failing_store,
-        mfa=build_mfa_service(MFAStore(), MFAProtector(), now=_NOW),
+        mfa=_build_mfa(),
         pepper=b"p" * 32,
         clock=lambda: _NOW,
         entropy=lambda size: b"y" * size,
-        login_methods=failing_methods,
+        credentials=failing_credentials,
     )
     assert await failing_service.issue(account, client_key="127.0.0.1") == VerificationUnavailable()
-    assert failing_store.challenges == {}
+    expected_digest = hmac.digest(b"p" * 32, encode_random(b"y" * 32).encode("ascii"), "sha256")
+    assert (
+        await resolve_security_store(failing_store, clock=lambda: _NOW).get("mfa_login", expected_digest.hex()) is None
+    )
 
 
 async def test_mfa_login_verify_totp_without_method_id_resolves_enrolled_factors() -> None:
@@ -680,15 +886,14 @@ async def test_mfa_login_verify_totp_without_method_id_resolves_enrolled_factors
     seeds = iter((seed_a, seed_b))
     identifiers = iter(("enroll-a", "totp-a", "enroll-b", "totp-b"))
     current_time = [_NOW]
-    mfa_store = MFAStore()
-    login_methods = _ScriptedLoginMethodStore()
-    mfa = accounts_module.MFAService(
-        store=mfa_store,
-        secret_protector=MFAProtector(),
+    credentials = _FailingCredentialStore()
+    protector = MFAProtector()
+    mfa = _build_mfa(
+        credentials=credentials,
+        protector=protector,
         clock=lambda: current_time[0],
         secret_generator=lambda: next(seeds),
         identifiers=lambda: next(identifiers),
-        login_methods=login_methods,
     )
     grant_a = await mfa.begin_totp_enrollment("account-1", label="alice@example.com")
     assert isinstance(grant_a, accounts_module.TOTPProvisioningGrant)
@@ -700,13 +905,14 @@ async def test_mfa_login_verify_totp_without_method_id_resolves_enrolled_factors
     activated_b = await mfa.activate_totp("account-1", grant_b.enrollment_id, pyotp.TOTP(seed_b).at(current_time[0]))
     assert isinstance(activated_b, accounts_module.TOTPMethod)
 
-    login_methods.methods = (
-        accounts_module.LoginMethod(method_id="password-1", kind="password", created_at=_NOW),
-        accounts_module.LoginMethod(method_id="totp-b", kind="totp", created_at=_NOW),
-        accounts_module.LoginMethod(method_id="totp-a", kind="totp", created_at=_NOW),
+    assert await credentials.create(
+        accounts_module.CredentialState(
+            credential_id="password-1", account_id="account-1", kind="password", data={}, created_at=_NOW
+        ),
+        event=_seed_event(),
     )
     service = mfa_login_module.MFALoginService(
-        store=testing_module.InMemoryMFALoginChallengeStore(), mfa=mfa, pepper=b"p" * 32, clock=lambda: current_time[0]
+        store=MemoryStore(), mfa=mfa, pepper=b"p" * 32, clock=lambda: current_time[0]
     )
     record = accounts_module.MFALoginChallenge(
         challenge_digest=b"d" * 32,
@@ -743,41 +949,40 @@ async def test_mfa_login_verify_totp_without_method_id_resolves_enrolled_factors
         await service.verify(record, method="totp", method_id="totp-a", code=next_code_a), AuthenticationEvidence
     )
 
-    del cast("Any", mfa.secret_protector).plaintexts[mfa_store.methods["totp-a"].protected_secret.ciphertext]
+    del protector.plaintexts[activated_a.protected_secret.ciphertext]
     assert await service.verify(record, method="totp", method_id=None, code="000000") == VerificationUnavailable()
     assert isinstance(
         await service.verify(record, method="totp", method_id=None, code=next_code_b), AuthenticationEvidence
     )
 
-    login_methods.methods = (accounts_module.LoginMethod(method_id="password-1", kind="password", created_at=_NOW),)
-    assert await service.verify(record, method="totp", method_id=None, code=next_code_b) == InvalidCredentials()
-
-    login_methods.fail_list = True
+    credentials.fail_list = True
     assert await service.verify(record, method="totp", method_id=None, code=next_code_b) == VerificationUnavailable()
+
+    empty_mfa = _build_mfa()
+    empty_service = mfa_login_module.MFALoginService(
+        store=MemoryStore(), mfa=empty_mfa, pepper=b"p" * 32, clock=lambda: current_time[0]
+    )
+    assert await empty_service.verify(record, method="totp", method_id=None, code=next_code_b) == InvalidCredentials()
 
 
 async def test_mfa_service_verify_any_totp_handles_defaults_and_store_failures() -> None:
-    mfa_without_methods = build_mfa_service(MFAStore(), MFAProtector(), now=_NOW)
+    mfa_without_methods = _build_mfa()
     assert await mfa_without_methods.verify_any_totp("account-1", "123456") == InvalidCredentials()
     assert (
         await mfa_without_methods.verify_any_totp("account-1", "123456", method_ids=(cast("Any", 42),))
         == InvalidCredentials()
     )
 
-    failing_methods = _ScriptedLoginMethodStore(fail_list=True)
-    mfa_failing_methods = accounts_module.MFAService(
-        store=MFAStore(), secret_protector=MFAProtector(), clock=lambda: _NOW, login_methods=failing_methods
-    )
+    failing_credentials = _FailingCredentialStore(fail_list=True)
+    mfa_failing_methods = _build_mfa(credentials=failing_credentials)
     assert await mfa_failing_methods.verify_any_totp("account-1", "123456") == VerificationUnavailable()
 
-    failing_mfa_store = MFAStore()
-    failing_mfa_store.fail = True
-    mfa_failing_store = accounts_module.MFAService(
-        store=failing_mfa_store,
-        secret_protector=MFAProtector(),
-        clock=lambda: _NOW,
-        login_methods=_ScriptedLoginMethodStore((
-            accounts_module.LoginMethod(method_id="totp-a", kind="totp", created_at=_NOW),
-        )),
+    credentials = _FailingCredentialStore()
+    assert await credentials.create(
+        accounts_module.CredentialState(
+            credential_id="totp-a", account_id="account-1", kind="totp", data={}, created_at=_NOW
+        ),
+        event=_seed_event(),
     )
-    assert await mfa_failing_store.verify_any_totp("account-1", "123456") == VerificationUnavailable()
+    mfa_corrupt_record = _build_mfa(credentials=credentials)
+    assert await mfa_corrupt_record.verify_any_totp("account-1", "123456") == VerificationUnavailable()

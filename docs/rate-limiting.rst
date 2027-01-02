@@ -118,50 +118,100 @@ and credential removal consume a budget before the step-up grant is even
 examined, so guessing at removals is bounded the same way as guessing at
 credentials.
 
-The MFA and passkey ceremonies — enrollment, verification, recovery-code
-consumption and replacement, and the registration and authentication options —
+The MFA and passkey ceremonies (enrollment, verification, recovery-code
+consumption and replacement, and the registration and authentication options)
 carry budgets of their own under ``local.mfa.*`` and ``local.passkey.*``. Every
 operation the generated routes limit appears in
 :data:`~litestar_security.accounts.DEFAULT_RATE_LIMIT_POLICIES`.
+
+Route-level rate limits
+=======================
+
+Declare per-app, per-router, or per-route limits with
+:class:`~litestar_security.RouteSecurity` and
+:class:`~litestar_security.RateLimitRule`:
+
+.. code-block:: python
+
+   from datetime import timedelta
+
+   from litestar import get
+
+   from litestar_security import RateLimitRule, RouteSecurity
+
+
+   @get(
+       "/reports",
+       security=RouteSecurity.required(
+           "bearer",
+           rate_limits=(
+               RateLimitRule(
+                   limit=30,
+                   window=timedelta(minutes=1),
+                   key_by="ip_and_subject",
+               ),
+           ),
+       ),
+   )
+   async def list_reports() -> list[str]:
+       return []
+
+Compiled ``SecurityRuntimePlan.rate_limits`` are enforced inside
+``SecurityMiddleware`` using the ``"rate_limit"`` namespace of
+``SecurityConfig(store=...)``. Supported ``key_by`` values are ``"ip"``,
+``"subject"``, and ``"ip_and_subject"``. Exceeded limits return HTTP ``429``
+with a ``Retry-After`` header, and a missing or failing store fails closed with
+HTTP ``503``. Set ``rate_limits=False`` on a nested router or route to disable
+inherited app or router rules.
 
 Responses
 =========
 
 A denied attempt returns ``429`` with a ``Retry-After`` header when the limiter
 reports one. A limiter that raises is treated as unavailable and **fails
-closed** with ``503`` — an outage must not silently remove the limit.
+closed** with ``503`` so an outage never silently removes the limit.
 
 Both statuses appear in the generated OpenAPI document.
 
 Choosing a limiter for your deployment
 =======================================
 
-The bundled limiter holds a store *name*, not a store, and resolves it from the
-application store registry at startup. An unregistered name yields Litestar's
-in-memory default, which is correct for a single process and multiplies by your
-worker count if you do not change it.
+The bundled limiter and route-level rules share the Litestar
+:class:`~litestar.stores.base.Store` configured via
+``SecurityConfig(store=...)``. When omitted, it resolves
+``app.stores.get(DEFAULT_STORE_NAME)`` where
+:data:`~litestar_security.DEFAULT_STORE_NAME` is ``"litestar_security"``. An
+unregistered name yields Litestar's in-memory ``MemoryStore``, which is exact
+for a single process and multiplies by your worker count across multiple
+processes.
 
-Point the name at a shared backend when every process must see the same bucket
-values:
+Point the default store name or ``SecurityConfig(store=...)`` at a shared
+backend when multiple processes must share bucket values:
 
 .. code-block:: python
 
    from litestar import Litestar
    from litestar.stores.redis import RedisStore
 
-   from litestar_security.accounts import RATE_LIMIT_STORE_NAME
+   from litestar_security import DEFAULT_STORE_NAME, SecurityConfig, SecurityPlugin
 
    app = Litestar(
        route_handlers=[],
-       stores={RATE_LIMIT_STORE_NAME: RedisStore.with_client("redis://localhost:6379")},
+       plugins=[SecurityPlugin(SecurityConfig(store=DEFAULT_STORE_NAME))],
+       stores={DEFAULT_STORE_NAME: RedisStore.with_client("redis://localhost:6379")},
    )
 
-``StoreRateLimiter`` is exact across its instances and event loops *within one
-process*: it serializes its complete read-modify-write operation with a
-process-wide lock. A shared store makes bucket values visible to other
-processes, but it cannot make that cycle atomic between processes or machines.
-For a multi-process deployment, provide an application limiter backed by an
-atomic backend primitive, then validate it with
+Plain Litestar ``Store`` backends serialize read-modify-write sequences with a
+process-wide async lock, so ``StoreRateLimiter`` is exact across instances and
+event loops within one process. For multi-worker deployments, subclass
+:class:`~litestar_security.BaseSecurityStore` (or define atomic ``pop``,
+``set_if_absent``, and ``increment`` methods on a ``RedisStore`` or
+``ValkeyStore`` subclass) to run native backend primitives such as ``GETDEL``,
+``SET NX EX``, ``INCRBY``/``EXPIRE``, or SQL ``DELETE ... RETURNING``.
+
+Validate custom security stores with
+:func:`~litestar_security.testing.assert_security_store_conformance`, and
+validate custom limiters with
 :func:`~litestar_security.testing.assert_rate_limiter_conformance`.
 
 Trusting the right client key
@@ -178,17 +228,22 @@ operate:
 
 .. code-block:: python
 
+   from litestar_security import SecretKeyRing, SecurityConfig
    from litestar_security.accounts import LocalAuth, forwarded_client_key
 
 
    local_auth = LocalAuth.session(
-       accounts=accounts,
-       secrets=secrets,
-       binding=binding,
        client_key=forwarded_client_key(
            trusted_proxies={"198.51.100.0/28", "2001:db8:1234:5::/64"},
            max_hops=2,
        ),
+   )
+   config = SecurityConfig(
+       secret=SecretKeyRing.from_secret(application_secret_store.get_bytes("security-master/v1")),
+       accounts=accounts,
+       credentials=credentials,
+       sessions=sessions,
+       local_auth=local_auth,
    )
 
 Only do this when a proxy you control overwrites the header. The extractor
@@ -258,7 +313,7 @@ exactly ``RATE_LIMITED_OPERATIONS``, the canonical set of operations the
 library's own routes hand to a limiter. A new library operation without a
 default budget fails immediately rather than shipping unlimited. When you
 replace the mapping wholesale, keep every operation you did not mean to
-unlimit — starting from ``DEFAULT_RATE_LIMIT_POLICIES`` as above preserves the
+unlimit: starting from ``DEFAULT_RATE_LIMIT_POLICIES`` as above preserves the
 guarantee.
 
 Audit events

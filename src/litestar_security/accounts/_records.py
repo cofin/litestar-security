@@ -1,23 +1,28 @@
 """Local account records, status enumerations, and lifecycle outcomes."""
 
-from collections.abc import Mapping  # noqa: TC003 - Litestar resolves public annotations at runtime
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from logging import getLogger
-from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 from unicodedata import normalize
 
 from litestar_security._internal import FrozenDict
+from litestar_security._validation import aware_utc, exact_int, exact_str
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-from litestar_security.accounts._internal import aware_utc_time, strict_text, valid_security_epoch
+from litestar_security.accounts._internal import aware_utc_time, strict_text, utc_now, valid_security_epoch
 from litestar_security.schema import WireStruct
 
 __all__ = (
+    "SECOND_FACTOR_KINDS",
+    "VIABLE_LOGIN_KINDS",
+    "CredentialKind",
+    "CredentialState",
     "InvalidInvitation",
     "LifecycleAccepted",
     "LifecycleRejected",
@@ -47,6 +52,10 @@ __all__ = (
 )
 
 UserT = TypeVar("UserT")
+CredentialKind: TypeAlias = Literal["password", "totp", "recovery_set", "passkey", "oauth"]
+_CREDENTIAL_KINDS: frozenset[str] = frozenset({"password", "totp", "recovery_set", "passkey", "oauth"})
+VIABLE_LOGIN_KINDS: frozenset[CredentialKind] = frozenset({"password", "passkey", "oauth"})
+SECOND_FACTOR_KINDS: frozenset[CredentialKind] = frozenset({"totp", "passkey"})
 DEFAULT_REAUTHENTICATION_TTL = timedelta(minutes=5)
 _EMPTY_CORRELATION: "Mapping[str, str]" = FrozenDict({})
 _LOGGER = getLogger(__name__)
@@ -174,6 +183,59 @@ class LoginMethod:
     kind: str
     created_at: "datetime"
     display_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialState:
+    """One durable credential record owned by a local account.
+
+    ``lookup_key`` is globally unique across accounts when populated (for
+    example, passkey credential IDs and OAuth provider links). ``data`` is
+    frozen into a :class:`FrozenDict` and redacted from ``repr()``.
+    """
+
+    credential_id: str
+    account_id: str
+    kind: CredentialKind
+    data: Mapping[str, object] = field(repr=False, metadata={"sensitive": True})
+    version: int = 0
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime | None = None
+    lookup_key: str | None = None
+    display_name: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate identifiers, kind, version, timestamps, and freeze credential data."""
+        data_value = cast("object", self.data)
+        if (
+            not strict_text(self.credential_id)
+            or not strict_text(self.account_id)
+            or not exact_str(self.kind)
+            or self.kind not in _CREDENTIAL_KINDS
+        ):
+            msg = "Credential state requires valid identifiers and a supported credential kind"
+            raise ValueError(msg)
+        if not isinstance(data_value, Mapping):
+            msg = "Credential state data must be a mapping"
+            raise TypeError(msg)
+        if not exact_int(self.version) or self.version < 0:
+            msg = "Credential state version must be a non-negative integer"
+            raise ValueError(msg)
+        if self.lookup_key is not None and not strict_text(self.lookup_key):
+            msg = "Credential state lookup_key must be non-blank text when provided"
+            raise ValueError(msg)
+        if self.display_name is not None and not strict_text(self.display_name):
+            msg = "Credential state display_name must be non-blank text when provided"
+            raise ValueError(msg)
+        created_at = aware_utc(self.created_at, message="Credential state timestamps must be timezone-aware")
+        updated_at = (
+            None
+            if self.updated_at is None
+            else aware_utc(self.updated_at, message="Credential state timestamps must be timezone-aware")
+        )
+        object.__setattr__(self, "data", FrozenDict(self.data))
+        object.__setattr__(self, "created_at", created_at)
+        object.__setattr__(self, "updated_at", updated_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,11 +473,11 @@ async def emit_security_event(sink: SecurityEventSink, event: SecurityEvent) -> 
     """
     try:
         await sink.emit(event)
-    except Exception:  # noqa: BLE001 - a failed observational sink cannot change a settled decision
-        _LOGGER.error("Security event sink failed for %s", event.operation)  # noqa: TRY400 - omit untrusted details
+    except Exception:  # noqa: BLE001
+        _LOGGER.error("Security event sink failed for %s", event.operation)  # noqa: TRY400
 
 
-def lifecycle_event(  # noqa: PLR0913 - shared security event constructor arguments
+def lifecycle_event(
     event_ids: "Callable[[], str]",
     occurred_at: datetime,
     *,
@@ -438,7 +500,7 @@ def lifecycle_event(  # noqa: PLR0913 - shared security event constructor argume
     )
 
 
-async def emit_lifecycle_event(  # noqa: PLR0913 - shared observational event builder and sink dispatcher
+async def emit_lifecycle_event(
     sink: SecurityEventSink,
     event_ids: "Callable[[], str]",
     occurred_at: "datetime | Callable[[], datetime]",
@@ -460,7 +522,7 @@ async def emit_lifecycle_event(  # noqa: PLR0913 - shared observational event bu
         event = lifecycle_event(
             event_ids, resolved_at, operation=operation, outcome=outcome, account_id=account_id, mechanism=mechanism
         )
-    except Exception:  # noqa: BLE001 - failed clock or event id cannot alter a settled decision
-        _LOGGER.error("Security event could not be built for %s", operation)  # noqa: TRY400 - omit details
+    except Exception:  # noqa: BLE001
+        _LOGGER.error("Security event could not be built for %s", operation)  # noqa: TRY400
         return
     await emit_security_event(sink, event)

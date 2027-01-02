@@ -25,11 +25,11 @@ Litestar's other escape hatch, the ``opt={"exclude_from_auth": True}`` key,
 is resolved hierarchically across ownership layers (``RouteHandler`` > ``Controller`` > ``Router`` > ``App``).
 Placing ``opt={"exclude_from_auth": True}`` on a router (such as those returned by
 :func:`~litestar.static_files.create_static_files_router` or asset plugins like ``litestar-vite``)
-excludes every route in that subtree from authentication. Child layers (such as a
-:class:`~litestar_security.SecureController` or a handler declaring
-``auth=required(...)``) mounted inside an excluded router override the parent and
-authenticate. For public application routes that require typed request context,
-prefer :class:`~litestar_security.PublicController` or ``auth=public()``.
+excludes every route in that subtree from authentication. Child layers (such as a :class:`~litestar.controller.Controller` declaring
+``opt={"auth": required(...)}`` or ``plugin_configs=[RouteSecurity.required(...)]``)
+mounted inside an excluded router override the parent and authenticate. For
+public application routes that require typed request context, use
+``opt={"auth": public()}`` or ``plugin_configs=[RouteSecurity.public()]``.
 
 The key is read exactly as Litestar reads it, by **truthiness**. A falsy value
 means "authenticate this route", so a handler can opt back in underneath an
@@ -56,7 +56,7 @@ authorization guards, and it takes no CSRF position.
 
 Litestar resolves ``guards=[...]`` cumulatively across ownership layers, and no
 layer can un-inherit a guard an ancestor declared. An excluded route beneath a
-guarded owner is therefore still denied — in plain Litestar exactly as here.
+guarded owner is therefore still denied, in plain Litestar exactly as here.
 This is why an application-wide guard composes badly with plugin-mounted routes:
 
 .. code-block:: python
@@ -144,8 +144,8 @@ A pattern that matches no registered route is reported once at startup:
 
    LitestarWarning: Litestar Security exclusion patterns match no registered route: ^/nowhere
 
-It warns rather than raises. Litestar answers the strictly worse case — a
-pattern greedily matching every path, disabling the middleware outright — with a
+It warns rather than raises. Litestar answers the strictly worse case (a
+pattern greedily matching every path, disabling the middleware outright) with a
 warning too, and a pattern written for a route that exists only in production or
 only when an optional plugin is installed stays legitimate.
 
@@ -214,35 +214,110 @@ exclusion pattern.
 Per-layer ``plugin_configs`` on Litestar 3
 ==========================================
 
-On Litestar 3, :class:`~litestar_security.SecurityPlugin` also implements
-``ConfigurablePlugin`` with :class:`~litestar_security.SecurityRouteConfig`.
-Instead of ``opt`` dictionaries, layers can attach typed ``plugin_configs`` on
+On Litestar 3, :class:`~litestar_security.SecurityPlugin` implements
+``ConfigurablePlugin[RouteSecurity]`` with :class:`~litestar_security.RouteSecurity`.
+Instead of ``opt`` dictionaries, layers attach typed ``plugin_configs`` on
 ``Litestar``, ``Router``, ``Controller``, or route decorators:
 
 .. code-block:: python
 
+   from datetime import timedelta
+
    from litestar import Litestar, Router, get
 
-   from litestar_security import SecurityConfig, SecurityPlugin, SecurityRouteConfig, public, required
+   from litestar_security import (
+       RateLimitRule,
+       RouteSecurity,
+       SecurityConfig,
+       SecurityPlugin,
+       requires_role,
+   )
 
-   @get("/health", plugin_configs=[SecurityRouteConfig(auth=public())])
+   @get("/health", plugin_configs=[RouteSecurity.public()])
    async def health() -> dict[str, str]:
        return {"status": "ok"}
 
    admin = Router(
        path="/admin",
        route_handlers=[...],
-       plugin_configs=[SecurityRouteConfig(auth=required("session"))],
+       plugin_configs=[
+           RouteSecurity.required(
+               "session",
+               require=(requires_role("admin"),),
+               rate_limits=(RateLimitRule(limit=60, window=timedelta(minutes=1), key_by="subject"),),
+           ),
+       ],
    )
 
    app = Litestar(route_handlers=[health, admin], plugins=[SecurityPlugin(SecurityConfig(...))])
 
-Litestar merges ``SecurityRouteConfig`` outermost-to-innermost so the closest
-layer declaring ``auth`` or ``exclude_from_auth`` wins, while
-``csrf_required=True`` remains restricted to individual HTTP route handlers.
-Litestar also rejects routes declaring :class:`~litestar_security.SecurityRouteConfig`
-when :class:`~litestar_security.SecurityPlugin` is not registered on the
+Use the classmethod constructors ``RouteSecurity.public()``,
+``RouteSecurity.exempt()``, ``RouteSecurity.required(*mechanisms, ...)``, and
+``RouteSecurity.optional(*mechanisms, policy=None, ...)``, or instantiate
+:class:`~litestar_security.RouteSecurity` directly with these fields:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 28 50
+
+   * - Field
+     - Type and default
+     - Purpose
+   * - ``auth``
+     - ``AuthenticationPolicy | None = None``
+     - Route authentication policy.
+   * - ``exclude_from_auth``
+     - ``bool | None = None``
+     - Excludes the layer from authentication when ``True`` (set via
+       ``RouteSecurity.exempt()``).
+   * - ``require``
+     - ``tuple[AuthorizationPredicate, ...] = ()``
+     - Authorization predicates enforced in ``SecurityMiddleware``.
+   * - ``replace_require``
+     - ``bool = False``
+     - When ``True``, discards inherited outer ``require`` predicates.
+   * - ``csrf_required``
+     - ``bool | None = None``
+     - Allows ``True`` only on individual HTTP route handlers.
+   * - ``headers``
+     - ``SecurityHeadersConfig | Literal[False] | None = None``
+     - Per-layer browser headers override; ``False`` disables inherited headers.
+   * - ``rate_limits``
+     - ``tuple[RateLimitRule, ...] | Literal[False] | None = None``
+     - Per-layer runtime rate-limit rules; ``False`` disables inherited rules.
+
+``RouteSecurity.merge()`` resolves layers outermost-to-innermost:
+
+- The closest layer declaring ``auth`` or ``exclude_from_auth`` wins.
+- ``RouteSecurity.public()``, ``RouteSecurity.exempt()``, and ``exclude()``
+  drop outer ``require`` predicates unless the inner layer declares its own
+  ``require`` entries. Prefer ``require=(...)`` on ``RouteSecurity`` over
+  Litestar ``guards=[...]`` on app or router layers so public or excluded child
+  routes are not blocked by cumulative ancestor guards.
+- ``require`` appends ``(*outer.require, *self.require)`` by default. Set
+  ``replace_require=True`` to replace outer predicates instead.
+- The closest non-``None`` ``headers`` or ``rate_limits`` value wins. Set
+  ``headers=False`` or ``rate_limits=False`` to disable inherited rules; an
+  empty ``rate_limits=()`` tuple raises ``ImproperlyConfiguredException``.
+- ``csrf_required`` preserves outer-layer provenance so declaring
+  ``csrf_required=True`` on an app, router, or controller fails startup
+  validation.
+- ``alters_schema(mode)`` returns ``False`` because route security config does
+  not change JSON schemas.
+
+Mixing ``opt`` policy keys and :class:`~litestar_security.RouteSecurity` on the
+same layer fails startup validation. Litestar also rejects routes declaring
+:class:`~litestar_security.RouteSecurity` when
+:class:`~litestar_security.SecurityPlugin` is not registered on the
 application.
+
+Runtime-enforced ``rate_limits`` execute inside ``SecurityMiddleware`` using
+the Litestar ``Store`` configured via ``SecurityConfig(store=...)`` (defaulting
+to the ``DEFAULT_STORE_NAME`` registry entry, ``"litestar_security"``, when
+pre-init routes declare rate limits and ``store`` is omitted). When a
+:class:`~litestar_security.RateLimitRule` budget is exceeded, the middleware
+raises ``429`` with a ``Retry-After`` header. If no store is bound or the store
+fails at runtime, the middleware fails closed with ``503``.
 
 Plugin registration order
 =========================
@@ -250,8 +325,11 @@ Plugin registration order
 Litestar executes ``InitPlugin.on_app_init`` hooks in the order plugins appear
 in ``Litestar(plugins=[...])``. There is no plugin priority setting.
 
-Place ``SecurityPlugin`` after ``ProblemDetailsPlugin`` and after plugins that
-append route handlers during ``on_app_init``:
+Routes added after ``SecurityPlugin.on_app_init`` (such as Litestar 3
+``OpenAPIPlugin`` ``/schema`` routes and later sibling plugins) still compile
+through ``_receive_http_handler``, which applies CSRF opt updates and OpenAPI
+``security`` projections. Even so, placing ``SecurityPlugin`` after
+``ProblemDetailsPlugin`` and route-registering plugins remains recommended:
 
 .. code-block:: python
 
@@ -269,8 +347,8 @@ append route handlers during ``on_app_init``:
        ],
    )
 
-Registering ``SecurityPlugin`` last ensures route compilation inspects every
-application and plugin route before registration and detects problem-details
+Registering ``SecurityPlugin`` last lets route compilation inspect every
+application and plugin route before startup finishes and detects problem-details
 response rewriting accurately.
 
 See :doc:`authentication` for the policy helpers themselves.

@@ -1,20 +1,28 @@
 """Unit tests for external service JWT and Keycloak/RPT claim profiles."""
 
+import base64
+import json
+from collections.abc import Callable
+from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Any, cast
+from typing import cast
 
 import jwt
 import pytest
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
-from litestar_security.config import WorkerLimits
 from litestar_security.context import Principal, ResourcePermission
-from litestar_security.providers.jwt import JWTClaims, VerificationKey
+from litestar_security.providers.iap import _iap as iap_module
+from litestar_security.providers.jwks import _verification as jwks_verification
+from litestar_security.providers.jwt import JWTClaims, VerificationKey, compose_bearer_sources
 from litestar_security.providers.oidc import KeycloakClaims, ServiceTokenConfig, map_keycloak_claims
+from litestar_security.providers.oidc import _service as service_module
+from litestar_security.workers import WorkerLimits
 
 _NOW = datetime(2026, 7, 28, 20, tzinfo=timezone.utc)
 _ISSUER = "https://id.example.com"
@@ -197,8 +205,23 @@ async def test_service_jwt_multi_algorithm_config_uses_only_the_verified_header_
     assert isinstance(outcome, Authenticated)
 
 
-async def test_service_jwt_reuses_a_cached_verifier_with_the_shared_worker_limiter(
+@pytest.mark.parametrize(
+    ("case", "expected_type", "expected_parses"),
+    [
+        ("valid", Authenticated, 1),
+        ("expired", InvalidCredentials, 1),
+        ("wrong-alg", InvalidCredentials, 1),
+        ("unknown-kid", InvalidCredentials, 1),
+        ("unavailable", VerificationUnavailable, 1),
+        ("worker-error", VerificationUnavailable, 1),
+    ],
+)
+async def test_service_jwt_verifies_in_one_parse_with_shared_worker_limiter(
     service_key_material: tuple[bytes, VerificationKey],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_type: type[object],
+    expected_parses: int,
 ) -> None:
     private, key = service_key_material
     jwks = _JWKS(key)
@@ -211,17 +234,152 @@ async def test_service_jwt_reuses_a_cached_verifier_with_the_shared_worker_limit
         worker_limits=WorkerLimits(crypto_tokens=1),
     )
     _, mechanism = config.build(clock=lambda: _NOW)
-    verifier = cast("Any", mechanism.authenticator).config.slots[0].verifier
+    parse_calls = 0
+    limiters: list[object] = []
+    real_parse = jwks_verification.parse_unverified_jwt_route
+    real_run = jwks_verification.run_worker_operation
+
+    def counting_parse(token: str, *, maximum_token_bytes: int = 16_384) -> object:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(token, maximum_token_bytes=maximum_token_bytes)
+
+    async def recording_run(operation: Callable[[], object], **kwargs: object) -> object:
+        limiters.append(kwargs["limiter"])
+        if case == "worker-error":
+            raise RuntimeError
+        return await real_run(operation, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(jwks_verification, "parse_unverified_jwt_route", counting_parse)
+    monkeypatch.setattr(jwks_verification, "run_worker_operation", recording_run)
     token = _service_token(private)
+    if case == "expired":
+        token = _service_token(private, exp=int((_NOW - timedelta(minutes=1)).timestamp()))
+    elif case == "wrong-alg":
+        token = jwt.encode(
+            _service_claims(), b"h" * 32, algorithm="HS256", headers={"kid": "service-key", "typ": "at+jwt"}
+        )
+    elif case == "unknown-kid":
+        jwks.outcome = InvalidCredentials()
+    elif case == "unavailable":
+        jwks.outcome = VerificationUnavailable()
 
-    first = await mechanism.authenticator.authenticate(token, type("Connection", (), {"scope": {"headers": []}})())
-    cached = verifier._verifiers[("service-key", "ES256")]  # noqa: SLF001 - assert the internal cache contract
-    second = await mechanism.authenticator.authenticate(token, type("Connection", (), {"scope": {"headers": []}})())
+    outcome = await mechanism.authenticator.authenticate(token, type("Connection", (), {"scope": {"headers": []}})())
 
-    assert isinstance(first, Authenticated)
-    assert isinstance(second, Authenticated)
-    assert verifier._verifiers[("service-key", "ES256")] is cached  # noqa: SLF001 - assert cache reuse
-    assert cached.limiter is config.worker_limits.crypto_limiter
+    assert isinstance(outcome, expected_type)
+    assert parse_calls == expected_parses
+    if case in {"valid", "worker-error"}:
+        assert limiters == [config.worker_limits.crypto_limiter]
+    else:
+        assert limiters == []
+
+
+def test_jwks_verifiers_drop_dynamic_verifier_cache(service_key_material: tuple[bytes, VerificationKey]) -> None:
+    for cls in (
+        jwks_verification.JWKSJWTVerifier,
+        service_module._ServiceJWTVerifier,  # noqa: SLF001
+        iap_module._GoogleIAPAuthenticator,  # noqa: SLF001
+    ):
+        assert "_verifiers" not in {item.name for item in fields(cls)}
+    for module in (jwks_verification, service_module, iap_module):
+        assert "DynamicVerifierCache" not in vars(module)
+        assert "PyJWTVerifier" not in vars(module)
+    assert "verify_jwks_jws" not in jwks_verification.__all__
+    assert "verify_jwks_jwt" not in jwks_verification.__all__
+    assert isinstance(service_key_material[1], VerificationKey)
+
+
+def _jws_fixture_token(private: bytes, case: str) -> str:
+    if case == "malformed":
+        return "not-a-jwt"
+    if case == "none-alg":
+        return "eyJhbGciOiJub25lIiwia2lkIjoic2VydmljZS1rZXkifQ.eyJzdWIiOiJzMSJ9.c2ln"
+    payload = {"sub": "s1", "events": "{}"}
+    if case in {"valid-missing-typ", "missing-typ-rejected"}:
+        header_b64 = base64.urlsafe_b64encode(
+            json.dumps({"alg": "ES256", "kid": "service-key"}, separators=(",", ":")).encode()
+        ).rstrip(b"=")
+        payload_b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).rstrip(b"=")
+        signing_input = header_b64 + b"." + payload_b64
+        loaded = cast("ec.EllipticCurvePrivateKey", serialization.load_pem_private_key(private, password=None))
+        r_val, s_val = decode_dss_signature(loaded.sign(signing_input, ec.ECDSA(hashes.SHA256())))
+        sig_b64 = base64.urlsafe_b64encode(r_val.to_bytes(32, "big") + s_val.to_bytes(32, "big")).rstrip(b"=")
+        return (signing_input + b"." + sig_b64).decode("ascii")
+    headers: dict[str, object] = {"kid": "service-key", "typ": "JWT"}
+    if case == "wrong-typ":
+        headers["typ"] = "other"
+    elif case == "forbidden-header":
+        headers["jwk"] = {"kty": "EC"}
+    elif case == "missing-kid":
+        headers.pop("kid")
+    signing_key: bytes = private
+    algorithm = "ES256"
+    if case == "wrong-alg":
+        signing_key = b"h" * 32
+        algorithm = "HS256"
+    elif case == "bad-signature":
+        signing_key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    return jwt.encode(payload, signing_key, algorithm=algorithm, headers=headers)
+
+
+@pytest.mark.parametrize(
+    ("case", "allow_missing_token_type", "expected_outcome"),
+    [
+        ("valid-typed", False, "payload"),
+        ("valid-missing-typ", True, "payload"),
+        ("missing-typ-rejected", False, InvalidCredentials),
+        ("wrong-typ", True, InvalidCredentials),
+        ("wrong-alg", True, InvalidCredentials),
+        ("none-alg", True, InvalidCredentials),
+        ("malformed", True, InvalidCredentials),
+        ("forbidden-header", True, InvalidCredentials),
+        ("missing-kid", True, InvalidCredentials),
+        ("naive-now", True, InvalidCredentials),
+        ("bad-provider", True, VerificationUnavailable),
+        ("bad-signature", True, InvalidCredentials),
+        ("worker-error", True, VerificationUnavailable),
+    ],
+)
+async def test_verify_jwks_jws_validates_headers_keys_and_signatures(
+    service_key_material: tuple[bytes, VerificationKey],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    allow_missing_token_type: bool,  # noqa: FBT001
+    expected_outcome: object,
+) -> None:
+    private, key = service_key_material
+    jwks = _JWKS(key)
+    now = datetime(2026, 7, 28, 20) if case == "naive-now" else _NOW  # noqa: DTZ001
+    if case == "bad-provider":
+        jwks.outcome = object()
+    token = _jws_fixture_token(private, case)
+    if case == "worker-error":
+
+        async def boom(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError
+
+        monkeypatch.setattr(jwks_verification, "run_worker_operation", boom)
+
+    result = await jwks_verification.verify_jwks_jws(
+        token,
+        issuer=_ISSUER,
+        jwks=jwks,
+        jwks_uri=_JWKS_URI,
+        algorithms=frozenset({"ES256"}),
+        token_types=frozenset({"jwt"}),
+        allow_missing_token_type=allow_missing_token_type,
+        worker_limits=WorkerLimits(crypto_tokens=1),
+        now=now,
+    )
+
+    if expected_outcome == "payload":
+        assert isinstance(result, tuple)
+        assert result[0] == "ES256"
+        assert result[1] == {"sub": "s1", "events": "{}"}
+    else:
+        assert isinstance(result, cast("type[object]", expected_outcome))
 
 
 @pytest.mark.parametrize("state", ["malformed", "wrong-algorithm", "missing-kid", "bad-provider", "bad-signature"])
@@ -232,7 +390,7 @@ async def test_service_jwt_rejects_malformed_routing_and_provider_boundaries(
     _, mechanism, jwks = _service_runtime(key)
     token = _service_token(private)
     if state == "malformed":
-        token = "not-a-jwt"  # noqa: S105 - intentionally malformed credential fixture
+        token = "not-a-jwt"  # noqa: S105
     elif state == "wrong-algorithm":
         token = jwt.encode(
             _service_claims(), b"h" * 32, algorithm="HS256", headers={"kid": "service-key", "typ": "at+jwt"}
@@ -318,6 +476,9 @@ async def test_service_jwt_rejects_invalid_custom_claim_shapes(
         {"actor_id_claim": ""},
         {"jwks": object()},
         {"worker_limits": object()},
+        {"name": ""},
+        {"name": " bad-name"},
+        {"name": 123},
     ],
 )
 def test_service_token_config_rejects_invalid_boundaries(
@@ -336,6 +497,60 @@ def test_service_token_config_rejects_invalid_boundaries(
         ServiceTokenConfig(**values)  # type: ignore[arg-type]
 
 
+async def test_service_token_config_supports_custom_names_and_side_by_side_composition(
+    service_key_material: tuple[bytes, VerificationKey],
+) -> None:
+    private, key = service_key_material
+    jwks = _JWKS(key)
+    billing = ServiceTokenConfig(
+        name="billing-svc",
+        issuer=_ISSUER,
+        audiences=frozenset({"billing-api"}),
+        allowed_algorithms=frozenset({"ES256"}),
+        jwks=jwks,
+        jwks_uri=_JWKS_URI,
+    )
+    reporting = ServiceTokenConfig(
+        name="reporting-svc",
+        issuer=_ISSUER,
+        audiences=frozenset({"reporting-api"}),
+        allowed_algorithms=frozenset({"ES256"}),
+        jwks=jwks,
+        jwks_uri=_JWKS_URI,
+    )
+
+    billing_slot, billing_resolver = billing.build_slot_and_resolver()
+    reporting_slot, _ = reporting.build_slot_and_resolver()
+    assert billing_slot.name == "billing-svc"
+    assert reporting_slot.name == "reporting-svc"
+    assert callable(billing_resolver.resolve)
+
+    _, built_mechanism = billing.build(clock=lambda: _NOW)
+    assert built_mechanism.scheme_name == "billing-svc"
+
+    _, composite = compose_bearer_sources((billing, reporting), clock=lambda: _NOW)
+    billing_token = _service_token(private, aud="billing-api", sub="billing-worker")
+    reporting_token = _service_token(private, aud="reporting-api", sub="reporting-worker")
+
+    billing_outcome = await composite.authenticator.authenticate(
+        billing_token, type("Connection", (), {"scope": {"headers": []}})()
+    )
+    reporting_outcome = await composite.authenticator.authenticate(
+        reporting_token, type("Connection", (), {"scope": {"headers": []}})()
+    )
+
+    assert isinstance(billing_outcome, Authenticated)
+    assert billing_outcome.claims.bearer_slot == "billing-svc"
+    assert await composite.resolver.resolve(billing_outcome.claims) == Principal(
+        id="billing-worker", display_name="report-worker", user=None
+    )
+    assert isinstance(reporting_outcome, Authenticated)
+    assert reporting_outcome.claims.bearer_slot == "reporting-svc"
+    assert await composite.resolver.resolve(reporting_outcome.claims) == Principal(
+        id="reporting-worker", display_name="report-worker", user=None
+    )
+
+
 def _verified(raw: dict[str, object]) -> JWTClaims:
     return JWTClaims(
         issuer="https://id.example.com",
@@ -344,7 +559,7 @@ def _verified(raw: dict[str, object]) -> JWTClaims:
         expires_at=_NOW + timedelta(minutes=5),
         issued_at=_NOW,
         not_before=None,
-        token_id="token-1",  # noqa: S106 - non-secret JWT identifier fixture
+        token_id="token-1",  # noqa: S106
         client_id="client-1",
         scopes=frozenset(),
         raw=raw,  # type: ignore[arg-type]
