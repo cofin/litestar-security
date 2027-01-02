@@ -27,32 +27,16 @@ from litestar.testing import create_test_client
 from litestar_security import SecurityConfig, SecurityPlugin, required
 from litestar_security.authentication import AuthenticationMechanism
 from litestar_security.context import Principal, SecurityContext
-from litestar_security.providers.jwks import (
-    CachedJWKSProvider,
-    InMemoryJWKSCache,
-    JWKSFetchOutcome,
-    JWKSFetchTarget,
-    JWKSSource,
-)
+from litestar_security.providers.jwks import CachedJWKSProvider, InMemoryJWKSCache, JWKSSource
 from litestar_security.providers.oauth import ProtectedResourceConfig
 from litestar_security.providers.oidc import ServiceTokenConfig
+from tests.fixtures.collaborators import RecordingJWKSFetcher, build_jwks_response
 
 ISSUER = "https://issuer.example.com"
 JWKS_URI = "https://issuer.example.com/jwks.json"
 RESOURCE = "https://api.example.com"
 AUDIENCE = "team-api"
 KEY_ID = "workload-key"
-
-
-class _CountingFetcher:
-    def __init__(self, document: bytes) -> None:
-        self.document = document
-        self.calls = 0
-
-    async def fetch(self, request: JWKSFetchTarget) -> JWKSFetchOutcome:
-        del request
-        self.calls += 1
-        return JWKSFetchOutcome(status_code=200, headers={"cache-control": "max-age=600"}, body=self.document)
 
 
 class _CompanionPlugin(InitPlugin):
@@ -97,10 +81,12 @@ def workload_key() -> tuple[bytes, bytes]:
     )
 
 
-def _jwks_document(public_pem: bytes) -> bytes:
-    public_jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(serialization.load_pem_public_key(public_pem)))
+def _public_jwk(public_pem: bytes) -> dict[str, object]:
+    public_jwk: dict[str, object] = json.loads(
+        jwt.algorithms.ECAlgorithm.to_jwk(serialization.load_pem_public_key(public_pem))
+    )
     public_jwk.update({"kid": KEY_ID, "alg": "ES256", "use": "sig"})
-    return json.dumps({"keys": [public_jwk]}).encode()
+    return public_jwk
 
 
 def _workload_token(private_pem: bytes) -> str:
@@ -143,7 +129,9 @@ def _delegating_config(provider: CachedJWKSProvider) -> SecurityConfig[object]:
 def test_a_second_plugin_delegates_bearer_validation(workload_key: tuple[bytes, bytes]) -> None:
     """Verify a companion plugin shares one JWKS key set, fetched once across verifying requests."""
     private_pem, public_pem = workload_key
-    fetcher = _CountingFetcher(_jwks_document(public_pem))
+    fetcher = RecordingJWKSFetcher(
+        responses=[build_jwks_response(_public_jwk(public_pem), headers={"cache-control": "max-age=600"})]
+    )
     provider = CachedJWKSProvider(
         (JWKSSource(issuer=ISSUER, jwks_uri=JWKS_URI, algorithms=frozenset({"ES256"})),),
         fetcher,
@@ -169,15 +157,13 @@ def test_a_second_plugin_delegates_bearer_validation(workload_key: tuple[bytes, 
         "scopes": ["reports:read", "reports:write"],
     }
     assert repeated.status_code == HTTP_200_OK
-    assert fetcher.calls == 1
+    assert len(fetcher.requests) == 1
     assert manifest.json()["authorization_servers"] == [ISSUER]
 
 
-def test_the_configured_provider_is_reachable_from_the_built_application(workload_key: tuple[bytes, bytes]) -> None:
-    _private_pem, public_pem = workload_key
+def test_the_configured_provider_is_reachable_from_the_built_application() -> None:
     provider = CachedJWKSProvider(
-        (JWKSSource(issuer=ISSUER, jwks_uri=JWKS_URI, algorithms=frozenset({"ES256"})),),
-        _CountingFetcher(_jwks_document(public_pem)),
+        (JWKSSource(issuer=ISSUER, jwks_uri=JWKS_URI, algorithms=frozenset({"ES256"})),), RecordingJWKSFetcher()
     )
     config = _delegating_config(provider)
 
@@ -188,11 +174,9 @@ def test_the_configured_provider_is_reachable_from_the_built_application(workloa
     assert found.config.jwks_providers == (provider,)
 
 
-def test_a_conflicting_security_scheme_is_rejected_at_startup(workload_key: tuple[bytes, bytes]) -> None:
-    _private_pem, public_pem = workload_key
+def test_a_conflicting_security_scheme_is_rejected_at_startup() -> None:
     provider = CachedJWKSProvider(
-        (JWKSSource(issuer=ISSUER, jwks_uri=JWKS_URI, algorithms=frozenset({"ES256"})),),
-        _CountingFetcher(_jwks_document(public_pem)),
+        (JWKSSource(issuer=ISSUER, jwks_uri=JWKS_URI, algorithms=frozenset({"ES256"})),), RecordingJWKSFetcher()
     )
     slot, mechanism = ServiceTokenConfig(
         issuer=ISSUER,

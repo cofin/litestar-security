@@ -1,37 +1,43 @@
 """Build and verify the isolated downstream-consumer fixture.
 
-``FORBIDDEN_DEPENDENCIES`` mirrors the 13 adapter roots listed under
+``FORBIDDEN_DEPENDENCIES`` is derived from the adapter roots listed under
 ``[tool.ruff.lint.flake8-tidy-imports.banned-api]`` in ``pyproject.toml`` in
 distribution spelling so they never enter the built wheel's ``Requires-Dist``.
 """
 
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 ROOT = Path(__file__).parents[1]
 FIXTURE = ROOT / "src" / "tests" / "fixtures" / "downstream_consumer"
-FORBIDDEN_DEPENDENCIES = (
-    "advanced-alchemy",
-    "aioboto3",
-    "aiomysql",
-    "aiosqlite",
-    "asyncpg",
-    "boto3",
-    "google-cloud",
-    "litestar-mcp",
-    "motor",
-    "pymongo",
-    "redis",
-    "sqlalchemy",
-    "sqlspec",
-)
+
+
+def _load_forbidden_dependencies() -> tuple[str, ...]:
+    """Derive forbidden adapter distribution prefixes from ``pyproject.toml``."""
+    with (ROOT / "pyproject.toml").open("rb") as handle:
+        data = tomllib.load(handle)
+    banned_api = data["tool"]["ruff"]["lint"]["flake8-tidy-imports"]["banned-api"]
+    return tuple(
+        sorted(
+            key.replace(".", "-").replace("_", "-").lower() for key in banned_api if key != "litestar_security.testing"
+        )
+    )
+
+
+FORBIDDEN_DEPENDENCIES = _load_forbidden_dependencies()
 
 
 def run(*command: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
     """Run one checked downstream verification command."""
-    subprocess.run(command, cwd=cwd, env=env, check=True)  # noqa: S603 - fixed repository-owned command arguments
+    subprocess.run(command, cwd=cwd, env=env, check=True)  # noqa: S603
 
 
 def main() -> None:
@@ -50,10 +56,10 @@ def main() -> None:
             "install",
             "--python",
             str(python),
-            f"{wheel}[argon2,mfa,oauth,passkeys]",
+            f"{wheel}[argon2,httpx,mfa,passkeys]",
             "pytest",
             "mypy",
-            "pyright",
+            "zuban",
         )
         run("uv", "pip", "install", "--python", str(python), "--no-deps", str(FIXTURE))
         clean_environment = dict(os.environ)
@@ -61,7 +67,8 @@ def main() -> None:
         clean_environment["VIRTUAL_ENV"] = str(environment)
         run(str(python), "-m", "pytest", cwd=FIXTURE, env=clean_environment)
         run(str(python), "-m", "mypy", cwd=FIXTURE, env=clean_environment)
-        run(str(python), "-m", "pyright", "--pythonpath", str(python), cwd=FIXTURE, env=clean_environment)
+        zuban = environment / ("Scripts/zuban.exe" if os.name == "nt" else "bin/zuban")
+        run(str(zuban), "check", "--python-executable", str(python), cwd=FIXTURE, env=clean_environment)
         metadata_check = (
             "from importlib.metadata import distributions, metadata;"
             "d=[x.metadata['Name'] for x in distributions() "

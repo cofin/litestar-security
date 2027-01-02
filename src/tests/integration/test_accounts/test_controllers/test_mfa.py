@@ -4,21 +4,27 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from secrets import token_hex
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, get_type_hints
 
-import httpx2
+import httpx
 import pytest
-from litestar import Litestar, Request, post
+from litestar import Litestar, Request, Response, post
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
+from litestar.exceptions import ImproperlyConfiguredException
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.middleware.session.server_side import ServerSideSessionConfig
+from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.spec import SecurityScheme
 from litestar.params import JSONBody
+from litestar.plugins.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from litestar.stores.memory import MemoryStore
 from litestar.testing import TestClient
 
-from litestar_security import MFAConfig, SecurityConfig, SecurityPlugin, accounts
+from litestar_security import SecurityConfig, SecurityPlugin, accounts
+from litestar_security.accounts import controllers as account_controllers
+from litestar_security.accounts.controllers import _local as local_controllers
+from litestar_security.accounts.controllers import _mfa as mfa_controllers
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -30,12 +36,14 @@ from litestar_security.authentication import (
     public,
 )
 from litestar_security.context import AuthenticationEvidence, Principal
-from litestar_security.testing import InMemoryLocalAccountStore, InMemoryMFAStore, InMemoryStepUpStore
+from litestar_security.testing import InMemorySecurityBackend
 from tests.fixtures.accounts import AsyncOutcome
 from tests.fixtures.auth_stubs import generate_csrf_token, iter_router_handlers
 
 _ISSUED_AT = datetime(2026, 7, 27, tzinfo=timezone.utc)
 _EXPIRES_AT = datetime(2026, 7, 27, 0, 5, tzinfo=timezone.utc)
+_TEST_ACCESS_TOKEN = "e30.e30.YQ"  # noqa: S105
+_TEST_REFRESH_TOKEN = "rt_aWlpaWlpaWlpaWlpaWlpaQ.c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M"  # noqa: S105
 
 
 def test_route_builder_requires_and_selects_enabled_features() -> None:
@@ -317,59 +325,73 @@ def test_empty_transport_binding_rejected_by_step_up_service_returns_unauthorize
 
 
 async def test_step_up_grant_survives_cookie_backend_reencryption_for_native_sessions() -> None:
-    """Verify native session step-up grants match across CookieBackendConfig nonce rotations."""
+    """Verify native session step-up grants match across CookieBackendConfig nonce rotations.
 
-    async def observe(*_args: object, **_kwargs: object) -> None:
-        return None
-
+    Mounts build_mfa_routes directly onto InMemorySecurityBackend stores pending MFAConfig migration.
+    """
     now = datetime.now(timezone.utc)
-    account_store = InMemoryLocalAccountStore(
-        observe, clock=lambda: now, identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+    backend = InMemorySecurityBackend(clock=lambda: now)
     hasher = accounts.Argon2PasswordHasher()
     password_hash = await hasher.hash("correct-horse-battery-staple")
-    registration = await account_store.register(
+    registration = await backend.accounts.create_account(
         accounts.RegistrationCommand(normalized_identifier="alice@example.com", display_name="Alice"),
-        password_hash,
-        invitation_digest=None,
-        verification=None,
+        verified=True,
         now=now,
         event=accounts.SecurityEvent(
             event_id="evt-register", occurred_at=now, operation="local.registration", outcome="created"
         ),
     )
     assert registration.account is not None
+    await backend.credentials.create(
+        accounts.CredentialState(
+            credential_id="password",
+            account_id=registration.account.account_id,
+            kind="password",
+            data={"password_hash": password_hash},
+            created_at=now,
+        ),
+        event=accounts.SecurityEvent(
+            event_id="evt-password",
+            occurred_at=now,
+            operation="local.registration",
+            outcome="created",
+            account_id=registration.account.account_id,
+        ),
+    )
     local_auth = accounts.LocalAuth.session(
-        accounts=cast("Any", account_store),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        store=backend.store,
         secrets=accounts.LocalAuthSecrets.session(purpose_token_pepper=b"p" * 32),
         binding=accounts.SessionBindingConfig(pepper=b"b" * 32, max_age=600),
         password_hasher=hasher,
         rate_limiter=accounts.UnlimitedRateLimiter(),
     )
-    mfa_config = MFAConfig(
-        store=InMemoryMFAStore(),
+    mfa_service = accounts.MFAService(
+        credentials=backend.credentials,
+        store=backend.store,
         secret_protector=accounts.AESGCMSecretProtector(active_key=accounts.SecretProtectorKey("v1", b"s" * 32)),
         recovery_peppers=(accounts.RecoveryCodePepper("v1", b"r" * 32),),
-        login_methods=cast("Any", account_store),
-        step_up_store=InMemoryStepUpStore(),
+    )
+    step_up_service = accounts.StepUpService(backend.store)
+    mfa_router = accounts.build_mfa_routes(
+        step_up=step_up_service, epochs=backend.accounts, mfa=mfa_service, local_auth=local_auth.local_auth_service
     )
     csrf_key = token_hex()
     app = Litestar(
+        route_handlers=[mfa_router],
         csrf_config=CSRFConfig(secret=csrf_key),
         middleware=[CookieBackendConfig(secret=bytes(range(16)), secure=True, httponly=True).middleware],
         openapi_config=None,
-        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=mfa_config))],
+        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
     )
     credentials = {"identifier": "alice@example.com", "password": "correct-horse-battery-staple"}
 
     async with (
         app.lifespan(),
-        httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), base_url="https://testserver.local"
-        ) as first_client,
-        httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), base_url="https://testserver.local"
-        ) as second_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver.local") as first_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver.local") as second_client,
     ):
         first_csrf = _seed_csrf(first_client, csrf_key)
         second_csrf = _seed_csrf(second_client, csrf_key)
@@ -414,7 +436,8 @@ async def test_step_up_grant_survives_cookie_backend_reencryption_for_native_ses
 @pytest.mark.parametrize("backend_kind", ["cookie", "server_side"])
 async def test_step_up_grant_survives_custom_litestar_sessions(backend_kind: str) -> None:
     """Verify non-NativeSessionAuth Litestar sessions bind to stable decrypted state or server session IDs."""
-    step_up_service = accounts.StepUpService(InMemoryStepUpStore(), clock=lambda: _ISSUED_AT)
+    backend = InMemorySecurityBackend(clock=lambda: _ISSUED_AT)
+    step_up_service = accounts.StepUpService(backend.store, clock=lambda: _ISSUED_AT)
     epochs = SimpleNamespace(current_epoch=AsyncOutcome(1, 1, 1, 1, 1, 1))
     harness = _MFAHarness(enable_passkeys=False)
 
@@ -463,11 +486,9 @@ async def test_step_up_grant_survives_custom_litestar_sessions(backend_kind: str
 
     async with (
         app.lifespan(),
-        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver.local") as first_client,
-        httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), base_url="http://testserver.local"
-        ) as second_client,
-        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver.local") as empty_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver.local") as first_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver.local") as second_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver.local") as empty_client,
     ):
         assert (
             await first_client.post("/seed-session", json={"user_id": "account-1", "token": "tok-1"})
@@ -651,7 +672,7 @@ def test_mfa_totp_and_recovery_endpoints_project_typed_outcomes_and_errors() -> 
         (
             accounts.RevokeLoginMethodOutcome(accounts.RevokeLoginMethodStatus.NOT_FOUND),
             400,
-            {"detail": "The request is invalid."},
+            {"status_code": 400, "detail": "The request is invalid."},
         ),
         (VerificationUnavailable(), 503, {"status_code": 503, "detail": "Authentication service is unavailable."}),
     ],
@@ -745,7 +766,7 @@ def test_passkey_ceremony_inventory_and_removal_validation_over_http() -> None:
     assert "public_key" not in listed.text
     assert listed_503.status_code == 503
     assert (totp_remove_denied.status_code, bad_b64.status_code, pk_remove_denied.status_code) == (401, 400, 401)
-    assert bad_b64.json() == {"detail": "The request is invalid."}
+    assert bad_b64.json() == {"status_code": 400, "detail": "The request is invalid."}
 
 
 @pytest.mark.parametrize(
@@ -758,12 +779,7 @@ def test_passkey_single_transport_authentication_verify_enforces_csrf_and_transp
     harness = _MFAHarness()
     app, csrf_key = _mfa_http_app(harness, session_capable=session_capable, token_capable=token_capable)
     requested_transport = "session" if session_capable else "tokens"
-    payload = {
-        "account_id": "account-1",
-        "response": "{}",
-        "binding": "ceremony-binding",
-        "transport": requested_transport,
-    }
+    payload = {"account_id": "account-1", "response": "{}", "binding": "ceremony-binding"}
 
     with TestClient(app) as client:
         without_csrf = client.post("/auth/passkeys/authentication/verify", json=payload)
@@ -775,16 +791,271 @@ def test_passkey_single_transport_authentication_verify_enforces_csrf_and_transp
             verified = without_csrf
 
     assert verified.status_code == 200
-    assert verified.json() == {"account_id": "account-1", "display_name": None}
+    expected_body = (
+        {"account_id": "account-1", "display_name": None}
+        if session_capable
+        else {
+            "access_token": _TEST_ACCESS_TOKEN,
+            "refresh_token": _TEST_REFRESH_TOKEN,
+            "expires_in": 900,
+            "token_type": "Bearer",
+        }
+    )
+    assert verified.json() == expected_body
     assert harness.transports == [requested_transport]
+
+
+@pytest.mark.parametrize(
+    ("session_capable", "token_capable", "override_transport"),
+    [(True, False, "tokens"), (False, True, "session")],
+    ids=["session-pinned-ignores-tokens", "tokens-pinned-ignores-session"],
+)
+def test_passkey_single_transport_verify_rejects_client_transport_override(
+    override_transport: str, *, session_capable: bool, token_capable: bool
+) -> None:
+    """Verify single-transport routes reject unknown client transport fields and preserve CSRF checks."""
+    harness = _MFAHarness()
+    app, csrf_key = _mfa_http_app(harness, session_capable=session_capable, token_capable=token_capable)
+    payload = {
+        "account_id": "account-1",
+        "response": "{}",
+        "binding": "ceremony-binding",
+        "transport": override_transport,
+    }
+
+    with TestClient(app) as client:
+        without_csrf = client.post("/auth/passkeys/authentication/verify", json=payload)
+        if session_capable:
+            assert without_csrf.status_code == 403
+            csrf_headers = _seed_csrf(client, csrf_key)
+            verified = client.post("/auth/passkeys/authentication/verify", headers=csrf_headers, json=payload)
+        else:
+            verified = without_csrf
+
+    assert verified.status_code == 400
+    assert harness.transports == []
+
+
+@pytest.mark.parametrize(
+    ("session_capable", "token_capable", "mismatched_outcome"),
+    [
+        (
+            True,
+            False,
+            accounts.TokenPair(access_token=_TEST_ACCESS_TOKEN, refresh_token=_TEST_REFRESH_TOKEN, expires_in=900),
+        ),
+        (False, True, accounts.LocalAccount(account_id="account-1")),
+    ],
+    ids=["session-route-rejects-token-pair", "tokens-route-rejects-local-account"],
+)
+def test_passkey_verify_fails_closed_on_mismatched_transport_result(
+    mismatched_outcome: object, *, session_capable: bool, token_capable: bool
+) -> None:
+    """Verify mismatched transport results fail closed with HTTP 503."""
+    harness = _MFAHarness()
+    harness.verified_login_outcomes = AsyncOutcome(mismatched_outcome)
+    app, csrf_key = _mfa_http_app(harness, session_capable=session_capable, token_capable=token_capable)
+
+    with TestClient(app) as client:
+        headers = _seed_csrf(client, csrf_key) if session_capable else {}
+        response = client.post(
+            "/auth/passkeys/authentication/verify",
+            headers=headers,
+            json={"account_id": "account-1", "response": "{}", "binding": "ceremony-binding"},
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {"status_code": 503, "detail": "Authentication service is unavailable."}
+
+
+def test_passkey_controller_return_annotations_and_openapi_schemas_are_concrete() -> None:
+    """Verify passkey controller methods expose concrete Response[...] annotations and OpenAPI schemas."""
+    options_fn = mfa_controllers._PasskeyController._options_response  # noqa: SLF001
+    assert get_type_hints(options_fn)["return"] == Response[accounts.PasskeyOptions]
+    assert (
+        get_type_hints(mfa_controllers._PASSKEY_SESSION_AUTH_CONTROLLER.authentication_verify.fn)[  # noqa: SLF001
+            "return"
+        ]
+        == Response[accounts.LocalAccount]
+    )
+    assert (
+        get_type_hints(mfa_controllers._PASSKEY_HYBRID_SESSION_CONTROLLER.authentication_verify.fn)[  # noqa: SLF001
+            "return"
+        ]
+        == Response[accounts.LocalAccount]
+    )
+    assert (
+        get_type_hints(mfa_controllers._PASSKEY_TOKEN_AUTH_CONTROLLER.authentication_verify.fn)[  # noqa: SLF001
+            "return"
+        ]
+        == Response[accounts.TokenPair]
+    )
+    assert (
+        get_type_hints(mfa_controllers._PASSKEY_HYBRID_TOKEN_CONTROLLER.authentication_verify.fn)[  # noqa: SLF001
+            "return"
+        ]
+        == Response[accounts.TokenPair]
+    )
+
+    harness = _MFAHarness()
+    session_app, _ = _mfa_http_app(harness, session_capable=True, openapi=True)
+    token_app, _ = _mfa_http_app(harness, token_capable=True, openapi=True)
+    session_ref = (
+        session_app.openapi_schema
+        .paths["/auth/passkeys/authentication/verify"]
+        .post.responses["200"]
+        .content["application/json"]
+        .schema.ref
+    )
+    token_ref = (
+        token_app.openapi_schema
+        .paths["/auth/passkeys/authentication/verify"]
+        .post.responses["200"]
+        .content["application/json"]
+        .schema.ref
+    )
+    assert session_ref is not None
+    assert "LocalAccount" in session_ref
+    assert token_ref is not None
+    assert "TokenPair" in token_ref
+
+
+@pytest.mark.parametrize(
+    "bad_credential_id",
+    ["abc=", "not+valid/", "a", "%C3%A9"],
+    ids=["padded", "standard-base64-chars", "non-canonical-length", "non-ascii"],
+)
+def test_passkey_removal_rejects_non_canonical_base64url_with_problem_details(bad_credential_id: str) -> None:
+    """Verify strict base64url decode and NOT_FOUND raise HTTP 400 aligned with ProblemDetailsPlugin."""
+    harness = _MFAHarness()
+    app, _ = _mfa_http_app(harness, problem_details=True)
+    headers = {"x-auth": "valid", "authorization": "Bearer transport"}
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/auth/passkeys/{bad_credential_id}/remove", headers=headers, json={"step_up_grant": "grant"}
+        )
+
+    assert response.status_code == 400
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json() == {"status": 400, "title": "The request is invalid.", "detail": "Bad Request"}
+
+
+def test_passkey_removal_not_found_and_final_method_match_problem_details_contract() -> None:
+    """Verify NOT_FOUND raises 400 problem details while FINAL_METHOD preserves 409 OperationMessage."""
+    harness = _MFAHarness()
+    harness.passkey_remove_outcomes = AsyncOutcome(
+        accounts.RevokeLoginMethodOutcome(accounts.RevokeLoginMethodStatus.NOT_FOUND),
+        accounts.RevokeLoginMethodOutcome(accounts.RevokeLoginMethodStatus.FINAL_METHOD),
+    )
+    app, _ = _mfa_http_app(harness, problem_details=True)
+    headers = {"x-auth": "valid", "authorization": "Bearer transport"}
+
+    with TestClient(app) as client:
+        not_found = client.post(
+            "/auth/passkeys/Y3JlZGVudGlhbA/remove", headers=headers, json={"step_up_grant": "grant"}
+        )
+        final_method = client.post(
+            "/auth/passkeys/Y3JlZGVudGlhbA/remove", headers=headers, json={"step_up_grant": "grant"}
+        )
+
+    assert not_found.status_code == 400
+    assert not_found.headers["content-type"].startswith("application/problem+json")
+    assert not_found.json() == {"status": 400, "title": "The request is invalid.", "detail": "Bad Request"}
+    assert final_method.status_code == 409
+    assert final_method.json() == {"detail": "At least one viable login method is required."}
+
+
+def test_custom_step_up_factor_and_purposes_enforce_allowlist_and_rate_limit() -> None:
+    """Verify custom async StepUpFactor callbacks execute for configured purposes and reject others."""
+    seen: list[tuple[str, str, str]] = []
+
+    async def hardware_key_factor(
+        account_id: str, credential: str, request: Request[Any, Any, Any]
+    ) -> AuthenticationEvidence | InvalidCredentials | VerificationUnavailable:
+        seen.append((account_id, credential, request.url.path))
+        if credential != "proof":
+            return InvalidCredentials()
+        return AuthenticationEvidence(
+            mechanism="hardware-key",
+            slot="mfa",
+            authenticated_at=_ISSUED_AT,
+            expires_at=_EXPIRES_AT,
+            methods=frozenset({"hardware-key"}),
+            amr=("hwk",),
+        )
+
+    harness = _MFAHarness()
+    rate_limits = _RecordingRateLimits(outcome=None)
+    app, _ = _mfa_http_app(
+        harness,
+        rate_limits=rate_limits,
+        step_up_factors={"hardware-key": hardware_key_factor},
+        step_up_purposes={"billing-transfer": frozenset({"hardware-key"})},
+    )
+    headers = {"x-auth": "valid", "authorization": "Bearer transport"}
+
+    with TestClient(app) as client:
+        issued = client.post(
+            "/auth/step-up/billing-transfer", headers=headers, json={"method": "hardware-key", "credential": "proof"}
+        )
+        disallowed_factor = client.post(
+            "/auth/step-up/billing-transfer", headers=headers, json={"method": "password", "credential": "pw"}
+        )
+        unknown_purpose = client.post(
+            "/auth/step-up/other-transfer", headers=headers, json={"method": "hardware-key", "credential": "proof"}
+        )
+        bad_proof = client.post(
+            "/auth/step-up/billing-transfer", headers=headers, json={"method": "hardware-key", "credential": "wrong"}
+        )
+
+    assert issued.status_code == 200
+    assert issued.json()["purpose"] == "billing-transfer"
+    assert issued.json()["grant"] == "step-up-grant"
+    assert disallowed_factor.status_code == 401
+    assert unknown_purpose.status_code == 401
+    assert bad_proof.status_code == 401
+    assert seen == [
+        ("account-1", "proof", "/auth/step-up/billing-transfer"),
+        ("account-1", "wrong", "/auth/step-up/billing-transfer"),
+    ]
+    assert rate_limits.calls == [
+        ("step_up.hardware-key", None, "account-1"),
+        ("step_up.hardware-key", None, "account-1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "step_up_factors",
+    [{"   ": AsyncOutcome()}, {"hardware-key": lambda *_args: None}],
+    ids=["blank-factor-name", "sync-factor-callback"],
+)
+def test_build_mfa_routes_rejects_invalid_custom_step_up_factors(step_up_factors: dict[str, Any]) -> None:
+    """Verify custom step-up factor registration rejects blank names and synchronous callables."""
+    harness = _MFAHarness()
+    with pytest.raises(ImproperlyConfiguredException):
+        accounts.build_mfa_routes(
+            step_up=cast("Any", harness.step_up),
+            epochs=cast("Any", harness.epochs),
+            mfa=cast("Any", harness.mfa),
+            step_up_factors=step_up_factors,
+        )
+
+
+def test_accounts_controllers_lazy_exports_include_local_auth_controller_and_step_up_factor() -> None:
+    """Verify LocalAuthController and StepUpFactor are lazily exported from accounts.controllers."""
+    assert "LocalAuthController" in account_controllers.__all__
+    assert "StepUpFactor" in account_controllers.__all__
+    assert account_controllers.LocalAuthController is local_controllers.LocalAuthController
+    assert account_controllers.StepUpFactor is mfa_controllers.StepUpFactor
 
 
 def test_passkey_hybrid_authentication_verify_splits_csrf_and_fixes_transport() -> None:
     """Verify hybrid passkey authentication fixes transport by route and enforces CSRF on session verify."""
     harness = _MFAHarness()
     app, csrf_key = _mfa_http_app(harness, session_capable=True, token_capable=True)
-    token_payload = {"account_id": "account-1", "response": "{}", "binding": "b1", "transport": "session"}
-    session_payload = {"account_id": "account-1", "response": "{}", "binding": "b2", "transport": "tokens"}
+    token_payload = {"account_id": "account-1", "response": "{}", "binding": "b1"}
+    session_payload = {"account_id": "account-1", "response": "{}", "binding": "b2"}
 
     with TestClient(app) as client:
         single_route = client.post("/auth/passkeys/authentication/verify", json=token_payload)
@@ -809,7 +1080,7 @@ def test_passkey_authentication_verify_sanitizes_missing_binding_and_login_failu
     harness.passkey_auth_outcomes = AsyncOutcome(
         InvalidCredentials(), VerificationUnavailable(), verified_outcome, verified_outcome
     )
-    harness.passkey_login_outcomes = AsyncOutcome(InvalidCredentials(), VerificationUnavailable())
+    harness.verified_login_outcomes = AsyncOutcome(InvalidCredentials(), VerificationUnavailable())
     app, _ = _mfa_http_app(harness, token_capable=True)
 
     with TestClient(app) as client:
@@ -868,7 +1139,17 @@ def test_usernameless_passkey_authentication_establishes_transport_for_credentia
     assert options.status_code == 200
     assert isinstance(options.json()["binding"], str)
     assert verified.status_code == 200
-    assert verified.json() == {"account_id": "resolved-owner", "display_name": None}
+    expected_body = (
+        {"account_id": "resolved-owner", "display_name": None}
+        if session_capable
+        else {
+            "access_token": _TEST_ACCESS_TOKEN,
+            "refresh_token": _TEST_REFRESH_TOKEN,
+            "expires_in": 900,
+            "token_type": "Bearer",
+        }
+    )
+    assert verified.json() == expected_body
     assert harness.auth_account_ids == [None, None]
     assert harness.login_account_ids == ["resolved-owner"]
     assert rate_limits.calls == [
@@ -950,7 +1231,7 @@ class _MFAHarness:
         self.epochs = SimpleNamespace(current_epoch=self._default_epoch)
         self.password_outcomes: AsyncOutcome | None = None
         self.passkey_auth_outcomes: AsyncOutcome | None = None
-        self.passkey_login_outcomes: AsyncOutcome | None = None
+        self.verified_login_outcomes: AsyncOutcome | None = None
         self.step_up_issue_outcomes: AsyncOutcome | None = None
         self.step_up_consume_outcomes: AsyncOutcome | None = None
         self.totp_enroll_outcomes: AsyncOutcome | None = None
@@ -984,7 +1265,8 @@ class _MFAHarness:
         )
         self.local_auth = (
             SimpleNamespace(
-                password_reauthentication=SimpleNamespace(verify=self.verify_password), passkey_login=self.passkey_login
+                password_reauthentication=SimpleNamespace(verify=self.verify_password),
+                verified_login=self.verified_login,
             )
             if enable_local_auth
             else None
@@ -1019,14 +1301,18 @@ class _MFAHarness:
             return await self.password_outcomes()
         return _password_proof()
 
-    async def passkey_login(
+    async def verified_login(
         self, request: object, account_id: str, *, transport: str | None, evidence: object
     ) -> object:
         del request, evidence
         self.transports.append(transport)
         self.login_account_ids.append(account_id)
-        if self.passkey_login_outcomes is not None:
-            return await self.passkey_login_outcomes()
+        if self.verified_login_outcomes is not None:
+            return await self.verified_login_outcomes()
+        if transport == "tokens":
+            return accounts.TokenPair(
+                access_token=_TEST_ACCESS_TOKEN, refresh_token=_TEST_REFRESH_TOKEN, expires_in=900
+            )
         return accounts.LocalAccount(account_id=account_id)
 
     async def begin_totp_enrollment(self, account_id: str, *, label: str) -> object:
@@ -1171,8 +1457,12 @@ def _mfa_http_app(
     *,
     rate_limits: _RecordingRateLimits | None = None,
     client_key: Callable[[ASGIConnection[Any, Any, Any, Any]], str | None] | None = None,
+    step_up_factors: dict[str, mfa_controllers.StepUpFactor] | None = None,
+    step_up_purposes: dict[str, frozenset[str]] | None = None,
     session_capable: bool = False,
     token_capable: bool = False,
+    openapi: bool = False,
+    problem_details: bool = False,
 ) -> tuple[Litestar, str]:
     csrf_key = token_hex()
     router = accounts.build_mfa_routes(
@@ -1183,6 +1473,8 @@ def _mfa_http_app(
         rate_limits=cast("Any", rate_limits),
         client_key=client_key,
         local_auth=cast("Any", harness.local_auth),
+        step_up_factors=step_up_factors or {},
+        step_up_purposes=step_up_purposes or {},
         session_capable=session_capable,
         token_capable=token_capable,
     )
@@ -1198,10 +1490,13 @@ def _mfa_http_app(
             ),
         ),
     )
+    plugins: list[Any] = [SecurityPlugin(security)]
+    if problem_details:
+        plugins.append(ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)))
     app = Litestar(
         route_handlers=[router],
         csrf_config=CSRFConfig(secret=csrf_key) if session_capable else None,
-        openapi_config=None,
-        plugins=[SecurityPlugin(security)],
+        openapi_config=OpenAPIConfig(title="MFA Test", version="1.0.0") if openapi else None,
+        plugins=plugins,
     )
     return app, csrf_key

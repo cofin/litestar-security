@@ -8,8 +8,8 @@ import jwt
 import pytest
 
 from litestar_security.authentication import Authenticated
+from litestar_security.providers import _internal as provider_internal
 from litestar_security.providers.jwt import (
-    JWTValidationConfig,
     LocalKeyRing,
     SigningKey,
     TokenSigner,
@@ -17,35 +17,16 @@ from litestar_security.providers.jwt import (
     VerificationKeySet,
     build_access_token_claims,
 )
-from litestar_security.providers.jwt import _workers as jwt_workers
+from tests.fixtures.collaborators import build_jwt_config
 
 if TYPE_CHECKING:
-    from anyio import CapacityLimiter
+    from litestar_security.workers import WorkerLimiter
 
 _JWT_NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
 
 _JWT_ISSUER = "https://issuer.example"
 
 _JWT_AUDIENCE = "litestar-security"
-
-
-def _jwt_config(
-    algorithm: str,
-    *,
-    access_token_profile: bool = True,
-    subject_required: bool = True,
-    required_claims: frozenset[str] = frozenset({"iss", "sub", "aud", "exp", "iat"}),
-    maximum_lifetime: timedelta | None = timedelta(hours=1),
-) -> JWTValidationConfig:
-    return JWTValidationConfig(
-        issuer=_JWT_ISSUER,
-        audiences=frozenset({_JWT_AUDIENCE}),
-        algorithms=frozenset({algorithm}),
-        required_claims=required_claims,
-        access_token_profile=access_token_profile,
-        subject_required=subject_required,
-        maximum_lifetime=maximum_lifetime,
-    )
 
 
 async def test_local_signer_runs_crypto_in_a_worker_and_supports_custom_signers(
@@ -66,7 +47,7 @@ async def test_local_signer_runs_crypto_in_a_worker_and_supports_custom_signers(
             del value, attributes
             observations.append(name)
 
-    monkeypatch.setattr(jwt_workers.to_thread, "run_sync", run_sync)
+    monkeypatch.setattr(provider_internal, "run_in_worker", run_sync)
     ring = LocalKeyRing(
         issuer=_JWT_ISSUER,
         active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=jwt_key_material["EdDSA"][0]),
@@ -107,19 +88,19 @@ async def test_local_signer_runs_crypto_in_a_worker_and_supports_custom_signers(
     assert token.count(".") == 2
     assert len(calls) == 1
     assert calls[0]["abandon_on_cancel"] is True
-    assert cast("CapacityLimiter", calls[0]["limiter"]).total_tokens == 32
-    assert isinstance(await ring.build_verifier(_jwt_config("EdDSA")).verify(token, now=_JWT_NOW), Authenticated)
+    assert cast("WorkerLimiter", calls[0]["limiter"]).total_tokens == 32
+    assert isinstance(await ring.build_verifier(build_jwt_config("EdDSA")).verify(token, now=_JWT_NOW), Authenticated)
     assert {"security.jwt.sign_duration", "security.jwt.verify_duration"} <= set(observations)
     assert isinstance(custom_signer, TokenSigner)
     assert isinstance(
-        await custom_keys.build_verifier(_jwt_config("EdDSA")).verify(custom_token, now=_JWT_NOW), Authenticated
+        await custom_keys.build_verifier(build_jwt_config("EdDSA")).verify(custom_token, now=_JWT_NOW), Authenticated
     )
 
     async def unavailable(_function: Callable[[], object], **_kwargs: object) -> object:
         message = "private failure detail"
         raise OSError(message)
 
-    monkeypatch.setattr(jwt_workers.to_thread, "run_sync", unavailable)
+    monkeypatch.setattr(provider_internal, "run_in_worker", unavailable)
     with pytest.raises(RuntimeError, match="Token signing unavailable") as exc_info:
         await ring.build_signer().sign(claims, now=_JWT_NOW)
     assert "private failure detail" not in str(exc_info.value)

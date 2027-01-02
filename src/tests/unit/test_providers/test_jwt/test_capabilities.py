@@ -20,7 +20,7 @@ from litestar_security.providers.jwt import _keyring as jwt_keyring
 
 _JWT_NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
 
-_NAIVE_JWT_NOW = datetime(2026, 7, 26)  # noqa: DTZ001 - explicit rejection fixture
+_NAIVE_JWT_NOW = datetime(2026, 7, 26)  # noqa: DTZ001
 
 _JWT_ISSUER = "https://issuer.example"
 
@@ -128,7 +128,7 @@ async def test_capability_worker_failures_are_sanitized(
         message = "internal failure"
         raise OSError(message)
 
-    monkeypatch.setattr(jwt_keyring, "run_worker", failure)
+    monkeypatch.setattr(jwt_keyring, "run_worker_operation", failure)
     with pytest.raises(RuntimeError, match="Capability minting unavailable") as exc_info:
         await local_key_ring.mint_capability(
             purpose="download", subject="user-1", audience="files", lifetime=timedelta(minutes=5)
@@ -161,7 +161,7 @@ async def test_verify_capability_sanitizes_untrusted_routes_and_crypto_failures(
         async def fail_worker(*_args: object, **_kwargs: object) -> object:
             raise cast("Exception", failure)
 
-        monkeypatch.setattr(jwt_keyring, "run_worker", fail_worker)
+        monkeypatch.setattr(jwt_keyring, "run_worker_operation", fail_worker)
 
     outcome = await local_key_ring.verify_capability(
         raw, purpose="download", audience="files", now=datetime.now(timezone.utc)
@@ -183,7 +183,7 @@ async def test_verify_capability_rejects_an_unknown_key_id(local_key_ring: Local
     )
     raw = jwt.encode(
         dict(payload),
-        cast("Any", local_key_ring.active_signing_key)._prepared_key,  # noqa: SLF001 - exercise untrusted key routing
+        cast("Any", local_key_ring.active_signing_key)._prepared_key,  # noqa: SLF001
         algorithm=local_key_ring.active_signing_key.algorithm,
         headers={"kid": "unknown", "typ": jwt_capabilities.CAPABILITY_TOKEN_TYPE},
     )

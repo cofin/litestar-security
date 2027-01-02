@@ -1,18 +1,24 @@
 """Request-level authentication composition and trust-domain isolation."""
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any, cast
 
-import httpx2
+import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from litestar import Litestar, Request, get
 from litestar.openapi.config import OpenAPIConfig
 from litestar.status_codes import HTTP_200_OK, HTTP_401_UNAUTHORIZED, HTTP_503_SERVICE_UNAVAILABLE
+from litestar.stores.memory import MemoryStore
 from litestar.testing import TestClient
 
 from litestar_security import SecurityConfig, SecurityPlugin
+from litestar_security._crypto import SecretKeyRing
+from litestar_security.accounts import LocalAuth
 from litestar_security.authentication import (
     Authenticated,
     InvalidCredentials,
@@ -22,21 +28,43 @@ from litestar_security.authentication import (
     required,
 )
 from litestar_security.context import Principal
+from litestar_security.providers._http import HTTPOutcome
 from litestar_security.providers.api_key import APIKeyClaims, APIKeyConfig
+from litestar_security.providers.jwks import CachedJWKSProvider, HttpxJWKSFetcher, JWKSSource
 from litestar_security.providers.jwt import (
     BearerSlotSelector,
     BearerTokenSlot,
     CompositeBearerConfig,
     JWTClaims,
     JWTValidationConfig,
+    LocalKeyRing,
     OpaqueTokenClaims,
     OpaqueTokenSlot,
+    OpaqueTokenValidationConfig,
     PyJWTVerifier,
+    SigningKey,
     VerificationKey,
-    extend_composite_bearer,
+    compose_bearer_sources,
 )
-from litestar_security.providers.oauth import CachedOpaqueTokenVerifier, GoogleTokenInfoVerifier, OpaqueTokenCachePolicy
+from litestar_security.providers.oauth import (
+    CachedOpaqueTokenVerifier,
+    GoogleTokenInfoVerifier,
+    OAuthClientAuth,
+    OAuthConfig,
+    OAuthEndpointConfig,
+    OAuthIntrospectionVerifier,
+    OAuthOperation,
+    OAuthProviderClient,
+    OAuthProviderRegistration,
+    OAuthTransaction,
+    OpaqueTokenCachePolicy,
+    ProviderIdentity,
+    ProviderTokenSet,
+    SecretStr,
+)
+from litestar_security.providers.oauth._provider import OAuth2Provider
 from litestar_security.providers.oidc import ServiceTokenConfig
+from litestar_security.testing import InMemorySecurityBackend
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier, build_api_key_store
 
 _NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
@@ -120,26 +148,25 @@ def _app(external_verifier: object, local_verifier: object) -> tuple[Litestar, _
     local_issuer, local_audience = _PROFILES["local"]
     external_resolver = _Resolver("external")
     local_resolver = _Resolver("local")
-    physical_slot, mechanism = CompositeBearerConfig(
-        mechanism_name="bearer",
-        slots=(
+    physical_slot, mechanism = compose_bearer_sources(
+        (
             BearerTokenSlot(
                 name="external",
                 selector=BearerSlotSelector(
                     issuers=frozenset({external_issuer}), audiences=frozenset({external_audience})
                 ),
                 verifier=external_verifier,  # type: ignore[arg-type]
+                resolver=external_resolver,
+            ),
+            BearerTokenSlot(
+                name="local",
+                selector=BearerSlotSelector(issuers=frozenset({local_issuer}), audiences=frozenset({local_audience})),
+                verifier=local_verifier,  # type: ignore[arg-type]
+                resolver=local_resolver,
             ),
         ),
-    ).build(external_resolver, clock=lambda: _NOW)
-    mechanism = extend_composite_bearer(
-        mechanism,
-        BearerTokenSlot(
-            name="local",
-            selector=BearerSlotSelector(issuers=frozenset({local_issuer}), audiences=frozenset({local_audience})),
-            verifier=local_verifier,  # type: ignore[arg-type]
-        ),
-        local_resolver,
+        mechanism_name="bearer",
+        clock=lambda: _NOW,
     )
 
     @get("/", auth=required("bearer"))
@@ -417,11 +444,11 @@ async def test_api_key_authorization_bearer_coexists_with_service_token_config(
         jwks_uri=f"{issuer}/.well-known/jwks.json",
     )
 
-    @get("/workload", auth=any_of("api-key", "service-jwt"))
+    @get("/workload", auth=any_of("api-key", "bearer"))
     async def workload(request: Request) -> dict[str, object]:
         return {"id": request.user.id, "mechanism": request.auth.evidence[0].mechanism}
 
-    plugin = SecurityPlugin(SecurityConfig(api_key=api_key_config, service_token=service_token_config))
+    plugin = SecurityPlugin(SecurityConfig(api_key=api_key_config, bearer=service_token_config))
     app = Litestar(route_handlers=[workload], openapi_config=None, plugins=[plugin])
     _, _, api_key_service = api_key_config.build()
     issued = await api_key_service.issue(subject_id="cli-1")
@@ -447,7 +474,7 @@ async def test_api_key_authorization_bearer_coexists_with_service_token_config(
     assert api_key_response.status_code == HTTP_200_OK
     assert api_key_response.json() == {"id": "api-key:cli-1", "mechanism": "api-key"}
     assert jwt_response.status_code == HTTP_200_OK
-    assert jwt_response.json() == {"id": "user-1", "mechanism": "service-jwt"}
+    assert jwt_response.json() == {"id": "user-1", "mechanism": "bearer"}
 
 
 class _OpaqueResolver:
@@ -477,11 +504,11 @@ async def test_mixed_jwt_google_opaque_and_api_key_bearers_compose_and_close_on_
     async def _resolve_public(_host: str, _port: int) -> Sequence[str]:
         return ("93.184.216.34",)
 
-    def google_handler(request: httpx2.Request) -> httpx2.Response:
+    def google_handler(request: httpx.Request) -> httpx.Response:
         nonlocal google_calls
         google_calls += 1
         if request.headers.get("authorization") == "Bearer gtok.valid-user":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 headers={"content-type": "application/json"},
                 json={
@@ -495,13 +522,13 @@ async def test_mixed_jwt_google_opaque_and_api_key_bearers_compose_and_close_on_
                 },
                 request=request,
             )
-        return httpx2.Response(
+        return httpx.Response(
             400, headers={"content-type": "application/json"}, json={"error": "invalid_token"}, request=request
         )
 
     google_inner = GoogleTokenInfoVerifier(
         audiences="1234.apps.googleusercontent.com",
-        transport=httpx2.MockTransport(google_handler),
+        transport=httpx.MockTransport(google_handler),
         resolver=_resolve_public,
     )
     google_cached = CachedOpaqueTokenVerifier(google_inner, policy=OpaqueTokenCachePolicy(ttl=timedelta(seconds=60)))
@@ -569,3 +596,238 @@ async def test_mixed_jwt_google_opaque_and_api_key_bearers_compose_and_close_on_
     bearer_scheme = schema["components"]["securitySchemes"]["bearer"]
     assert bearer_scheme["scheme"] == "bearer"
     assert "bearerFormat" not in bearer_scheme
+
+
+class _RecordingProviderTransport:
+    def __init__(self, responses: Mapping[str, tuple[int, dict[str, object]]]) -> None:
+        self._responses = responses
+        self.calls: list[tuple[str, str]] = []
+        self.close_calls = 0
+
+    async def send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        data: Mapping[str, str] | None = None,
+        json_body: object | None = None,
+        sni_hostname: str | None = None,
+        maximum_bytes: int,
+    ) -> HTTPOutcome:
+        del headers, data, json_body, sni_hostname, maximum_bytes
+        self.calls.append((method, url))
+        status_code, payload = self._responses[url]
+        return HTTPOutcome(
+            status_code=status_code, body=json.dumps(payload).encode(), headers={"content-type": "application/json"}
+        )
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+def _oauth_tx(provider: str, digest_byte: bytes, verifier_char: str, expires_at: datetime) -> OAuthTransaction:
+    return OAuthTransaction(
+        state_digest=digest_byte * 32,
+        binding_digest=digest_byte * 32,
+        operation=OAuthOperation.LOGIN,
+        provider=provider,
+        expected_issuer=None,
+        redirect_uri=f"https://testserver.local/auth/oauth/{provider}/callback",
+        return_to="/",
+        requested_scopes=frozenset({"openid"}),
+        pkce_verifier=SecretStr(verifier_char * 43),
+        expires_at=expires_at,
+    )
+
+
+class _StubOAuth2Provider(OAuth2Provider):
+    async def fetch_identity(self, http: OAuthProviderClient, tokens: ProviderTokenSet) -> ProviderIdentity:
+        del http, tokens
+        return ProviderIdentity(provider=self.name, issuer=None, subject="sub-1", email=None, email_verified=False)
+
+
+def _oauth_endpoint(name: str, host: str, token_url: str) -> OAuthEndpointConfig:
+    return OAuthEndpointConfig(
+        name=name,
+        client_id=f"client-{name}",
+        client_secret=SecretStr(f"secret-{name}"),
+        client_auth=OAuthClientAuth.CLIENT_SECRET_POST,
+        authorization_endpoint=f"https://{host}/oauth/{name}/authorize",
+        token_endpoint=token_url,
+        revocation_endpoint=None,
+        allowed_scopes=frozenset({"openid"}),
+        required_scopes=frozenset({"openid"}),
+    )
+
+
+def _service_jwt_token(signing_private: bytes, now: datetime) -> str:
+    encoded = jwt.encode(
+        {
+            "iss": "https://svc.example",
+            "sub": "svc-client",
+            "aud": "svc-api",
+            "iat": int(now.timestamp()),
+            "nbf": int((now - timedelta(seconds=1)).timestamp()),
+            "exp": int((now + timedelta(minutes=5)).timestamp()),
+            "client_id": "svc-app",
+            "jti": "svc-jti-http-client",
+            "scope": "read",
+        },
+        signing_private,
+        algorithm="RS256",
+        headers={"kid": "svc-k1", "typ": "at+jwt"},
+    )
+    return encoded.decode() if isinstance(encoded, bytes) else encoded
+
+
+async def test_security_config_http_client_propagates_without_overriding_explicit_transport(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    """Verify SecurityConfig.http_client propagates to OAuth, JWKS, and opaque verifiers once."""
+    signing_private, signing_public = jwt_key_material["RS256"]
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(load_pem_public_key(signing_public)))
+    jwk["kid"] = "svc-k1"
+    jwk["use"] = "sig"
+    jwk["alg"] = "RS256"
+    now = datetime.now(timezone.utc)
+    backend = InMemorySecurityBackend()
+
+    jwks_url = "https://93.184.216.34/jwks.json"
+    token_url_default = "https://93.184.216.34/oauth/default/token"  # noqa: S105
+    token_url_explicit = "https://93.184.216.35/oauth/explicit/token"  # noqa: S105
+    tokeninfo_url = "https://93.184.216.34/oauth2/tokeninfo"
+    introspect_url = "https://93.184.216.34/oauth2/introspect"
+
+    recording_transport = _RecordingProviderTransport({
+        jwks_url: (200, {"keys": [jwk]}),
+        token_url_default: (
+            200,
+            {"access_token": "test-token-placeholder", "token_type": "Bearer", "expires_in": 3600, "scope": "openid"},
+        ),
+        tokeninfo_url: (
+            200,
+            {
+                "aud": "client-1",
+                "sub": "google-sub-9",
+                "exp": str(int((now + timedelta(minutes=5)).timestamp())),
+                "scope": "openid",
+            },
+        ),
+        introspect_url: (
+            200,
+            {
+                "active": True,
+                "iss": "https://idp.example",
+                "aud": "api",
+                "sub": "intro-sub",
+                "exp": int((now + timedelta(minutes=5)).timestamp()),
+                "scope": "read",
+            },
+        ),
+    })
+    dedicated_transport = _RecordingProviderTransport({
+        token_url_explicit: (
+            200,
+            {"access_token": "test-token-placeholder", "token_type": "Bearer", "expires_in": 3600, "scope": "openid"},
+        )
+    })
+
+    oauth_default = _StubOAuth2Provider(_oauth_endpoint("default-oauth", "93.184.216.34", token_url_default))
+    oauth_explicit = _StubOAuth2Provider(
+        _oauth_endpoint("explicit-oauth", "93.184.216.35", token_url_explicit), transport=dedicated_transport
+    )
+
+    jwks_fetcher = HttpxJWKSFetcher(allow_private_hosts=True)
+    jwks_provider = CachedJWKSProvider(
+        entries=(JWKSSource(issuer="https://svc.example", jwks_uri=jwks_url, algorithms=frozenset({"RS256"})),),
+        fetcher=jwks_fetcher,
+        fetcher_owned=True,
+    )
+    google_verifier = GoogleTokenInfoVerifier(
+        audiences="client-1", tokeninfo_endpoint=tokeninfo_url, allow_private_hosts=True
+    )
+    introspection_verifier = OAuthIntrospectionVerifier(
+        OpaqueTokenValidationConfig(issuer="https://idp.example", audiences=frozenset({"api"})),
+        introspection_endpoint=introspect_url,
+        client_id="rs",
+        client_secret=SecretStr("rs-secret"),
+        allow_private_hosts=True,
+    )
+
+    @get("/items", auth=required("bearer"))
+    async def items(request: Request) -> dict[str, str]:
+        return {"id": request.user.id}
+
+    config = SecurityConfig(
+        http_client=recording_transport,
+        secret=SecretKeyRing.from_secret(b"s" * 32),
+        store=MemoryStore(),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        refresh_tokens=backend.refresh_tokens,
+        local_auth=LocalAuth.tokens(
+            key_ring=LocalKeyRing(
+                issuer="https://local.example",
+                active_signing_key=SigningKey(key_id="local-1", algorithm="RS256", private_key=signing_private),
+            ),
+            token_audience="local-api",  # noqa: S106
+        ),
+        oauth=OAuthConfig(
+            providers=(
+                OAuthProviderRegistration(
+                    provider=cast("Any", oauth_default),
+                    redirect_uri="https://testserver.local/auth/oauth/default-oauth/callback",
+                    default_scopes=frozenset({"openid"}),
+                ),
+                OAuthProviderRegistration(
+                    provider=cast("Any", oauth_explicit),
+                    redirect_uri="https://testserver.local/auth/oauth/explicit-oauth/callback",
+                    default_scopes=frozenset({"openid"}),
+                ),
+            )
+        ),
+        bearer=(
+            ServiceTokenConfig(
+                issuer="https://svc.example",
+                audiences=frozenset({"svc-api"}),
+                allowed_algorithms=frozenset({"RS256"}),
+                jwks=jwks_provider,
+                jwks_uri=jwks_url,
+            ),
+            OpaqueTokenSlot(name="google-opaque", verifier=google_verifier, prefixes=("gtok.",)),
+            OpaqueTokenSlot(name="intro-opaque", verifier=introspection_verifier, prefixes=("itok.",)),
+        ),
+    )
+    app = Litestar(route_handlers=[items], openapi_config=None, plugins=[SecurityPlugin(config)])
+
+    service_token = _service_jwt_token(signing_private, now)
+    with TestClient(app) as client:
+        svc_resp = client.get("/items", headers={"Authorization": f"Bearer {service_token}"})
+        gtok_resp = client.get("/items", headers={"Authorization": "Bearer gtok.test-token-placeholder"})
+        itok_resp = client.get("/items", headers={"Authorization": "Bearer itok.test-token-placeholder"})
+        assert svc_resp.status_code == HTTP_200_OK
+        assert gtok_resp.status_code == HTTP_200_OK
+        assert itok_resp.status_code == HTTP_200_OK
+
+    default_tx = _oauth_tx("default-oauth", b"a", "v", now + timedelta(minutes=5))
+    explicit_tx = _oauth_tx("explicit-oauth", b"c", "w", now + timedelta(minutes=5))
+    assert recording_transport.close_calls == 1
+    assert dedicated_transport.close_calls == 1
+    assert oauth_default.oauth.closed is True
+    assert oauth_explicit.oauth.closed is True
+
+    await oauth_default.oauth.aopen()
+    await oauth_explicit.oauth.aopen()
+    await oauth_default.exchange_code(code=SecretStr("code-1"), transaction=default_tx, now=now)
+    await oauth_explicit.exchange_code(code=SecretStr("code-2"), transaction=explicit_tx, now=now)
+
+    recorded_urls = [url for _method, url in recording_transport.calls]
+    assert jwks_url in recorded_urls
+    assert tokeninfo_url in recorded_urls
+    assert introspect_url in recorded_urls
+    assert token_url_default in recorded_urls
+    assert token_url_explicit not in recorded_urls
+    assert dedicated_transport.calls == [("POST", token_url_explicit)]
+    assert recording_transport.close_calls == 1

@@ -1,6 +1,7 @@
 """Unit tests for password policy and verification contracts."""
 
 import sys
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from threading import Lock as ThreadLock
 from time import sleep
@@ -391,7 +392,7 @@ async def test_argon2_hasher_maps_engine_configuration_failure(monkeypatch: pyte
     def unavailable(**_kwargs: object) -> object:
         raise TypeError
 
-    monkeypatch.setattr("litestar_security.accounts._passwords._Argon2Engine", unavailable)
+    monkeypatch.setattr("argon2.PasswordHasher", unavailable)
 
     if mode == "create":
         with pytest.raises(ImproperlyConfiguredException, match="Invalid Argon2"):
@@ -465,16 +466,197 @@ async def test_argon2_hasher_bounds_concurrency_and_maps_timeout(monkeypatch: py
     assert ticker_iterations > 0
 
 
-@pytest.mark.parametrize("failure", ["invalid", "unavailable", "store"])
+class _SpyAccountStore:
+    def __init__(self, inner: testing_module.InMemoryAccountStore | None = None, *, fail_read: bool = False) -> None:
+        self.inner = inner or testing_module.InMemoryAccountStore()
+        self.fail_read = fail_read
+
+    async def find_for_login(self, normalized_identifier: str) -> accounts_module.LocalAccountState[object] | None:
+        if self.fail_read:
+            raise OSError
+        return await self.inner.find_for_login(normalized_identifier)
+
+    async def get_by_id(self, account_id: str) -> accounts_module.LocalAccountState[object] | None:
+        if self.fail_read:
+            raise OSError
+        return await self.inner.get_by_id(account_id)
+
+    async def current_epoch(self, account_id: str) -> int | None:
+        if self.fail_read:
+            raise OSError
+        return await self.inner.current_epoch(account_id)
+
+    async def create_account(
+        self,
+        command: accounts_module.RegistrationCommand,
+        *,
+        verified: bool,
+        now: datetime,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RegistrationOutcome[object]:
+        return await self.inner.create_account(command, verified=verified, now=now, event=event)
+
+    async def mark_verified(
+        self, account_id: str, *, now: datetime, event: accounts_module.SecurityEvent
+    ) -> accounts_module.VerificationOutcome:
+        return await self.inner.mark_verified(account_id, now=now, event=event)
+
+    async def bump_epoch(
+        self, account_id: str, *, expected_epoch: int, event: accounts_module.SecurityEvent
+    ) -> accounts_module.PasswordChangeOutcome:
+        return await self.inner.bump_epoch(account_id, expected_epoch=expected_epoch, event=event)
+
+
+class _SpyCredentialStore:
+    def __init__(
+        self,
+        inner: testing_module.InMemoryCredentialStore | None = None,
+        *,
+        fail_read: bool = False,
+        fail_update: bool = False,
+        update_result: object = None,
+    ) -> None:
+        self.inner = inner or testing_module.InMemoryCredentialStore()
+        self.fail_read = fail_read
+        self.fail_update = fail_update
+        self.update_result = update_result
+        self.updates: list[tuple[str, int, accounts_module.CredentialState, accounts_module.SecurityEvent | None]] = []
+
+    async def get(
+        self, account_id: str, kind: accounts_module.CredentialKind, credential_id: str
+    ) -> accounts_module.CredentialState | None:
+        if self.fail_read:
+            raise OSError
+        return await self.inner.get(account_id, kind, credential_id)
+
+    async def get_by_id(
+        self, kind: accounts_module.CredentialKind, credential_id: str
+    ) -> accounts_module.CredentialState | None:
+        return await self.inner.get_by_id(kind, credential_id)
+
+    async def get_by_lookup(
+        self, kind: accounts_module.CredentialKind, lookup_key: str
+    ) -> accounts_module.CredentialState | None:
+        return await self.inner.get_by_lookup(kind, lookup_key)
+
+    async def list_for_account(
+        self, account_id: str, *, kind: accounts_module.CredentialKind | None = None
+    ) -> Sequence[accounts_module.CredentialState]:
+        return await self.inner.list_for_account(account_id, kind=kind)
+
+    async def create(
+        self,
+        record: accounts_module.CredentialState,
+        *,
+        event: accounts_module.SecurityEvent,
+        replace_existing: bool = False,
+        additional: Sequence[accounts_module.CredentialState] = (),
+        replace_additional: bool = False,
+    ) -> bool:
+        return await self.inner.create(
+            record,
+            event=event,
+            replace_existing=replace_existing,
+            additional=additional,
+            replace_additional=replace_additional,
+        )
+
+    async def compare_and_update(
+        self,
+        account_id: str,
+        kind: accounts_module.CredentialKind,
+        credential_id: str,
+        *,
+        expected_version: int,
+        updated: accounts_module.CredentialState,
+        event: accounts_module.SecurityEvent | None = None,
+    ) -> bool:
+        if self.fail_update:
+            raise OSError
+        self.updates.append((account_id, expected_version, updated, event))
+        if self.update_result is not None:
+            return cast("bool", self.update_result)
+        return await self.inner.compare_and_update(
+            account_id, kind, credential_id, expected_version=expected_version, updated=updated, event=event
+        )
+
+    async def remove(
+        self,
+        account_id: str,
+        kind: accounts_module.CredentialKind,
+        credential_id: str,
+        *,
+        require_remaining: bool = True,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RevokeLoginMethodOutcome:
+        return await self.inner.remove(
+            account_id, kind, credential_id, require_remaining=require_remaining, event=event
+        )
+
+
+async def _seed_password_stores(
+    encoded_hash: object = "current-hash",
+    *,
+    account_id: str = "account-1",
+    identifier: str = "user@example.com",
+    active: bool = True,
+    verified: bool = True,
+    security_epoch: int = 1,
+    include_account: bool = True,
+    include_credential: bool = True,
+    fail_account_read: bool = False,
+    fail_cred_read: bool = False,
+    fail_update: bool = False,
+    update_result: object = None,
+) -> tuple[_SpyAccountStore, _SpyCredentialStore]:
+    accounts_inner = testing_module.InMemoryAccountStore()
+    creds_inner = testing_module.InMemoryCredentialStore()
+    if include_account:
+        accounts_inner.seed_account(
+            account_id=account_id,
+            normalized_identifier=identifier,
+            active=active,
+            verified=verified,
+            security_epoch=security_epoch,
+        )
+    if include_credential:
+        record = accounts_module.CredentialState(
+            credential_id="password",
+            account_id=account_id,
+            kind="password",
+            data={"password_hash": encoded_hash},
+            created_at=_JWT_NOW,
+        )
+        assert await creds_inner.create(
+            record, event=accounts_module.SecurityEvent("seed-event", _JWT_NOW, "seed", "created", account_id)
+        )
+    return (
+        _SpyAccountStore(accounts_inner, fail_read=fail_account_read),
+        _SpyCredentialStore(
+            creds_inner, fail_read=fail_cred_read, fail_update=fail_update, update_result=update_result
+        ),
+    )
+
+
+@pytest.mark.parametrize("failure", ["invalid", "unavailable", "account_store", "credential_store"])
 async def test_password_reauthentication_maps_every_failure_to_domain_outcome(failure: str) -> None:
-    store = _PasswordStore(fail_read=failure == "store")
+    accounts, credentials = await _seed_password_stores(
+        fail_account_read=failure == "account_store", fail_cred_read=failure == "credential_store"
+    )
     hasher = _PasswordHasher(unavailable=failure == "unavailable")
-    service = accounts_module.PasswordReauthenticationService(accounts=store, hasher=hasher)
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
 
     outcome = await service.verify("account-1", "presented secret", now=_JWT_NOW)
 
-    assert isinstance(outcome, VerificationUnavailable if failure in {"unavailable", "store"} else InvalidCredentials)
-    assert store.replacements == []
+    expected = (
+        VerificationUnavailable
+        if failure in {"unavailable", "account_store", "credential_store"}
+        else InvalidCredentials
+    )
+    assert isinstance(outcome, expected)
+    assert credentials.updates == []
+    expected_hash = None if failure in {"account_store", "credential_store"} else "current-hash"
+    assert hasher.calls == [(expected_hash, "presented secret")]
     assert "presented secret" not in repr(service)
     assert "presented secret" not in repr(outcome)
 
@@ -491,14 +673,33 @@ async def test_password_reauthentication_maps_every_failure_to_domain_outcome(fa
 async def test_password_reauthentication_collapses_credential_failures_without_rehash(
     status: accounts_module.PasswordVerificationStatus, encoded_hash: str | None
 ) -> None:
-    store = _PasswordStore(encoded_hash)
+    accounts, credentials = await _seed_password_stores(encoded_hash)
     hasher = _PasswordHasher(accounts_module.PasswordVerificationOutcome(status))
-    service = accounts_module.PasswordReauthenticationService(accounts=store, hasher=hasher)
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
 
     outcome = await service.verify("account-1", "presented secret", now=_JWT_NOW)
 
     assert isinstance(outcome, InvalidCredentials)
-    assert store.replacements == []
+    assert credentials.updates == []
+
+
+@pytest.mark.parametrize("case", ["missing_account", "missing_credential", "non_string_hash"])
+async def test_password_reauthentication_runs_dummy_hash_when_account_or_credential_missing(case: str) -> None:
+    accounts, credentials = await _seed_password_stores(
+        encoded_hash=123 if case == "non_string_hash" else "current-hash",
+        include_account=case != "missing_account",
+        include_credential=case != "missing_credential",
+    )
+    hasher = _PasswordHasher(
+        accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.INVALID)
+    )
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
+
+    outcome = await service.verify("account-1", "presented secret", now=_JWT_NOW)
+
+    assert isinstance(outcome, InvalidCredentials)
+    assert hasher.calls == [(None, "presented secret")]
+    assert credentials.updates == []
 
 
 @pytest.mark.parametrize(
@@ -510,35 +711,35 @@ async def test_password_reauthentication_collapses_credential_failures_without_r
     ],
 )
 async def test_password_reauthentication_rejects_inactive_or_unverified_accounts_after_hash_verification(
-    active: bool,  # noqa: FBT001 - parametrized account-state matrix
-    verified: bool,  # noqa: FBT001 - parametrized account-state matrix
+    active: bool,  # noqa: FBT001
+    verified: bool,  # noqa: FBT001
     outcome_type: type[object],
 ) -> None:
-    store = _PasswordStore(active=active, verified=verified)
+    accounts, credentials = await _seed_password_stores(active=active, verified=verified)
     hasher = _PasswordHasher(
         accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.VERIFIED)
     )
-    service = accounts_module.PasswordReauthenticationService(accounts=store, hasher=hasher)
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
 
     outcome = await service.verify("account-1", "presented secret", now=_JWT_NOW)
 
     assert isinstance(outcome, outcome_type)
     assert hasher.calls == [("current-hash", "presented secret")]
-    assert store.replacements == []
+    assert credentials.updates == []
 
 
 @pytest.mark.parametrize("sink_mode", ["default", "available", "failure"])
 async def test_password_reauthentication_emits_sanitized_malformed_hash_event(
     sink_mode: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    store = _PasswordStore("malformed-secret-hash")
+    accounts, credentials = await _seed_password_stores("malformed-secret-hash")
     hasher = _PasswordHasher(
         accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.MALFORMED)
     )
     events = _SecurityEvents(fail=sink_mode == "failure")
     event_options = {} if sink_mode == "default" else {"events": events}
     service = accounts_module.PasswordReauthenticationService(
-        accounts=store, hasher=hasher, event_ids=lambda: "event-1", **event_options
+        accounts=accounts, credentials=credentials, hasher=hasher, event_ids=lambda: "event-1", **event_options
     )
 
     outcome = await service.verify("account-1", "presented secret", now=_JWT_NOW)
@@ -563,7 +764,7 @@ async def test_password_reauthentication_emits_sanitized_malformed_hash_event(
 
 
 @pytest.mark.parametrize(
-    ("replace_result", "fail_replace", "outcome_type"),
+    ("update_result", "fail_update", "outcome_type"),
     [
         (True, False, accounts_module.PasswordReauthenticationProof),
         (False, False, VerificationUnavailable),
@@ -572,23 +773,26 @@ async def test_password_reauthentication_emits_sanitized_malformed_hash_event(
     ],
 )
 async def test_password_reauthentication_locks_atomic_rehash_outcomes(
-    replace_result: object, *, fail_replace: bool, outcome_type: type[object]
+    update_result: object, *, fail_update: bool, outcome_type: type[object]
 ) -> None:
-    store = _PasswordStore(replace_result=replace_result, fail_replace=fail_replace)
+    accounts, credentials = await _seed_password_stores(fail_update=fail_update, update_result=update_result)
     replacement = "$argon2id$replacement-secret"
     hasher = _PasswordHasher(
         accounts_module.PasswordVerificationOutcome(
             accounts_module.PasswordVerificationStatus.VERIFIED, replacement_hash=replacement
         )
     )
-    service = accounts_module.PasswordReauthenticationService(accounts=store, hasher=hasher)
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
 
     outcome = await service.verify("account-1", "presented secret", now=_JWT_NOW)
 
     assert isinstance(outcome, outcome_type)
-    if not fail_replace:
-        assert len(store.replacements) == 1
-        assert store.replacements[0][1:3] == ("current-hash", replacement)
+    if not fail_update:
+        assert len(credentials.updates) == 1
+        account_id, expected_version, updated, _event = credentials.updates[0]
+        assert (account_id, expected_version, updated.version) == ("account-1", 0, 1)
+        assert updated.data["password_hash"] == replacement
+        assert updated.updated_at == _JWT_NOW
 
 
 @pytest.mark.parametrize(
@@ -600,11 +804,17 @@ async def test_password_reauthentication_locks_atomic_rehash_outcomes(
         {"events": object()},
         {"event_ids": None},
         {"accounts": object()},
+        {"credentials": object()},
         {"hasher": object()},
     ],
 )
 def test_password_reauthentication_rejects_invalid_configuration(kwargs: dict[str, object]) -> None:
-    values = {"accounts": _PasswordStore(), "hasher": _PasswordHasher(), **kwargs}
+    values = {
+        "accounts": testing_module.InMemoryAccountStore(),
+        "credentials": testing_module.InMemoryCredentialStore(),
+        "hasher": _PasswordHasher(),
+        **kwargs,
+    }
 
     with pytest.raises(ImproperlyConfiguredException, match="Password reauthentication"):
         accounts_module.PasswordReauthenticationService(**values)  # type: ignore[arg-type]
@@ -612,9 +822,11 @@ def test_password_reauthentication_rejects_invalid_configuration(kwargs: dict[st
 
 @pytest.mark.parametrize("source", ["argument", "clock"])
 async def test_password_reauthentication_rejects_naive_time_as_unavailable(source: str) -> None:
+    accounts, credentials = await _seed_password_stores()
     naive = _JWT_NOW.replace(tzinfo=None)
     service = accounts_module.PasswordReauthenticationService(
-        accounts=_PasswordStore(),
+        accounts=accounts,
+        credentials=credentials,
         hasher=_PasswordHasher(
             accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.VERIFIED)
         ),
@@ -628,8 +840,9 @@ async def test_password_reauthentication_rejects_naive_time_as_unavailable(sourc
 
 @pytest.mark.parametrize("account_id", [" ", object()])
 async def test_password_reauthentication_rejects_invalid_account_ids_without_port_calls(account_id: object) -> None:
+    accounts, credentials = await _seed_password_stores()
     hasher = _PasswordHasher()
-    service = accounts_module.PasswordReauthenticationService(accounts=_PasswordStore(), hasher=hasher)
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
 
     outcome = await service.verify(account_id, "presented secret", now=_JWT_NOW)  # type: ignore[arg-type]
 
@@ -638,8 +851,10 @@ async def test_password_reauthentication_rejects_invalid_account_ids_without_por
 
 
 async def test_password_reauthentication_uses_an_aware_default_clock() -> None:
+    accounts, credentials = await _seed_password_stores()
     service = accounts_module.PasswordReauthenticationService(
-        accounts=_PasswordStore(),
+        accounts=accounts,
+        credentials=credentials,
         hasher=_PasswordHasher(
             accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.VERIFIED)
         ),
@@ -657,8 +872,10 @@ async def test_password_reauthentication_uses_an_aware_default_clock() -> None:
 async def test_password_reauthentication_logs_blank_event_ids_without_changing_decision(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    accounts, credentials = await _seed_password_stores("malformed-hash")
     service = accounts_module.PasswordReauthenticationService(
-        accounts=_PasswordStore("malformed-hash"),
+        accounts=accounts,
+        credentials=credentials,
         hasher=_PasswordHasher(
             accounts_module.PasswordVerificationOutcome(accounts_module.PasswordVerificationStatus.MALFORMED)
         ),
@@ -674,13 +891,13 @@ async def test_password_reauthentication_logs_blank_event_ids_without_changing_d
 
 async def test_password_reauthentication_returns_fresh_evidence_and_rehashes_atomically() -> None:
     replacement = "$argon2id$replacement-secret"
-    store = _PasswordStore()
+    accounts, credentials = await _seed_password_stores()
     hasher = _PasswordHasher(
         accounts_module.PasswordVerificationOutcome(
             accounts_module.PasswordVerificationStatus.VERIFIED, replacement_hash=replacement
         )
     )
-    service = accounts_module.PasswordReauthenticationService(accounts=store, hasher=hasher)
+    service = accounts_module.PasswordReauthenticationService(accounts=accounts, credentials=credentials, hasher=hasher)
 
     outcome = await service.verify(" account-1 ", "presented secret", now=_JWT_NOW)
 
@@ -688,12 +905,106 @@ async def test_password_reauthentication_returns_fresh_evidence_and_rehashes_ato
         account_id="account-1", security_epoch=1, authenticated_at=_JWT_NOW, expires_at=_JWT_NOW + timedelta(minutes=5)
     )
     assert hasher.calls == [("current-hash", "presented secret")]
-    assert len(store.replacements) == 1
-    account_id, expected_hash, new_hash, event = store.replacements[0]
-    assert (account_id, expected_hash, new_hash) == ("account-1", "current-hash", replacement)
+    assert len(credentials.updates) == 1
+    account_id, expected_version, updated, event = credentials.updates[0]
+    assert (account_id, expected_version, updated.version) == ("account-1", 0, 1)
+    assert updated.data == {"password_hash": replacement}
+    assert updated.updated_at == _JWT_NOW
+    assert event is not None
     assert (event.operation, event.outcome, event.account_id) == ("local.password.rehash", "updated", "account-1")
     assert "presented secret" not in repr(event)
     assert replacement not in repr(event)
+    stored = await credentials.get("account-1", "password", "password")
+    assert stored is not None
+    assert stored.version == 1
+    assert stored.data["password_hash"] == replacement
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_type", "expected_hash_arg"),
+    [
+        ("success", accounts_module.LocalAccountState, "current-hash"),
+        ("absent_account", InvalidCredentials, None),
+        ("absent_credential", InvalidCredentials, None),
+        ("inactive", InvalidCredentials, "current-hash"),
+        ("unverified", InvalidCredentials, "current-hash"),
+        ("lookup_error", VerificationUnavailable, None),
+    ],
+)
+async def test_password_login_uses_separate_account_and_credential_stores(
+    case: str, expected_type: type[object], expected_hash_arg: str | None
+) -> None:
+    accounts, credentials = await _seed_password_stores(
+        active=case != "inactive",
+        verified=case != "unverified",
+        include_account=case != "absent_account",
+        include_credential=case != "absent_credential",
+        fail_account_read=case == "lookup_error",
+    )
+    hasher = _PasswordHasher(
+        accounts_module.PasswordVerificationOutcome(
+            accounts_module.PasswordVerificationStatus.INVALID
+            if case in {"absent_account", "absent_credential", "lookup_error"}
+            else accounts_module.PasswordVerificationStatus.VERIFIED
+        )
+    )
+    events = _SecurityEvents()
+    service = accounts_module.PasswordLoginService(
+        accounts=accounts, credentials=credentials, hasher=hasher, events=events, clock=lambda: _JWT_NOW
+    )
+
+    outcome = await service.authenticate(" USER@EXAMPLE.COM ", "presented secret", now=_JWT_NOW)
+
+    assert isinstance(outcome, expected_type)
+    assert hasher.calls == [(expected_hash_arg, "presented secret")]
+    if case == "success":
+        assert events.events[-1].outcome == "verified"
+
+
+async def test_password_login_rehashes_password_via_credential_store_compare_and_update() -> None:
+    replacement = "$argon2id$upgraded-hash"
+    accounts, credentials = await _seed_password_stores()
+    hasher = _PasswordHasher(
+        accounts_module.PasswordVerificationOutcome(
+            accounts_module.PasswordVerificationStatus.VERIFIED, replacement_hash=replacement
+        )
+    )
+    service = accounts_module.PasswordLoginService(
+        accounts=accounts, credentials=credentials, hasher=hasher, clock=lambda: _JWT_NOW
+    )
+
+    outcome = await service.authenticate("user@example.com", "presented secret", now=_JWT_NOW)
+
+    assert isinstance(outcome, accounts_module.LocalAccountState)
+    stored = await credentials.get("account-1", "password", "password")
+    assert stored is not None
+    assert stored.version == 1
+    assert stored.data == {"password_hash": replacement}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"accounts": object()},
+        {"credentials": object()},
+        {"hasher": object()},
+        {"normalizer": None},
+        {"rate_limits": object()},
+        {"events": object()},
+        {"clock": None},
+        {"event_ids": None},
+    ],
+)
+def test_password_login_rejects_invalid_configuration(kwargs: dict[str, object]) -> None:
+    values = {
+        "accounts": testing_module.InMemoryAccountStore(),
+        "credentials": testing_module.InMemoryCredentialStore(),
+        "hasher": _PasswordHasher(),
+        **kwargs,
+    }
+
+    with pytest.raises(ImproperlyConfiguredException, match="Password login"):
+        accounts_module.PasswordLoginService(**values)  # type: ignore[arg-type]
 
 
 def _password_proof(
@@ -733,7 +1044,9 @@ async def test_password_change_requires_account_epoch_bound_recent_proof(
     proof: accounts_module.PasswordReauthenticationProof, now: datetime, *, accepted: bool
 ) -> None:
     store = _PasswordStore()
-    service = accounts_module.PasswordChangeService(accounts=store, hasher=_PasswordHasher())
+    service = accounts_module.PasswordChangeService(
+        accounts=store, credentials=testing_module.InMemoryCredentialStore(), hasher=_PasswordHasher()
+    )
 
     outcome = await service.change("account-1", "correct horse battery staple", proof=proof, now=now)
 
@@ -762,7 +1075,12 @@ async def test_password_change_requires_account_epoch_bound_recent_proof(
     ],
 )
 def test_password_change_rejects_invalid_configuration(kwargs: dict[str, object]) -> None:
-    values = {"accounts": _PasswordStore(), "hasher": _PasswordHasher(), **kwargs}
+    values = {
+        "accounts": _PasswordStore(),
+        "credentials": testing_module.InMemoryCredentialStore(),
+        "hasher": _PasswordHasher(),
+        **kwargs,
+    }
 
     with pytest.raises(ImproperlyConfiguredException, match="Password change"):
         accounts_module.PasswordChangeService(**values)  # type: ignore[arg-type]
@@ -804,6 +1122,7 @@ async def test_password_change_fails_closed_before_or_after_the_atomic_boundary(
     cleanup = _CredentialCleanup()
     service = accounts_module.PasswordChangeService(
         accounts=store,
+        credentials=testing_module.InMemoryCredentialStore(),
         hasher=hasher,
         password_policy=accounts_module.PasswordPolicy(
             compromised=_unavailable_password_check if case == "policy_failure" else None
@@ -857,7 +1176,12 @@ async def test_password_change_rebinds_only_current_session_at_new_epoch_and_rev
     store = _PasswordStore()
     cleanup = _CredentialCleanup()
     service = accounts_module.PasswordChangeService(
-        accounts=store, hasher=_PasswordHasher(), sessions=cleanup, refresh_tokens=cleanup, event_ids=lambda: "event-1"
+        accounts=store,
+        credentials=testing_module.InMemoryCredentialStore(),
+        hasher=_PasswordHasher(),
+        sessions=cleanup,
+        refresh_tokens=cleanup,
+        event_ids=lambda: "event-1",
     )
 
     outcome = await service.change(
@@ -893,7 +1217,11 @@ async def test_password_change_compromise_admin_and_bearer_paths_revoke_every_lo
     store = _PasswordStore()
     cleanup = _CredentialCleanup()
     service = accounts_module.PasswordChangeService(
-        accounts=store, hasher=_PasswordHasher(), sessions=cleanup, refresh_tokens=cleanup
+        accounts=store,
+        credentials=testing_module.InMemoryCredentialStore(),
+        hasher=_PasswordHasher(),
+        sessions=cleanup,
+        refresh_tokens=cleanup,
     )
 
     if operation == "force_reset":
@@ -920,7 +1248,11 @@ async def test_concurrent_password_changes_allow_exactly_one_epoch_compare_and_b
     store = _PasswordStore()
     cleanup = _CredentialCleanup()
     service = accounts_module.PasswordChangeService(
-        accounts=store, hasher=_PasswordHasher(), sessions=cleanup, refresh_tokens=cleanup
+        accounts=store,
+        credentials=testing_module.InMemoryCredentialStore(),
+        hasher=_PasswordHasher(),
+        sessions=cleanup,
+        refresh_tokens=cleanup,
     )
     outcomes: list[object] = []
 
@@ -952,7 +1284,9 @@ async def test_password_change_never_wraps_security_epoch(
 ) -> None:
     store = _PasswordStore(security_epoch=epoch)
     hasher = _PasswordHasher()
-    service = accounts_module.PasswordChangeService(accounts=store, hasher=hasher)
+    service = accounts_module.PasswordChangeService(
+        accounts=store, credentials=testing_module.InMemoryCredentialStore(), hasher=hasher
+    )
 
     outcome = await service.change(
         "account-1", "correct horse battery staple", proof=_password_proof(security_epoch=epoch), now=_JWT_NOW
@@ -970,7 +1304,11 @@ async def test_committed_password_change_survives_best_effort_cleanup_failure(
     store = _PasswordStore()
     cleanup = _CredentialCleanup(failures=frozenset({failure}))
     service = accounts_module.PasswordChangeService(
-        accounts=store, hasher=_PasswordHasher(), sessions=cleanup, refresh_tokens=cleanup
+        accounts=store,
+        credentials=testing_module.InMemoryCredentialStore(),
+        hasher=_PasswordHasher(),
+        sessions=cleanup,
+        refresh_tokens=cleanup,
     )
     rebind = failure in {"others", "rebind"}
 
@@ -1038,6 +1376,9 @@ async def test_argon2_password_hasher_requires_argon2_extra_while_custom_hasher_
     backend = testing_module.InMemorySecurityBackend()
     config = accounts_module.LocalAuth.session(
         accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        store=backend.store,
         secrets=accounts_module.LocalAuthSecrets.session(purpose_token_pepper=b"p" * 32),
         binding=accounts_module.SessionBindingConfig(pepper=b"s" * 32),
         password_hasher=_PasswordHasher(),

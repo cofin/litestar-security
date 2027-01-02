@@ -8,10 +8,12 @@ providers and tests while staying deliberately omitted from ``__all__``.
 from litestar_security.providers._internal import JSONValue
 from litestar_security.providers.jwt._bearer import (
     BearerSlotSelector,
+    BearerSource,
+    BearerSourceItem,
     BearerTokenSlot,
     CompositeBearerConfig,
     OpaqueTokenSlot,
-    extend_composite_bearer,
+    compose_bearer_sources,
 )
 from litestar_security.providers.jwt._capabilities import VerifiedCapability
 from litestar_security.providers.jwt._claims import JWTAlgorithm as JWTAlgorithm
@@ -40,6 +42,8 @@ from litestar_security.providers.jwt._verification import parse_unverified_jwt_r
 
 __all__ = (
     "BearerSlotSelector",
+    "BearerSource",
+    "BearerSourceItem",
     "BearerTokenSlot",
     "CompositeBearerConfig",
     "JSONValue",
@@ -62,7 +66,7 @@ __all__ = (
     "VerifiedCapability",
     "build_access_token_claims",
     "build_local_jwks_handler",
-    "extend_composite_bearer",
+    "compose_bearer_sources",
     "normalize_opaque_verifier",
     "normalize_signer",
     "normalize_verifier",

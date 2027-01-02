@@ -21,7 +21,7 @@ from litestar_security.providers.jwt._internal import (
 
 __all__ = ("CAPABILITY_TOKEN_TYPE", "VerifiedCapability")
 
-CAPABILITY_TOKEN_TYPE = "capability+jwt"  # noqa: S105 - JOSE typ identifier, not a credential
+CAPABILITY_TOKEN_TYPE = "capability+jwt"  # noqa: S105
 _CAPABILITY_CLOCK_SKEW = timedelta(seconds=30)
 _CAPABILITY_MAXIMUM_LIFETIME = timedelta(hours=24)
 _MAXIMUM_APPLICATION_CLAIM_DEPTH = 32
@@ -91,7 +91,7 @@ def validate_capability_header(header: Mapping[str, JSONValue]) -> tuple[JWTAlgo
     return cast("JWTAlgorithm", algorithm), key_id
 
 
-def build_capability_claims(  # noqa: PLR0913 - explicit claim construction inputs remain cohesive
+def build_capability_claims(
     *,
     issuer: str,
     purpose: str,
@@ -131,7 +131,7 @@ def build_capability_claims(  # noqa: PLR0913 - explicit claim construction inpu
     return payload
 
 
-def normalize_capability_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+def normalize_capability_claims(  # noqa: PLR0911
     payload: Mapping[str, JSONValue], *, purpose: str, audience: str, issuer: str, now: datetime
 ) -> VerifiedCapability | InvalidCredentials:
     """Normalize verified capability claims into one sanitized outcome."""
@@ -196,19 +196,19 @@ def normalize_capability_claims(  # noqa: PLR0911 - preserve explicit sanitized 
 def _copy_json(value: object, *, depth: int = 1) -> JSONValue:
     if depth > _MAXIMUM_APPLICATION_CLAIM_DEPTH:
         raise_value("Capability application claims must be bounded JSON values")
-    if value is None or value.__class__ in (bool, int, str):
-        return value  # pyright: ignore[reportReturnType] - exact runtime classes are narrowed above
-    if value.__class__ is float:
-        if not isfinite(value):  # pyright: ignore[reportArgumentType] - exact float class is required above
+    if value is None or type(value) in (bool, int, str):
+        return cast("bool | int | str | None", value)
+    if type(value) is float:
+        if not isfinite(value):
             raise_value("Capability application claims must be finite JSON values")
-        return value  # pyright: ignore[reportReturnType] - exact float class is required above
-    if value.__class__ is list:
+        return value
+    if type(value) is list:
         return [_copy_json(item, depth=depth + 1) for item in cast("list[object]", value)]
-    if value.__class__ is dict:
+    if type(value) is dict:
         copied: dict[str, JSONValue] = {}
         for key, item in cast("dict[object, object]", value).items():
-            if key.__class__ is not str:
+            if type(key) is not str:
                 raise_value("Capability application claims must use JSON object keys")
-            copied[key] = _copy_json(item, depth=depth + 1)  # pyright: ignore[reportArgumentType] - exact str key
+            copied[key] = _copy_json(item, depth=depth + 1)
         return copied
     return raise_value("Capability application claims must be JSON values")

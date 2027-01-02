@@ -12,7 +12,7 @@ from typing import ClassVar, get_type_hints
 
 import pytest
 from litestar import Controller
-from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException
+from litestar.exceptions import NotAuthorizedException
 from litestar.serialization import encode_json
 
 import litestar_security
@@ -20,9 +20,8 @@ import litestar_security._openapi as openapi_module
 import litestar_security._typing as typing_module
 import litestar_security.authentication as authentication_module
 import litestar_security.typing as public_typing
-from litestar_security import CSRF_REQUIRED_OPT_KEY, PublicController, SecureController, exclude
+from litestar_security import CSRF_REQUIRED_OPT_KEY, exclude
 from litestar_security.accounts._mfa import StepUpCredential
-from litestar_security.authentication import public, required
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -59,6 +58,10 @@ class _Session:
 def test_typing_public_surface_reexports_the_private_implementation() -> None:
     assert public_typing.__all__ == typing_module.__all__
     assert all(getattr(public_typing, name) is getattr(typing_module, name) for name in public_typing.__all__)
+    assert public_typing.HTTPX_INSTALLED is typing_module.HTTPX_INSTALLED
+    assert public_typing.HTTPX2_INSTALLED is typing_module.HTTPX2_INSTALLED
+    assert public_typing.Never is typing_module.Never
+    assert public_typing.Self is typing_module.Self
 
 
 @pytest.mark.parametrize(
@@ -66,6 +69,8 @@ def test_typing_public_surface_reexports_the_private_implementation() -> None:
     [
         ("argon2", None, "Install it with 'pip install litestar-security[argon2]' or 'pip install argon2-cffi'."),
         ("click", None, "Install it with 'pip install litestar-security[cli]' or 'pip install click'."),
+        ("httpx", None, "Install it with 'pip install litestar-security[httpx]' or 'pip install httpx'."),
+        ("httpx2", None, "Install it with 'pip install litestar-security[httpx2]' or 'pip install httpx2'."),
         ("pyotp", None, "Install it with 'pip install litestar-security[mfa]' or 'pip install PyOTP'."),
         ("webauthn", None, "Install it with 'pip install litestar-security[passkeys]' or 'pip install webauthn'."),
         ("jwt", None, "Install it with 'pip install PyJWT'."),
@@ -174,6 +179,8 @@ def test_typing_facade_optional_dependency_helpers(monkeypatch: pytest.MonkeyPat
     assert bool(public_typing.PYOTP_INSTALLED) is True
     assert bool(public_typing.WEBAUTHN_INSTALLED) is True
     assert repr(public_typing.ARGON2_INSTALLED) == "OptionalDependencyFlag(module='argon2', status='available')"
+    assert "module='httpx'" in repr(public_typing.HTTPX_INSTALLED)
+    assert "module='httpx2'" in repr(public_typing.HTTPX2_INSTALLED)
 
     missing_flag = public_typing.OptionalDependencyFlag("litestar_security_missing_optional_pkg")
     assert bool(missing_flag) is False
@@ -189,8 +196,37 @@ def test_typing_facade_optional_dependency_helpers(monkeypatch: pytest.MonkeyPat
     public_typing.reset_dependency_cache("litestar_security_missing_optional_pkg")
     public_typing.reset_dependency_cache()
     assert public_typing.resolve_optional_attr("pyotp", None, "fallback") is import_module("pyotp")
-    assert "Argon2PasswordHasherEngine" in dir(public_typing)
-    assert "Argon2PasswordHasherEngine" in dir(typing_module)
+    assert public_typing.__all__ == typing_module.__all__
+    for hook in ("__getattr__", "__dir__"):
+        assert hook not in vars(public_typing), hook
+        assert hook not in vars(typing_module), hook
+    for removed_name in (
+        "CRYPTOGRAPHY_INSTALLED",
+        "JWT_INSTALLED",
+        "MSGSPEC_INSTALLED",
+        "OAUTH_ROOT_EXPORTS",
+        "OAUTH_PROVIDER_EXPORTS",
+        "import_optional_attribute",
+        "_LAZY_EXPORTS",
+        "_unavailable_argon2",
+        "_unavailable_webauthn",
+        "Argon2PasswordHasherEngine",
+        "_Argon2ParametersShim",
+        "_Argon2EngineShim",
+        "_Argon2TypeShim",
+        "_PyOTPShim",
+        "_WebAuthnAttestationConveyanceShim",
+        "_WebAuthnAttestationFormatShim",
+        "_WebAuthnAuthenticatorSelectionShim",
+        "_WebAuthnCOSEAlgorithmShim",
+        "_WebAuthnCredentialDeviceTypeShim",
+        "_WebAuthnResidentKeyShim",
+        "_WebAuthnUserVerificationShim",
+    ):
+        assert not hasattr(public_typing, removed_name), removed_name
+        assert not hasattr(typing_module, removed_name), removed_name
+        assert removed_name not in dir(public_typing), removed_name
+        assert removed_name not in dir(typing_module), removed_name
 
     unknown_name = "unknown_export"
     with pytest.raises(AttributeError, match="has no attribute 'unknown_export'"):
@@ -200,6 +236,10 @@ def test_typing_facade_optional_dependency_helpers(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setitem(sys.modules, "argon2", None)
     assert bool(public_typing.ARGON2_INSTALLED) is False
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    assert bool(public_typing.HTTPX_INSTALLED) is False
+    monkeypatch.setitem(sys.modules, "httpx2", None)
+    assert bool(public_typing.HTTPX2_INSTALLED) is False
 
 
 def test_principal_supports_anonymous_user_and_service_states() -> None:
@@ -270,11 +310,7 @@ def test_evidence_normalizes_utc_and_preserves_assurance_details() -> None:
     [
         {"mechanism": "", "slot": "header", "authenticated_at": datetime.now(timezone.utc)},
         {"mechanism": "local", "slot": " ", "authenticated_at": datetime.now(timezone.utc)},
-        {
-            "mechanism": "local",
-            "slot": "session",
-            "authenticated_at": datetime(2026, 7, 26),  # noqa: DTZ001
-        },
+        {"mechanism": "local", "slot": "session", "authenticated_at": datetime(2026, 7, 26)},  # noqa: DTZ001
         {
             "mechanism": "local",
             "slot": "session",
@@ -510,46 +546,6 @@ def test_package_root_exports_its_foundational_contract() -> None:
     assert openapi_module.__all__ == ()
 
 
-def test_typed_controllers_compile_auth_at_class_definition_time() -> None:
-    """Typed controllers preserve native opt layering without constructing an app."""
-
-    class Basic(SecureController):
-        pass
-
-    class WithExtraOpt(SecureController):
-        opt: ClassVar = {"csrf_required": True}  # type: ignore[misc]
-
-    class Grandchild(SecureController):
-        auth: ClassVar = required("bearer")
-
-    class Inherited(Grandchild):
-        pass
-
-    class Redeclared(Grandchild):
-        auth: ClassVar = required("session")
-
-    assert Basic.opt == {"auth": SecureController.auth}
-    assert WithExtraOpt.opt == {"csrf_required": True, "auth": SecureController.auth}
-    assert Inherited.opt == {"auth": required("bearer")}
-    assert Redeclared.opt == {"auth": required("session")}
-    assert PublicController.opt == {"auth": public()}
-
-
-def test_typed_controllers_reject_own_explicit_opt_auth() -> None:
-    """An own ``opt['auth']`` is ambiguous with the typed class attribute."""
-
-    with pytest.raises(ImproperlyConfiguredException, match="declares both"):
-
-        class WithExplicitOpt(SecureController):
-            opt: ClassVar = {"auth": required("bearer")}  # type: ignore[misc]
-
-    with pytest.raises(ImproperlyConfiguredException, match="declares both"):
-
-        class WithBoth(SecureController):
-            auth: ClassVar = required("session")
-            opt: ClassVar = {"auth": required("bearer")}  # type: ignore[misc]
-
-
 def test_plain_controller_auth_attribute_remains_inert() -> None:
     """The helper must not alter ordinary Litestar controller class behavior."""
 
@@ -562,11 +558,18 @@ def test_plain_controller_auth_attribute_remains_inert() -> None:
 
 def test_provider_package_declares_crypto_dependency_without_duplicates() -> None:
     declared = tuple(requirement.lower().replace(" ", "") for requirement in requires("litestar-security") or ())
+    package_names = [
+        requirement.split(";", 1)[0].split("[", 1)[0].split(">=", 1)[0].split("==", 1)[0] for requirement in declared
+    ]
 
+    assert len(package_names) == len(set(package_names))
     assert any(requirement.startswith("pyjwt[crypto]") and ">=2.13" in requirement for requirement in declared)
+    assert all(
+        not requirement.startswith(("anyio", "cryptography", "msgspec", "typing-extensions"))
+        for requirement in declared
+    )
     httpx_requirements = tuple(requirement for requirement in declared if requirement.startswith("httpx"))
-    assert httpx_requirements == ("httpx2>=2.14.0",)
-    assert all(not requirement.startswith("cryptography") for requirement in declared)
+    assert sorted(httpx_requirements) == ["httpx2>=2.14.0;extra=='httpx2'", "httpx>=0.28.1;extra=='httpx'"]
     assert import_module("cryptography")
     assert import_module("jwt")
 
@@ -619,13 +622,7 @@ import litestar_security
 import litestar_security.accounts as accounts
 
 for name in litestar_security.__all__:
-    resolved = getattr(litestar_security, name)
-    eager = (
-        getattr(import_module("litestar_security.providers"), name)
-        if name in litestar_security._OAUTH_EXPORTS
-        else litestar_security.__dict__[name]
-    )
-    assert resolved is eager, name
+    assert getattr(litestar_security, name) is litestar_security.__dict__[name], name
 
 for name in accounts.__all__:
     resolved = getattr(accounts, name)
@@ -672,35 +669,6 @@ def test_lazy_export_packages_reject_unknown_attributes(module_name: str) -> Non
 
 
 @pytest.mark.parametrize(
-    ("missing_dependency", "dependencies", "expected_exception"),
-    [
-        ("optional_dependency", frozenset({"optional_dependency"}), typing_module.MissingDependencyError),
-        ("unrelated_dependency", frozenset({"optional_dependency"}), ModuleNotFoundError),
-    ],
-)
-def test_import_optional_attribute_only_translates_declared_missing_dependencies(
-    monkeypatch: pytest.MonkeyPatch,
-    missing_dependency: str,
-    dependencies: frozenset[str],
-    expected_exception: type[Exception],
-) -> None:
-    def raise_missing_module(_module_name: str) -> None:
-        raise ModuleNotFoundError(name=missing_dependency)
-
-    monkeypatch.setattr(typing_module, "import_module", raise_missing_module)
-
-    with pytest.raises(expected_exception) as error:
-        typing_module.import_optional_attribute("feature.module", "export", extras="feature", dependencies=dependencies)
-
-    if expected_exception is typing_module.MissingDependencyError:
-        expected_message = (
-            "Package 'optional_dependency' is not installed but is required for this feature. "
-            "Install it with 'pip install litestar-security[feature]' or 'pip install optional_dependency'."
-        )
-        assert str(error.value) == expected_message
-
-
-@pytest.mark.parametrize(
     ("blocked_dependency", "expected_extra"), [("argon2", "argon2"), ("pyotp", "mfa"), ("webauthn", "passkeys")]
 )
 def test_accounts_lazy_extra_exports_isolate_missing_dependencies(blocked_dependency: str, expected_extra: str) -> None:
@@ -710,8 +678,11 @@ import sys
 from importlib import import_module
 
 sys.modules[{blocked_dependency!r}] = None
+from litestar.stores.memory import MemoryStore
+
+from litestar_security import SecretKey
 import litestar_security.accounts as accounts
-from litestar_security.testing import InMemoryMFALoginChallengeStore, InMemoryMFAStore
+from litestar_security.testing import InMemoryCredentialStore
 
 assert not hasattr(accounts, "_OPTIONAL_EXPORTS")
 for name in accounts.__all__:
@@ -733,15 +704,19 @@ controllers = import_module("litestar_security.accounts.controllers")
 for name in controllers.__all__:
     assert getattr(controllers, name) is not None
 
-protector = accounts.AESGCMSecretProtector(active_key=accounts.SecretProtectorKey("v1", b"k" * 32))
+protector = accounts.AESGCMSecretProtector(active_key=SecretKey("v1", b"k" * 32))
 factories = {{
     "argon2": (
         lambda: accounts.Argon2PasswordHasher(),
         lambda: asyncio.run(accounts.Argon2PasswordHasher.create()),
     ),
     "pyotp": (
-        lambda: accounts.MFAService(store=InMemoryMFAStore(), secret_protector=protector),
-        lambda: accounts.MFALoginService(store=InMemoryMFALoginChallengeStore(), mfa=object(), pepper=b"p" * 32),
+        lambda: accounts.MFAService(
+            credentials=InMemoryCredentialStore(), store=MemoryStore(), secret_protector=protector
+        ),
+        lambda: accounts.MFALoginService(
+            store=MemoryStore(), credentials=InMemoryCredentialStore(), mfa=object(), pepper=b"p" * 32
+        ),
     ),
     "webauthn": (lambda: accounts.PyWebAuthnVerifier(),),
 }}
@@ -768,17 +743,40 @@ import asyncio
 import sys
 sys.modules[{blocked_dependency!r}] = None
 
+from litestar.stores.memory import MemoryStore
+
 import litestar_security.testing as testing
-from litestar_security.testing import InMemoryLocalAccountStore, InMemorySecurityBackend
+from litestar_security.testing import InMemoryCredentialStore, InMemorySecurityBackend
 
 backend = InMemorySecurityBackend()
 assert backend.accounts is not None
-assert testing.assert_session_registry_conformance is not None
-asyncio.run(testing.assert_mfa_store_conformance(testing.InMemoryMFAStore))
-asyncio.run(testing.assert_mfa_login_challenge_store_conformance(testing.InMemoryMFALoginChallengeStore))
-asyncio.run(testing.assert_passkey_store_conformance(testing.InMemoryPasskeyStore))
-asyncio.run(testing.assert_step_up_store_conformance(testing.InMemoryStepUpStore))
-asyncio.run(testing.assert_webauthn_challenge_store_conformance(testing.InMemoryWebAuthnChallengeStore))
+assert backend.credentials is not None
+assert backend.sessions is not None
+assert backend.refresh_tokens is not None
+assert backend.invitations is not None
+assert backend.store is not None
+
+
+async def seed_invitation(store, digest, expires_at):
+    store.seed(digest, expires_at=expires_at)
+
+
+def seeded_refresh_store():
+    store_backend = InMemorySecurityBackend()
+    store_backend.accounts.seed_account(
+        account_id="conformance-account", normalized_identifier="conformance-account@example.com"
+    )
+    return store_backend.refresh_tokens
+
+
+asyncio.run(testing.assert_security_store_conformance(MemoryStore))
+asyncio.run(testing.assert_account_store_conformance(lambda: InMemorySecurityBackend().accounts))
+asyncio.run(testing.assert_credential_store_conformance(InMemoryCredentialStore))
+asyncio.run(testing.assert_session_store_conformance(lambda: InMemorySecurityBackend().sessions))
+asyncio.run(testing.assert_refresh_store_conformance(seeded_refresh_store))
+asyncio.run(
+    testing.assert_invitation_store_conformance(lambda: InMemorySecurityBackend().invitations, seed=seed_invitation)
+)
 """
     result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603
     assert result.returncode == 0, result.stderr
@@ -820,3 +818,21 @@ print(json.dumps(fields))
     assert fallback_fields == canonical_fields, (
         "the pyotp-absent StepUpCredential mirror must match the canonical wire struct field-for-field"
     )
+
+
+def test_imports_succeed_without_any_http_backend() -> None:
+    script = """
+import sys
+
+sys.modules["httpx"] = None
+sys.modules["httpx2"] = None
+
+import litestar_security
+import litestar_security.providers
+import litestar_security.testing
+
+assert litestar_security.providers.HTTPTransport is not None
+assert litestar_security.testing.FakeOAuthHTTPTransport is not None
+"""
+    result = run([sys.executable, "-c", script], check=False, capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr

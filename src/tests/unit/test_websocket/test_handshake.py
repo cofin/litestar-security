@@ -23,7 +23,7 @@ def _connection(*, headers: tuple[tuple[bytes, bytes], ...] = (), query_string: 
 @pytest.mark.parametrize("uses_cookie_credentials", [True, False])
 def test_exact_allowed_origin_is_preserved_for_cookie_and_header_transports(
     origin: str,
-    uses_cookie_credentials: bool,  # noqa: FBT001 - parametrized transport-state matrix
+    uses_cookie_credentials: bool,  # noqa: FBT001
 ) -> None:
     config = WebSocketSecurityConfig(
         allowed_origins=frozenset({"https://trusted.example"}),
@@ -193,7 +193,7 @@ def test_handshake_parses_raw_headers_and_query_once() -> None:
         uses_cookie_credentials=True,
     )
 
-    assert handshake.connect_token == "secret"  # noqa: S105 - the fixture value under assertion
+    assert handshake.connect_token == "secret"  # noqa: S105
     assert scope.reads == {"headers": 1, "query_string": 1}
     assert scope.header_values.iterations == 1
 

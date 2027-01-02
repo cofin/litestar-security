@@ -28,13 +28,14 @@ import importlib
 import json
 import pickle
 from dataclasses import FrozenInstanceError
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import msgspec
 import pytest
 
 import litestar_security
-from litestar_security import Principal, any_of, authentication
+from litestar_security import Principal, RateLimitRule, RouteSecurity, any_of, authentication
 from litestar_security._internal import FrozenDict
 from litestar_security.accounts import LifecycleAccepted, PasswordPolicy
 from litestar_security.headers import SecurityHeadersConfig
@@ -68,7 +69,6 @@ MODULES: tuple[str, ...] = (
 )
 
 MUTABLE_SERVICES: frozenset[str] = frozenset({
-    "litestar_security.InMemoryWebSocketConnectTokenStore",
     "litestar_security.SecurityConfig",
     "litestar_security.accounts.MFAService",
     "litestar_security.accounts.NativeSessionAuth",
@@ -91,23 +91,43 @@ PRIVATE_RUNTIME_NAMES: tuple[str, ...] = (
     "_AuthenticationEvaluator",
 )
 
+UNSLOTTED_FRAMEWORK_SUBCLASSES: frozenset[str] = frozenset({"litestar_security.RouteSecurity"})
+
 REMOVED_PUBLIC_NAMES: frozenset[str] = frozenset({
+    "EPHEMERAL_STORE_NAME",
     "APIKeyRecord",
     "AssertionRecordStatus",
     "ConsumeOutcome",
     "ConsumeStatus",
+    "EphemeralStore",
+    "InMemoryLocalAccountStore",
+    "InMemoryMFALoginChallengeStore",
+    "InMemoryMFAStore",
+    "InMemoryOIDCSessionLogoutStore",
+    "InMemoryPasskeyStore",
+    "InMemoryStepUpStore",
+    "InMemoryWebAuthnChallengeStore",
+    "InMemoryWebSocketConnectTokenStore",
     "InvalidWebAuthnResponseError",
     "JWKSCacheEntry",
     "JWKSFetchRequest",
     "JWKSFetchResponse",
     "LocalAccountRecord",
+    "LoginMethodStore",
+    "MemoryEphemeralStore",
+    "MemoryOAuthAccountStore",
+    "MemoryOAuthTransactionStore",
+    "OAuthAccountStore",
     "OAuthHTTPRequest",
     "OAuthLoginResolution",
     "OAuthRevocationRetryStore",
     "OAuthRouteService",
     "OAuthRouteStatus",
     "PasskeyRecord",
+    "PublicController",
     "RequestAuthenticator",
+    "WebSocketConnectTokenStore",
+    "extend_composite_bearer",
     "require_all_of",
     "require_any_of",
     "require_assurance",
@@ -120,6 +140,8 @@ REMOVED_PUBLIC_NAMES: frozenset[str] = frozenset({
     "require_team_role",
     "require_tenant",
     "RouteStatus",
+    "SecureController",
+    "SecurityRouteConfig",
     "SessionRecord",
     "StepUpRecord",
     "TokenVault",
@@ -183,6 +205,9 @@ def test_public_dataclasses_declare_their_own_slots(name: str, cls: type) -> Non
     than requiring ``__slots__`` to exist, making this explicit declaration check
     complementary.
     """
+    if name in UNSLOTTED_FRAMEWORK_SUBCLASSES:
+        assert "__slots__" not in cls.__dict__, f"{name} must stay unslotted for Litestar 3 slotscheck parity"
+        return
     assert "__slots__" in cls.__dict__, f"{name} must declare its own __slots__"
 
 
@@ -252,6 +277,59 @@ def test_private_runtime_names_are_not_exported() -> None:
 
 
 @pytest.mark.parametrize(
+    "name",
+    [
+        "AESGCMOAuthTransactionProtector",
+        "AppleClientSecretSigner",
+        "AppleNativeExchange",
+        "AppleNativeExchangeOutcome",
+        "AppleNativeUser",
+        "AppleOAuthProvider",
+        "AppleServerNotification",
+        "AppleServerNotificationEventType",
+        "AppleServerNotificationPayload",
+        "AppleServerNotificationVerifier",
+        "AppleUserName",
+        "AppleUserProfile",
+        "GitHubOAuthProvider",
+        "OAuthAccountService",
+        "OAuthCallbackOutcome",
+        "OAuthConfig",
+        "OAuthConfirmation",
+        "OAuthFormPostCallback",
+        "OAuthLifecycle",
+        "OAuthLoginOutcome",
+        "OAuthProvider",
+        "OAuthReauthenticationOutcome",
+        "OAuthReauthenticationProvider",
+        "OAuthRevalidationOutcome",
+        "OAuthTransactionProtectorKey",
+        "OIDCReauthenticationPolicy",
+    ],
+)
+def test_root_package_omits_oauth_reexports_while_providers_retain_them(name: str) -> None:
+    providers = importlib.import_module("litestar_security.providers")
+    oauth = importlib.import_module("litestar_security.providers.oauth")
+
+    assert not hasattr(litestar_security, name)
+    assert name not in litestar_security.__all__
+    assert hasattr(providers, name)
+    assert getattr(providers, name) is getattr(oauth, name)
+
+
+@pytest.mark.parametrize("name", ["BlockingIntegration", "NoOpSecurityMetrics", "SecurityMetrics", "WorkerLimits"])
+def test_workers_exports_are_not_reexported_from_config_or_providers(name: str) -> None:
+    config = importlib.import_module("litestar_security.config")
+    providers = importlib.import_module("litestar_security.providers")
+    workers = importlib.import_module("litestar_security.workers")
+
+    assert name in workers.__all__
+    assert name not in config.__all__
+    assert name not in providers.__all__
+    assert (name in litestar_security.__all__) is (name == "BlockingIntegration")
+
+
+@pytest.mark.parametrize(
     "mutate",
     [
         lambda mapping: mapping.__init__({"b": 2}),
@@ -288,7 +366,7 @@ def test_empty_frozen_dict_rejects_reinitialization() -> None:
 
 @pytest.mark.parametrize(
     "duplicate",
-    [copy.copy, copy.deepcopy, lambda mapping: pickle.loads(pickle.dumps(mapping))],  # noqa: S301 - round-trips a value built in this test
+    [copy.copy, copy.deepcopy, lambda mapping: pickle.loads(pickle.dumps(mapping))],  # noqa: S301
     ids=["copy", "deepcopy", "pickle"],
 )
 def test_frozen_dict_copies_stay_frozen_and_serialize_as_objects(
@@ -304,3 +382,15 @@ def test_frozen_dict_copies_stay_frozen_and_serialize_as_objects(
     assert copied == {"a": 1}
     assert json.loads(json.dumps(copied)) == {"a": 1}
     assert msgspec.json.decode(msgspec.json.encode(copied)) == {"a": 1}
+
+
+def test_route_security_is_frozen_and_rate_limit_rule_is_frozen_and_slotted() -> None:
+    route_security = RouteSecurity.public()
+    with pytest.raises(FrozenInstanceError):
+        route_security.replace_require = True  # type: ignore[misc]
+
+    limit = RateLimitRule(limit=5, window=timedelta(seconds=30))
+    assert "__slots__" in RateLimitRule.__dict__
+    assert not hasattr(limit, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        limit.limit = 10  # type: ignore[misc]

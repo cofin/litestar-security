@@ -1,12 +1,17 @@
 """Positive strict-typing fixture for the public typing helpers."""
 
+import sys
 from dataclasses import dataclass
-from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar, cast
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, cast
 
 from litestar import Controller, Litestar, Router, get
 from litestar.di import NamedDependency
-from typing_extensions import assert_type
+
+if sys.version_info >= (3, 11):
+    from typing import assert_type
+else:
+    from typing_extensions import assert_type
 
 from litestar_security import (
     CSRF_REQUIRED_OPT_KEY,
@@ -19,8 +24,8 @@ from litestar_security import (
     NoCredentials,
     NullSessionHandle,
     Principal,
-    PublicController,
-    SecureController,
+    RateLimitRule,
+    RouteSecurity,
     SecurityContext,
     all_of,
     any_of,
@@ -54,7 +59,6 @@ from litestar_security.providers import (
     OpaqueTokenValidationConfig,
     OpaqueTokenVerifier,
     SyncOpaqueTokenVerifier,
-    extend_composite_bearer,
     normalize_opaque_verifier,
 )
 from litestar_security.providers.oauth import (
@@ -227,14 +231,12 @@ def opaque_bearer_contract(
     _, mixed = CompositeBearerConfig(mechanism_name="bearer", slots=(jwt_slot, opaque_slot)).build(
         jwt_resolver, opaque_resolver=opaque_resolver
     )
-    extended = extend_composite_bearer(jwt_only, opaque_slot, opaque_resolver)
     assert_type(jwt_only.resolver, IdentityResolver[JWTClaims, User])
     assert_type(opaque_only.resolver, IdentityResolver[OpaqueTokenClaims, User])
     assert_type(mixed.resolver, IdentityResolver[JWTClaims | OpaqueTokenClaims, User])
     assert_type(introspection, OAuthIntrospectionVerifier)
     assert_type(google.config.issuer, str)
     assert_type(normalized, OpaqueTokenVerifier)
-    assert_type(extended.scheme_name, str | None)
     return cached, introspection, metadata.introspection_endpoint, metadata.userinfo_endpoint
 
 
@@ -262,7 +264,7 @@ class OwnedOptController(Controller):
     """Type-check controller ownership."""
 
     path = "/controller"
-    opt = {"auth": all_of("session", "api_key")}  # noqa: RUF012 - Litestar controller options are class-owned
+    opt = {"auth": all_of("session", "api_key")}  # noqa: RUF012
     guards = (requires_authenticated(),)
 
     @get("/resource", auth=any_of("session", "api_key"), guards=[requires_scope("resource:read")])
@@ -270,17 +272,22 @@ class OwnedOptController(Controller):
         """Type-check an owned handler override."""
 
 
-class SecureAccounts(SecureController):
-    """Type-check the typed auth attribute."""
-
-    path = "/secure-accounts"
-    auth: ClassVar[AuthenticationPolicy] = required("session")
-
-
-class OpenStatus(PublicController):
-    """Type-check the public default."""
-
-    path = "/status"
+def route_security_contract() -> tuple[RouteSecurity, RouteSecurity, RouteSecurity, RouteSecurity, RouteSecurity]:
+    """Type-check RouteSecurity constructors, merging, and RateLimitRule."""
+    policy: AuthenticationPolicy = required("session")
+    rate_limit = RateLimitRule(limit=10, window=timedelta(seconds=60), operation="read")
+    public_cfg = RouteSecurity.public(rate_limits=(rate_limit,))
+    exempt_cfg = RouteSecurity.exempt(headers=False)
+    required_cfg = RouteSecurity.required("session", require=(requires_authenticated(),), rate_limits=(rate_limit,))
+    optional_cfg = RouteSecurity.optional(policy=policy, replace_require=True)
+    merged_cfg = optional_cfg.merge(required_cfg)
+    assert_type(public_cfg, RouteSecurity)
+    assert_type(exempt_cfg, RouteSecurity)
+    assert_type(required_cfg, RouteSecurity)
+    assert_type(optional_cfg, RouteSecurity)
+    assert_type(merged_cfg, RouteSecurity)
+    assert_type(rate_limit, RateLimitRule)
+    return public_cfg, exempt_cfg, required_cfg, optional_cfg, merged_cfg
 
 
 secure_router = Router(
@@ -290,7 +297,7 @@ secure_router = Router(
     guards=[requires_authenticated()],
 )
 typed_app = Litestar(
-    route_handlers=[secure_router, OwnedOptController, SecureAccounts, OpenStatus],
+    route_handlers=[secure_router, OwnedOptController],
     opt={"auth": required()},
     guards=[requires_authenticated()],
     openapi_config=None,

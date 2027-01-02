@@ -3,8 +3,11 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, is_dataclass, replace
+from datetime import timedelta
+from hashlib import sha256
+from inspect import iscoroutinefunction
 from secrets import token_urlsafe
-from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
@@ -14,13 +17,13 @@ from litestar.exceptions import (
     NotAuthorizedException,
     PermissionDeniedException,
     ServiceUnavailableException,
+    TooManyRequestsException,
     WebSocketException,
 )
 from litestar.middleware import ASGIMiddleware
 from litestar.middleware.session.base import SessionMiddleware
 from litestar.openapi.spec import SecurityScheme
 from litestar.types import ASGIApp, HTTPScope, Message, Receive, Scope, Send
-from typing_extensions import Self
 
 from litestar_security._compat import (
     build_middleware_constraints,
@@ -34,9 +37,13 @@ from litestar_security._internal import (
     RUNTIME_PLAN_OPT_KEY,
     SAFE_HTTP_METHODS,
     FrozenDict,
+    exact_int,
     normalize_name,
     scope_state,
+    strict_text,
 )
+from litestar_security._typing import Self
+from litestar_security._validation import ASCII_CONTROL_LIMIT, bounded_int, exact_bool, exact_str, raise_config
 from litestar_security.context import (
     AuthenticationEvidence,
     AuthorizationSnapshot,
@@ -49,6 +56,8 @@ from litestar_security.context import (
     SessionHandle,
     resolve_authorization,
 )
+from litestar_security.guards import AuthorizationPredicate
+from litestar_security.headers import ROUTE_HEADERS_SCOPE_KEY, SecurityHeadersConfig
 from litestar_security.websocket import (
     WebSocketBinding,
     WebSocketCloseCoordinator,
@@ -62,6 +71,11 @@ from litestar_security.websocket import (
     supervise_websocket_lifetime,
     websocket_policy_fingerprint,
 )
+
+if TYPE_CHECKING:
+    from litestar.handlers.base import BaseRouteHandler
+
+    from litestar_security._store import _SecurityStore
 
 __all__ = (
     "CSRF_REQUIRED_OPT_KEY",
@@ -80,11 +94,14 @@ __all__ = (
     "MechanismRequirement",
     "NoCredentials",
     "PresentedCredential",
+    "RateLimitRule",
     "VerificationUnavailable",
     "all_of",
     "any_of",
     "at_least",
+    "cookie_mechanism",
     "exclude",
+    "header_mechanism",
     "mechanism",
     "optional",
     "public",
@@ -119,7 +136,42 @@ _ResolverClaimsT_contra = TypeVar("_ResolverClaimsT_contra", contravariant=True)
 _AUTHENTICATION_UNAVAILABLE = "Authentication service unavailable"
 
 
-_LITESTAR_INTERNAL_ERROR_CLOSE = 4500
+_LITESTAR_GUARD_CLOSE_CODES = frozenset({1011, 4401, 4403, 4500})
+
+
+_GUARD_DENIAL_REASONS = frozenset({
+    "Authentication required",
+    "Permission denied",
+    "Not Authorized",
+    "Permission Denied",
+})
+
+
+_MAX_RATE_LIMIT = 1_000_000
+
+
+_MAX_RATE_LIMIT_WINDOW = timedelta(days=1)
+
+
+_MAX_RATE_LIMIT_OPERATION_LENGTH = 512
+
+
+_MAX_RATE_LIMIT_COST = 1_000
+
+
+_VALID_RATE_LIMIT_KEYS = ("ip", "subject", "ip_and_subject")
+
+
+_ASCII_DELETE = 127
+
+
+_DEFAULT_HEADER_MAX_BYTES = 8_192
+
+
+_DEFAULT_COOKIE_MAX_BYTES = 4_096
+
+
+_MAX_CREDENTIAL_BYTES = 65_536
 
 
 AUTH_POLICY_OPT_KEY = "auth"
@@ -534,6 +586,199 @@ class AuthenticationMechanism(Generic[CredentialT, ClaimsT, UserT]):
         object.__setattr__(self, "additional_security_schemes", FrozenDict(additional))
 
 
+@dataclass(slots=True)
+class _BoundCredentialSlot(Generic[CredentialT]):
+    """Wrap an authenticator's extractor under its normalized slot name."""
+
+    name: str
+    extractor: Callable[[ASGIConnection[Any, Any, Any, Any]], CredentialExtraction[CredentialT]]
+
+    def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> CredentialExtraction[CredentialT]:
+        return self.extractor(connection)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(character) < ASCII_CONTROL_LIMIT or ord(character) == _ASCII_DELETE for character in value)
+
+
+def _validate_token_name(value: str, label: str, *, forbidden: str) -> str:
+    normalized = normalize_name(value, label)
+    if (
+        not normalized.isascii()
+        or _has_control_chars(normalized)
+        or any(character.isspace() or character in forbidden for character in normalized)
+    ):
+        raise_config(f"{label} must be valid ASCII without whitespace or control characters")
+    return normalized
+
+
+def _is_async_callable(value: object) -> bool:
+    if not callable(value):
+        return False
+    if iscoroutinefunction(value):
+        return True
+    return iscoroutinefunction(getattr(type(value), "__call__", None))  # noqa: B004
+
+
+def _validate_mechanism_collaborators(
+    *, verify: object, resolver: object, maximum_bytes: object, participates_by_default: object
+) -> int:
+    if not _is_async_callable(verify):
+        raise_config("Credential verifier must be an async callable")
+    if not callable(getattr(resolver, "resolve", None)):
+        raise_config("Identity resolver must define resolve")
+    if not exact_bool(participates_by_default):
+        raise_config("Mechanism participation flag must be a boolean")
+    return bounded_int(
+        maximum_bytes,
+        minimum=1,
+        maximum=_MAX_CREDENTIAL_BYTES,
+        message=f"Credential maximum_bytes must be an integer between 1 and {_MAX_CREDENTIAL_BYTES}",
+    )
+
+
+@dataclass(slots=True)
+class _HeaderAuthenticator(Generic[ClaimsT]):
+    """Extract and verify credentials from a single ASCII HTTP header."""
+
+    name: str
+    header_name: str
+    slot: str
+    verify: Callable[[str, ASGIConnection[Any, Any, Any, Any]], Awaitable[AuthenticationOutcome[ClaimsT]]]
+    prefix: str = ""
+    maximum_bytes: int = _DEFAULT_HEADER_MAX_BYTES
+    participates_by_default: bool = True
+
+    def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> CredentialExtraction[str]:
+        header_bytes = self.header_name.encode("ascii")
+        values = [value for name, value in connection.scope["headers"] if name.lower() == header_bytes]
+        if not values:
+            return NoCredentials()
+        if len(values) != 1 or len(values[0]) > self.maximum_bytes or not values[0].isascii():
+            return InvalidCredentials()
+        decoded = values[0].decode("ascii")
+        if _has_control_chars(decoded):
+            return InvalidCredentials()
+        if self.prefix:
+            if not decoded.startswith(self.prefix):
+                return NoCredentials()
+            token = decoded.removeprefix(self.prefix).strip()
+        else:
+            token = decoded.strip()
+        return PresentedCredential(token) if token else InvalidCredentials()
+
+    async def authenticate(
+        self, credential: str, connection: ASGIConnection[Any, Any, Any, Any]
+    ) -> AuthenticationOutcome[ClaimsT]:
+        return await self.verify(credential, connection)
+
+
+@dataclass(slots=True)
+class _CookieAuthenticator(Generic[ClaimsT]):
+    """Extract and verify credentials from a single HTTP cookie."""
+
+    name: str
+    cookie_name: str
+    slot: str
+    verify: Callable[[str, ASGIConnection[Any, Any, Any, Any]], Awaitable[AuthenticationOutcome[ClaimsT]]]
+    maximum_bytes: int = _DEFAULT_COOKIE_MAX_BYTES
+    participates_by_default: bool = True
+
+    def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> CredentialExtraction[str]:
+        value = connection.cookies.get(self.cookie_name)
+        if value is None:
+            return NoCredentials()
+        if not value or len(value.encode("utf-8", "surrogateescape")) > self.maximum_bytes or _has_control_chars(value):
+            return InvalidCredentials()
+        return PresentedCredential(value)
+
+    async def authenticate(
+        self, credential: str, connection: ASGIConnection[Any, Any, Any, Any]
+    ) -> AuthenticationOutcome[ClaimsT]:
+        return await self.verify(credential, connection)
+
+
+def header_mechanism(
+    name: str,
+    *,
+    header_name: str,
+    verify: Callable[[str, ASGIConnection[Any, Any, Any, Any]], Awaitable[AuthenticationOutcome[ClaimsT]]],
+    resolver: IdentityResolver[ClaimsT, UserT],
+    prefix: str = "",
+    maximum_bytes: int = _DEFAULT_HEADER_MAX_BYTES,
+    participates_by_default: bool = True,
+    scheme_name: str | None = None,
+    security_scheme: SecurityScheme | None = None,
+) -> AuthenticationMechanism[str, ClaimsT, UserT]:
+    """Build a self-extracting header-credential authentication mechanism."""
+    normalized_name = normalize_name(name, "Authentication mechanism name")
+    raw_header = _validate_token_name(header_name, "Header name", forbidden=":")
+    normalized_header = raw_header.lower()
+    if not exact_str(prefix) or not prefix.isascii() or _has_control_chars(prefix):
+        raise_config("Header credential prefix must be valid ASCII without control characters")
+    bounded_max = _validate_mechanism_collaborators(
+        verify=verify, resolver=resolver, maximum_bytes=maximum_bytes, participates_by_default=participates_by_default
+    )
+    authenticator = _HeaderAuthenticator(
+        name=normalized_name,
+        header_name=normalized_header,
+        slot=f"header.{normalized_header}",
+        verify=verify,
+        prefix=prefix,
+        maximum_bytes=bounded_max,
+        participates_by_default=participates_by_default,
+    )
+    return AuthenticationMechanism(
+        authenticator=authenticator,
+        resolver=resolver,
+        scheme_name=normalized_name if scheme_name is None else scheme_name,
+        security_scheme=(
+            SecurityScheme(type="apiKey", name=raw_header, security_scheme_in="header")
+            if security_scheme is None
+            else security_scheme
+        ),
+        header_credential=True,
+    )
+
+
+def cookie_mechanism(
+    name: str,
+    *,
+    cookie_name: str,
+    verify: Callable[[str, ASGIConnection[Any, Any, Any, Any]], Awaitable[AuthenticationOutcome[ClaimsT]]],
+    resolver: IdentityResolver[ClaimsT, UserT],
+    maximum_bytes: int = _DEFAULT_COOKIE_MAX_BYTES,
+    participates_by_default: bool = True,
+    scheme_name: str | None = None,
+    security_scheme: SecurityScheme | None = None,
+) -> AuthenticationMechanism[str, ClaimsT, UserT]:
+    """Build a self-extracting cookie-credential authentication mechanism."""
+    normalized_name = normalize_name(name, "Authentication mechanism name")
+    normalized_cookie = _validate_token_name(cookie_name, "Cookie name", forbidden=";=")
+    bounded_max = _validate_mechanism_collaborators(
+        verify=verify, resolver=resolver, maximum_bytes=maximum_bytes, participates_by_default=participates_by_default
+    )
+    authenticator = _CookieAuthenticator(
+        name=normalized_name,
+        cookie_name=normalized_cookie,
+        slot=f"cookie.{normalized_cookie}",
+        verify=verify,
+        maximum_bytes=bounded_max,
+        participates_by_default=participates_by_default,
+    )
+    return AuthenticationMechanism(
+        authenticator=authenticator,
+        resolver=resolver,
+        scheme_name=normalized_name if scheme_name is None else scheme_name,
+        security_scheme=(
+            SecurityScheme(type="apiKey", name=normalized_cookie, security_scheme_in="cookie")
+            if security_scheme is None
+            else security_scheme
+        ),
+        session_capable=True,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class AuthenticationRegistry(Generic[UserT]):
     """Validate and compile deterministic credential-slot ownership."""
@@ -555,20 +800,11 @@ class AuthenticationRegistry(Generic[UserT]):
 
     def __post_init__(self) -> None:
         """Normalize names and reject ambiguous ownership before startup."""
-        slots = tuple(self.slots)
+        explicit_slots = tuple(self.slots)
         mechanisms = tuple(self.mechanisms)
         self._validate_authorization_resolver(self.authorization_resolver)
-        slots_by_name: dict[str, CredentialSlot[Any]] = {}
-        slot_names: list[str] = []
-        for slot in slots:
-            name = normalize_name(slot.name, "Credential slot name")
-            if name in slots_by_name:
-                message = f"Duplicate credential slot: {name}"
-                raise ImproperlyConfiguredException(detail=message)
-            slots_by_name[name] = slot
-            slot_names.append(name)
-
-        slots = self._coordinate_bearer_slots(slots, slots_by_name, slot_names)
+        slots_by_name, slot_names, registered_slots = self._register_slots(explicit_slots, mechanisms)
+        slots = self._coordinate_bearer_slots(tuple(registered_slots), slots_by_name, slot_names)
 
         mechanisms_by_name: dict[str, AuthenticationMechanism[Any, Any, UserT]] = {}
         mechanisms_by_slot: dict[str, AuthenticationMechanism[Any, Any, UserT]] = {}
@@ -673,6 +909,43 @@ class AuthenticationRegistry(Generic[UserT]):
             raise ImproperlyConfiguredException(detail=message)
 
     @staticmethod
+    def _register_slots(
+        explicit_slots: tuple[CredentialSlot[Any], ...],
+        mechanisms: tuple[AuthenticationMechanism[Any, Any, UserT], ...],
+    ) -> tuple[dict[str, CredentialSlot[Any]], list[str], list[CredentialSlot[Any]]]:
+        slots_by_name: dict[str, CredentialSlot[Any]] = {}
+        slot_names: list[str] = []
+        registered_slots: list[CredentialSlot[Any]] = []
+        for slot in explicit_slots:
+            name = normalize_name(slot.name, "Credential slot name")
+            if name in slots_by_name:
+                message = f"Duplicate credential slot: {name}"
+                raise ImproperlyConfiguredException(detail=message)
+            slots_by_name[name] = slot
+            slot_names.append(name)
+            registered_slots.append(slot)
+
+        for mechanism in mechanisms:
+            slot_name = normalize_name(mechanism.authenticator.slot, "Credential slot reference")
+            raw_extractor: object = getattr(mechanism.authenticator, "extract", None)
+            if slot_name not in slots_by_name and callable(raw_extractor):
+                raw_name: object = getattr(mechanism.authenticator, "name", None)
+                registered: CredentialSlot[Any] = (
+                    cast("CredentialSlot[Any]", mechanism.authenticator)
+                    if strict_text(raw_name) and raw_name == slot_name
+                    else _BoundCredentialSlot(
+                        name=slot_name,
+                        extractor=cast(
+                            "Callable[[ASGIConnection[Any, Any, Any, Any]], CredentialExtraction[Any]]", raw_extractor
+                        ),
+                    )
+                )
+                slots_by_name[slot_name] = registered
+                slot_names.append(slot_name)
+                registered_slots.append(registered)
+        return slots_by_name, slot_names, registered_slots
+
+    @staticmethod
     def _coordinate_bearer_slots(
         slots: tuple[CredentialSlot[Any], ...], slots_by_name: dict[str, CredentialSlot[Any]], slot_names: Sequence[str]
     ) -> tuple[CredentialSlot[Any], ...]:
@@ -754,6 +1027,39 @@ class _PrefixExcludingBearerSlot(Generic[CredentialT]):
 
 
 @dataclass(frozen=True, slots=True)
+class RateLimitRule:
+    """Rate-limit budget attached to a route runtime plan."""
+
+    limit: int
+    window: timedelta
+    operation: str | None = None
+    cost: int = 1
+    key_by: Literal["ip", "subject", "ip_and_subject"] = "ip"
+
+    def __post_init__(self) -> None:
+        """Validate rate-limit bounds, window granularity, and keying mode."""
+        window = cast("object", self.window)
+        if not exact_int(self.limit) or not 1 <= self.limit <= _MAX_RATE_LIMIT:
+            raise ImproperlyConfiguredException(detail="Rate limit must be a positive bounded integer")
+        if (
+            not isinstance(window, timedelta)
+            or not timedelta(0) < window <= _MAX_RATE_LIMIT_WINDOW
+            or window.microseconds != 0
+        ):
+            raise ImproperlyConfiguredException(
+                detail="Rate limit window must be positive whole seconds of at most one day"
+            )
+        if self.operation is not None and (
+            not strict_text(self.operation) or len(self.operation) > _MAX_RATE_LIMIT_OPERATION_LENGTH
+        ):
+            raise ImproperlyConfiguredException(detail="Rate limit operation must be bounded non-empty text")
+        if not exact_int(self.cost) or not 1 <= self.cost <= _MAX_RATE_LIMIT_COST:
+            raise ImproperlyConfiguredException(detail="Rate limit cost must be a positive bounded integer")
+        if self.key_by not in _VALID_RATE_LIMIT_KEYS:
+            raise ImproperlyConfiguredException(detail="Rate limit key_by must be 'ip', 'subject', or 'ip_and_subject'")
+
+
+@dataclass(frozen=True, slots=True)
 class SecurityRuntimePlan:
     """Compiled per-route authentication work for the runtime middleware."""
 
@@ -766,6 +1072,9 @@ class SecurityRuntimePlan:
     csrf_required: bool | None = None
     csrf_enforcement: str | None = None
     csrf_header_exemption: bool = False
+    require: tuple[AuthorizationPredicate, ...] = ()
+    headers: SecurityHeadersConfig | Literal[False] | None = None
+    rate_limits: tuple[RateLimitRule, ...] | Literal[False] | None = None
 
     def __post_init__(self) -> None:
         """Freeze explicit participant names."""
@@ -796,6 +1105,7 @@ class SecurityRuntimeConfig(Generic[UserT]):
     native_csrf: CSRFConfig | None = field(default=None, repr=False)
     csrf_session_cookie: str | None = None
     csrf_extra_cookies: frozenset[str] = frozenset()
+    store: "_SecurityStore | None" = field(default=None, repr=False, compare=False)
     csrf_cookie_names: frozenset[str] = field(init=False, repr=False)
     _default_plan: SecurityRuntimePlan = field(init=False, repr=False)
 
@@ -866,7 +1176,10 @@ class SecurityMiddleware(Generic[UserT]):
         if scope["type"] == ScopeType.WEBSOCKET:
             await self._handle_websocket(scope, receive, send, session=session, plan=plan)
             return
+        if plan.headers is not None:
+            scope_state(scope)[ROUTE_HEADERS_SCOPE_KEY] = plan.headers
         exempt_from_csrf = False
+        connection: ASGIConnection[Any, Principal[UserT], SecurityContext, Any] | None = None
         if plan.authenticate:
             connection = ASGIConnection[Any, Principal[UserT], SecurityContext, Any](
                 scope=scope, receive=receive, send=send
@@ -880,8 +1193,88 @@ class SecurityMiddleware(Generic[UserT]):
             scope["user"] = principal
             scope["auth"] = context
             exempt_from_csrf = bool(extracted and context.evidence and self._can_exempt_csrf(connection, extracted))
+        has_rate_limits = isinstance(plan.rate_limits, tuple) and bool(plan.rate_limits)
+        if (has_rate_limits or plan.require) and connection is None:
+            connection = ASGIConnection[Any, Principal[UserT], SecurityContext, Any](
+                scope=scope, receive=receive, send=send
+            )
+        if has_rate_limits:
+            await self._enforce_rate_limits(
+                scope,
+                cast("ASGIConnection[Any, Principal[UserT], SecurityContext, Any]", connection),
+                principal=scope["user"],
+                context=scope["auth"],
+                rules=cast("tuple[RateLimitRule, ...]", plan.rate_limits),
+            )
+        if plan.require:
+            self._enforce_require(plan.require, cast("ASGIConnection[Any, Any, Any, Any]", connection), scope)
         app = self.app if self._csrf is None or not plan.csrf_header_exemption or exempt_from_csrf else self._csrf
         await app(scope, receive, send)
+
+    async def _enforce_rate_limits(
+        self,
+        scope: Scope,
+        connection: ASGIConnection[Any, Any, Any, Any],
+        *,
+        principal: Principal[Any],
+        context: SecurityContext,
+        rules: Sequence[RateLimitRule],
+    ) -> None:
+        store = self.config.store
+        if store is None:
+            raise ServiceUnavailableException(detail="Rate limit service is unavailable")
+        client = connection.client
+        client_ip = client.host if client is not None and client.host else "unknown"
+        http_scope = cast("HTTPScope", scope)
+        route_handler = cast("Mapping[str, object]", scope).get("route_handler")
+        default_operation = f"{http_scope['method']}:{getattr(route_handler, 'path', None) or http_scope['path']}"
+        is_authenticated = bool(context.evidence) and bool(principal.id)
+        retry_after = 0
+        for rule in rules:
+            operation = default_operation if rule.operation is None else rule.operation
+            if rule.key_by == "ip" or not is_authenticated:
+                buckets: tuple[tuple[str, str], ...] = (("ip", client_ip),)
+            elif rule.key_by == "subject":
+                buckets = (("sub", cast("str", principal.id)),)
+            else:
+                buckets = (("ip", client_ip), ("sub", cast("str", principal.id)))
+            window_seconds = int(rule.window.total_seconds())
+            for bucket_kind, bucket_value in buckets:
+                bucket_key = sha256(f"route\x00{operation}\x00{bucket_kind}\x00{bucket_value}".encode()).hexdigest()
+                try:
+                    used, wait = await store.increment(
+                        "rate_limit", bucket_key, window_seconds=window_seconds, cost=rule.cost
+                    )
+                except Exception:  # noqa: BLE001
+                    raise ServiceUnavailableException(detail="Rate limit service is unavailable") from None
+                if used > rule.limit:
+                    retry_after = max(retry_after, wait)
+        if retry_after > 0:
+            raise TooManyRequestsException(detail="Too many requests", headers={"Retry-After": str(retry_after)})
+
+    @staticmethod
+    def _enforce_require(
+        predicates: Sequence[AuthorizationPredicate], connection: ASGIConnection[Any, Any, Any, Any], scope: Scope
+    ) -> None:
+        route_handler = cast("BaseRouteHandler", cast("Mapping[str, object]", scope).get("route_handler"))
+        for predicate in predicates:
+            predicate(connection, route_handler)
+
+    async def _enforce_websocket_require(
+        self,
+        predicates: Sequence[AuthorizationPredicate],
+        connection: ASGIConnection[Any, Any, Any, Any],
+        scope: Scope,
+        send: Send,
+    ) -> bool:
+        try:
+            self._enforce_require(predicates, connection, scope)
+        except (NotAuthorizedException, PermissionDeniedException):
+            await close_websocket(
+                send, code=self.config.websocket.close_codes.unauthorized, reason="authorization_denied"
+            )
+            return False
+        return True
 
     def _can_exempt_csrf(
         self, connection: ASGIConnection[Any, Any, Any, Any], extracted: Sequence[tuple[str, CredentialExtraction[Any]]]
@@ -905,10 +1298,16 @@ class SecurityMiddleware(Generic[UserT]):
             if isinstance(extraction, PresentedCredential)
         )
 
-    async def _handle_websocket(  # noqa: C901, PLR0915 - handshake, hook, and close phases remain explicit
+    async def _handle_websocket(  # noqa: C901, PLR0915
         self, scope: Scope, receive: Receive, send: Send, *, session: SessionHandle, plan: SecurityRuntimePlan
     ) -> None:
         if plan.bypass_authentication:
+            if plan.require:
+                connection = ASGIConnection[Any, Principal[UserT], SecurityContext, Any](
+                    scope=scope, receive=receive, send=send
+                )
+                if not await self._enforce_websocket_require(plan.require, connection, scope, send):
+                    return
             await self.app(scope, receive, send)
             return
         connection = ASGIConnection[Any, Principal[UserT], SecurityContext, Any](
@@ -958,6 +1357,8 @@ class SecurityMiddleware(Generic[UserT]):
                 send, code=self.config.websocket.close_codes.verification_unavailable, reason="verification_unavailable"
             )
             return
+        if plan.require and not await self._enforce_websocket_require(plan.require, connection, scope, send):
+            return
         coordinator = WebSocketCloseCoordinator(send)
         current_context = cast("SecurityContext", scope["auth"])
         route_name = self._websocket_route_name(scope)
@@ -992,6 +1393,8 @@ class SecurityMiddleware(Generic[UserT]):
                     current_context, authorization=resolve_authorization(snapshot, current_context.restrictions)
                 )
                 scope["auth"] = current_context
+                if plan.require:
+                    self._enforce_require(plan.require, connection, scope)
                 route_handler = cast("Any", cast("Mapping[str, object]", scope).get("route_handler"))
                 if resolve_guards(route_handler):
                     await route_handler.authorize_connection(connection=connection)
@@ -1002,8 +1405,8 @@ class SecurityMiddleware(Generic[UserT]):
             if (
                 message["type"] == "websocket.close"
                 and coordinator.state == "pending"
-                and message.get("code") == _LITESTAR_INTERNAL_ERROR_CLOSE
-                and message.get("reason") in {"Authentication required", "Permission denied"}
+                and message.get("code") in _LITESTAR_GUARD_CLOSE_CODES
+                and message.get("reason") in _GUARD_DENIAL_REASONS
             ):
                 message = {
                     "type": "websocket.close",
@@ -1033,7 +1436,7 @@ class SecurityMiddleware(Generic[UserT]):
         except (NotAuthorizedException, PermissionDeniedException):
             await coordinator.close(code=self.config.websocket.close_codes.unauthorized, reason="authorization_denied")
 
-    async def _authenticate_connect_token(  # noqa: PLR0913 - explicit routed inputs prevent reparsing and hidden state
+    async def _authenticate_connect_token(
         self,
         *,
         scope: Scope,
@@ -1171,32 +1574,38 @@ class SecurityMiddlewareWrapper(ASGIMiddleware, Generic[UserT]):
     def __init__(self, config: SecurityRuntimeConfig[UserT]) -> None:
         """Initialize the middleware factory with compiled security configuration."""
         self.config = config
-        self._wrapped_apps: dict[ASGIApp, ASGIApp] = {}
+
+    def __call__(self, app: ASGIApp) -> ASGIApp:
+        """Wrap a downstream ASGI app with security middleware and exception handling."""
+        wrapped = wrap_exception_handler(SecurityMiddleware(app=app, config=self.config))
+
+        async def middleware(scope: Scope, receive: Receive, send: Send) -> None:
+            async def send_with_security_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    queued = cast(
+                        "list[tuple[bytes, bytes]] | None",
+                        scope_state(scope).pop(_SECURITY_RESPONSE_HEADERS_SCOPE_KEY, None),
+                    )
+                    if queued:
+                        message = cast(
+                            "Message",
+                            {
+                                **message,
+                                "headers": [
+                                    *cast("Sequence[tuple[bytes, bytes]]", message.get("headers", ())),
+                                    *queued,
+                                ],
+                            },
+                        )
+                await send(message)
+
+            await wrapped(scope, receive, send_with_security_headers)
+
+        return middleware
 
     async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
-        """Build the wrapped inner boundary once per downstream app and dispatch."""
-        wrapped = self._wrapped_apps.get(next_app)
-        if wrapped is None:
-            wrapped = wrap_exception_handler(SecurityMiddleware(app=next_app, config=self.config))
-            self._wrapped_apps[next_app] = wrapped
-
-        async def send_with_security_headers(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                queued = cast(
-                    "list[tuple[bytes, bytes]] | None",
-                    scope_state(scope).pop(_SECURITY_RESPONSE_HEADERS_SCOPE_KEY, None),
-                )
-                if queued:
-                    message = cast(
-                        "Message",
-                        {
-                            **message,
-                            "headers": [*cast("Sequence[tuple[bytes, bytes]]", message.get("headers", ())), *queued],
-                        },
-                    )
-            await send(message)
-
-        await wrapped(scope, receive, send_with_security_headers)
+        """Dispatch directly through the wrapped downstream app."""
+        await self(next_app)(scope, receive, send)
 
 
 async def _resolve_principal_authorization(
@@ -1205,7 +1614,7 @@ async def _resolve_principal_authorization(
     """Resolve application authorization for one principal and normalize failures."""
     try:
         resolution = await resolver.resolve(principal)
-    except Exception:  # noqa: BLE001 - a raising authorization resolver fails closed as one 503
+    except Exception:  # noqa: BLE001
         raise ServiceUnavailableException(detail=_AUTHENTICATION_UNAVAILABLE) from None
     if isinstance(resolution, VerificationUnavailable):
         raise ServiceUnavailableException(detail=_AUTHENTICATION_UNAVAILABLE)
@@ -1253,23 +1662,18 @@ class _AuthenticationEvaluator(Generic[UserT]):
     def __init__(self, registry: AuthenticationRegistry[UserT]) -> None:
         self.registry = registry
 
-    async def evaluate(  # noqa: PLR0913 - direct controls and pre-extracted input avoid duplicate credential parsing
+    async def evaluate(
         self,
         connection: ASGIConnection[Any, Any, Any, Any],
         session: SessionHandle,
         *,
-        required: bool = False,
-        participant_names: AbstractSet[str] | None = None,
-        plan: SecurityRuntimePlan | None = None,
+        plan: SecurityRuntimePlan,
         extracted: Sequence[tuple[str, CredentialExtraction[Any]]] | None = None,
     ) -> tuple[Principal[UserT], SecurityContext]:
         """Evaluate one authenticating request without leaking credential details."""
-        if plan is not None:
-            if not plan.authenticate:
-                return Principal[UserT].anonymous(), SecurityContext(session=session)
-            required = plan.required
-            participant_names = plan.participant_names
-        participants = self._participant_names(participant_names)
+        if not plan.authenticate:
+            return Principal[UserT].anonymous(), SecurityContext(session=session)
+        participants = self._participant_names(plan.participant_names)
         extracted = tuple(extracted) if extracted is not None else self.extract(connection)
         outcomes, invalid = await self._authenticate(extracted, connection)
         self._raise_terminal(outcomes, invalid=invalid)
@@ -1278,7 +1682,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
         principal = resolved[0].principal if resolved else Principal[UserT].anonymous()
         if resolved and any(result.principal.id != principal.id for result in resolved[1:]):
             raise NotAuthorizedException(detail=_AUTHENTICATION_REQUIRED)
-        if plan is not None and plan.alternatives:
+        if plan.alternatives:
             successful = frozenset(result.name for result in resolved)
             satisfied = any(
                 all(requirement.name in successful for requirement in alternative) for alternative in plan.alternatives
@@ -1287,7 +1691,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
                 if plan.allow_anonymous and not resolved:
                     return principal, SecurityContext(session=session)
                 raise NotAuthorizedException(detail=_AUTHENTICATION_REQUIRED)
-        elif required and not any(result.name in participants for result in resolved):
+        elif plan.required and not any(result.name in participants for result in resolved):
             raise NotAuthorizedException(detail=_AUTHENTICATION_REQUIRED)
         if not resolved:
             return principal, SecurityContext(session=session)
@@ -1309,7 +1713,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
         for slot_name in self.registry.slot_names:
             try:
                 extraction = self.registry.get_slot(slot_name).extract(connection)
-            except Exception:  # noqa: BLE001 - a raising credential slot fails closed as one 503
+            except Exception:  # noqa: BLE001
                 raise ServiceUnavailableException(detail=_AUTHENTICATION_UNAVAILABLE) from None
             extracted.append((slot_name, extraction))
         return tuple(extracted)
@@ -1344,7 +1748,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
                 continue
             try:
                 outcome = await mechanism.authenticator.authenticate(extraction.value, connection)
-            except Exception:  # noqa: BLE001 - a raising authenticator fails closed as one 503
+            except Exception:  # noqa: BLE001
                 raise ServiceUnavailableException(detail=_AUTHENTICATION_UNAVAILABLE) from None
             name = normalize_name(mechanism.authenticator.name, "Authentication mechanism name")
             if isinstance(outcome, NoCredentials):
@@ -1369,7 +1773,7 @@ class _AuthenticationEvaluator(Generic[UserT]):
             mechanism = self.registry.get_mechanism(name)
             try:
                 resolution = await mechanism.resolver.resolve(authenticated.claims)
-            except Exception:  # noqa: BLE001 - a raising identity resolver fails closed as one 503
+            except Exception:  # noqa: BLE001
                 raise ServiceUnavailableException(detail=_AUTHENTICATION_UNAVAILABLE) from None
             resolutions.append((name, authenticated, resolution))
         if any(isinstance(resolution, VerificationUnavailable) for _, _, resolution in resolutions):

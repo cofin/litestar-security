@@ -1,6 +1,5 @@
 """JWT verification tests."""
 
-import base64
 import json
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
@@ -22,6 +21,7 @@ from litestar_security.providers.jwt import (
     UnverifiedJWTRoute,
     parse_unverified_jwt_route,
 )
+from tests.fixtures.collaborators import build_jwt_config, encode_jwt_segment
 
 _JWT_NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
 
@@ -45,25 +45,6 @@ def _jwt_claims(**overrides: object) -> dict[str, object]:
     }
     claims.update(overrides)
     return claims
-
-
-def _jwt_config(
-    algorithm: str,
-    *,
-    access_token_profile: bool = True,
-    subject_required: bool = True,
-    required_claims: frozenset[str] = frozenset({"iss", "sub", "aud", "exp", "iat"}),
-    maximum_lifetime: timedelta | None = timedelta(hours=1),
-) -> JWTValidationConfig:
-    return JWTValidationConfig(
-        issuer=_JWT_ISSUER,
-        audiences=frozenset({_JWT_AUDIENCE}),
-        algorithms=frozenset({algorithm}),
-        required_claims=required_claims,
-        access_token_profile=access_token_profile,
-        subject_required=subject_required,
-        maximum_lifetime=maximum_lifetime,
-    )
 
 
 def _untyped_jwt_config(*, allow_missing_token_type: bool) -> JWTValidationConfig:
@@ -92,12 +73,8 @@ def _encode_jwt(
     return encoded.decode() if isinstance(encoded, bytes) else encoded
 
 
-def _jwt_segment(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
-
-
 def _compact_jwt(header: bytes, payload: bytes, signature: bytes = b"signature") -> str:
-    return ".".join((_jwt_segment(header), _jwt_segment(payload), _jwt_segment(signature)))
+    return ".".join((encode_jwt_segment(header), encode_jwt_segment(payload), encode_jwt_segment(signature)))
 
 
 @pytest.mark.parametrize(
@@ -108,7 +85,7 @@ async def test_pyjwt_verifier_accepts_supported_algorithms_and_normalizes_claims
 ) -> None:
     signing_key, verification_key = jwt_key_material[algorithm]
     token = _encode_jwt(signing_key, algorithm, claims=_jwt_claims(sub="user-\u0430"), include_key_id=require_key_id)
-    verifier = PyJWTVerifier(config=_jwt_config(algorithm), key=verification_key, require_key_id=require_key_id)
+    verifier = PyJWTVerifier(config=build_jwt_config(algorithm), key=verification_key, require_key_id=require_key_id)
 
     outcome = await verifier.verify(token, now=_JWT_NOW)
 
@@ -120,7 +97,7 @@ async def test_pyjwt_verifier_accepts_supported_algorithms_and_normalizes_claims
     assert claims.audiences == frozenset({_JWT_AUDIENCE})
     assert claims.scopes == frozenset({"reports:read", "profile"})
     assert claims.client_id == "client-1"
-    assert claims.token_id == "token-1"  # noqa: S105 - public token identifier, not a credential
+    assert claims.token_id == "token-1"  # noqa: S105
     assert claims.expires_at == _JWT_NOW + timedelta(minutes=10)
 
 
@@ -139,7 +116,7 @@ async def test_pyjwt_verifier_accepts_only_documented_scope_shapes(
     claims = _jwt_claims()
     claims.pop("scope")
     claims.update(scope_claims)
-    verifier = PyJWTVerifier(config=_jwt_config("HS256"), key=verification_key, require_key_id=False)
+    verifier = PyJWTVerifier(config=build_jwt_config("HS256"), key=verification_key, require_key_id=False)
 
     outcome = await verifier.verify(
         _encode_jwt(signing_key, "HS256", claims=claims, include_key_id=False), now=_JWT_NOW
@@ -230,7 +207,7 @@ async def test_pyjwt_verifier_rejects_forbidden_jose_headers(
     protected_header: dict[str, object], jwt_key_material: Mapping[str, tuple[bytes, bytes]]
 ) -> None:
     signing_key, verification_key = jwt_key_material["HS256"]
-    verifier = PyJWTVerifier(config=_jwt_config("HS256"), key=verification_key, require_key_id=False)
+    verifier = PyJWTVerifier(config=build_jwt_config("HS256"), key=verification_key, require_key_id=False)
     if "b64" in protected_header:
         header = {"alg": "HS256", "typ": "at+jwt", **protected_header}
         token = _compact_jwt(
@@ -263,7 +240,7 @@ async def test_pyjwt_verifier_rejects_algorithm_type_and_key_id_confusion(
     verification_algorithm = "RS256" if algorithm == "RS256" else "HS256"
     verification_key = jwt_key_material[verification_algorithm][1]
     verifier = PyJWTVerifier(
-        config=_jwt_config(verification_algorithm),
+        config=build_jwt_config(verification_algorithm),
         key=verification_key,
         require_key_id=verification_algorithm == "RS256",
     )
@@ -346,7 +323,7 @@ async def test_pyjwt_verifier_rejects_hmac_rsa_algorithm_confusion(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
     token = _encode_jwt(jwt_key_material["HS256"][0], "HS256", include_key_id=False)
-    verifier = PyJWTVerifier(config=_jwt_config("RS256"), key=jwt_key_material["RS256"][1], require_key_id=True)
+    verifier = PyJWTVerifier(config=build_jwt_config("RS256"), key=jwt_key_material["RS256"][1], require_key_id=True)
 
     outcome = await verifier.verify(token, now=_JWT_NOW)
 
@@ -435,7 +412,7 @@ async def test_pyjwt_verifier_rejects_invalid_rfc_9068_claims(
     claims = _jwt_claims(**overrides)
     for claim in removed:
         claims.pop(claim)
-    verifier = PyJWTVerifier(config=_jwt_config("HS256"), key=verification_key, require_key_id=False)
+    verifier = PyJWTVerifier(config=build_jwt_config("HS256"), key=verification_key, require_key_id=False)
 
     outcome = await verifier.verify(
         _encode_jwt(signing_key, "HS256", claims=claims, include_key_id=False), now=_JWT_NOW
@@ -449,7 +426,7 @@ async def test_pyjwt_verifier_enforces_explicit_non_access_token_required_claims
 ) -> None:
     signing_key, verification_key = jwt_key_material["HS256"]
     verifier = PyJWTVerifier(
-        config=_jwt_config(
+        config=build_jwt_config(
             "HS256",
             access_token_profile=False,
             required_claims=frozenset({"iss", "sub", "aud", "exp", "iat", "tenant"}),
@@ -471,7 +448,7 @@ async def test_pyjwt_verifier_accepts_non_access_profile_without_optional_access
     claims.pop("client_id")
     claims.pop("jti")
     verifier = PyJWTVerifier(
-        config=_jwt_config("HS256", access_token_profile=False, maximum_lifetime=None),
+        config=build_jwt_config("HS256", access_token_profile=False, maximum_lifetime=None),
         key=verification_key,
         require_key_id=False,
     )
@@ -491,7 +468,7 @@ async def test_pyjwt_verifier_rejects_malformed_optional_access_claims_in_non_ac
 ) -> None:
     signing_key, verification_key = jwt_key_material["HS256"]
     verifier = PyJWTVerifier(
-        config=_jwt_config("HS256", access_token_profile=False), key=verification_key, require_key_id=False
+        config=build_jwt_config("HS256", access_token_profile=False), key=verification_key, require_key_id=False
     )
 
     outcome = await verifier.verify(
@@ -509,7 +486,7 @@ async def test_pyjwt_verifier_rejects_malformed_optional_access_claims_in_non_ac
 async def test_pyjwt_verifier_rejects_invalid_verification_inputs(
     token: str, now: datetime, jwt_key_material: Mapping[str, tuple[bytes, bytes]]
 ) -> None:
-    verifier = PyJWTVerifier(config=_jwt_config("HS256"), key=jwt_key_material["HS256"][1], require_key_id=False)
+    verifier = PyJWTVerifier(config=build_jwt_config("HS256"), key=jwt_key_material["HS256"][1], require_key_id=False)
 
     assert await verifier.verify(token, now=now) == InvalidCredentials()
 
@@ -519,7 +496,7 @@ async def test_verified_claims_are_recursively_immutable_and_secret_safe(
 ) -> None:
     signing_key, verification_key = jwt_key_material["HS256"]
     token = _encode_jwt(signing_key, "HS256", include_key_id=False)
-    verifier = PyJWTVerifier(config=_jwt_config("HS256"), key=verification_key, require_key_id=False)
+    verifier = PyJWTVerifier(config=build_jwt_config("HS256"), key=verification_key, require_key_id=False)
 
     outcome = await verifier.verify(token, now=_JWT_NOW)
 
@@ -560,7 +537,7 @@ def test_pyjwt_verifier_validates_fixed_keys_at_startup_without_secret_repr(
     verification_key = key if key is not None else jwt_key_material[cast("str", key_name)][1]
 
     with pytest.raises(ImproperlyConfiguredException, match=algorithm):
-        PyJWTVerifier(config=_jwt_config(algorithm), key=verification_key, require_key_id=algorithm != "HS256")
+        PyJWTVerifier(config=build_jwt_config(algorithm), key=verification_key, require_key_id=algorithm != "HS256")
 
 
 @pytest.mark.parametrize(
@@ -587,7 +564,7 @@ def test_pyjwt_verifier_validates_fixed_keys_at_startup_without_secret_repr(
 def test_pyjwt_verifier_rejects_untrusted_or_incompatible_jwk_metadata(algorithm: str, key: dict[str, object]) -> None:
     with pytest.raises(ImproperlyConfiguredException, match=algorithm):
         PyJWTVerifier(
-            config=_jwt_config(algorithm),
+            config=build_jwt_config(algorithm),
             key=key,  # type: ignore[arg-type]
             require_key_id=algorithm != "HS256",
         )
@@ -598,7 +575,7 @@ async def test_pyjwt_verifier_accepts_valid_public_jwk(jwt_key_material: Mapping
     public_key = serialization.load_pem_public_key(verification_key)
     public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(public_key))
     public_jwk.update({"alg": "RS256", "use": "sig"})
-    verifier = PyJWTVerifier(config=_jwt_config("RS256"), key=public_jwk)
+    verifier = PyJWTVerifier(config=build_jwt_config("RS256"), key=public_jwk)
 
     outcome = await verifier.verify(_encode_jwt(signing_key, "RS256"), now=_JWT_NOW)
 
@@ -612,7 +589,7 @@ async def test_pyjwt_verifier_accepts_subject_optional_logout_profile(
     payload = _jwt_claims()
     payload.pop("sub")
     payload["sid"] = "provider-session-1"
-    config = _jwt_config(
+    config = build_jwt_config(
         "HS256",
         access_token_profile=False,
         subject_required=False,
@@ -647,7 +624,7 @@ def test_pyjwt_verifier_rejects_incompatible_prepared_backend_keys(
     monkeypatch.setattr(jwt, "get_algorithm_by_name", lambda _algorithm: _Algorithm())
 
     with pytest.raises(ImproperlyConfiguredException, match=algorithm):
-        PyJWTVerifier(config=_jwt_config(algorithm), key=b"configured-key")
+        PyJWTVerifier(config=build_jwt_config(algorithm), key=b"configured-key")
 
 
 @pytest.mark.parametrize(
@@ -682,7 +659,10 @@ def test_jwt_validation_config_rejects_unsafe_or_ambiguous_values(kwargs: dict[s
 def test_pyjwt_verifier_rejects_non_positive_token_limit(jwt_key_material: Mapping[str, tuple[bytes, bytes]]) -> None:
     with pytest.raises(ImproperlyConfiguredException, match="maximum token bytes"):
         PyJWTVerifier(
-            config=_jwt_config("HS256"), key=jwt_key_material["HS256"][1], require_key_id=False, maximum_token_bytes=0
+            config=build_jwt_config("HS256"),
+            key=jwt_key_material["HS256"][1],
+            require_key_id=False,
+            maximum_token_bytes=0,
         )
 
 
@@ -701,7 +681,7 @@ async def test_pyjwt_verifier_maps_and_sanitizes_verification_failures(
 ) -> None:
     signing_key, verification_key = jwt_key_material["HS256"]
     token = _encode_jwt(signing_key, "HS256", include_key_id=False)
-    verifier = PyJWTVerifier(config=_jwt_config("HS256"), key=verification_key, require_key_id=False)
+    verifier = PyJWTVerifier(config=build_jwt_config("HS256"), key=verification_key, require_key_id=False)
 
     def fail_verification(*_args: object, **_kwargs: object) -> None:
         raise error

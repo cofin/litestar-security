@@ -1,409 +1,238 @@
-"""Account-store conformance contract tests."""
+"""Unified store conformance contract tests."""
 
-from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from litestar.stores.memory import MemoryStore
 
 import litestar_security.testing as testing_module
-from litestar_security.accounts import (
-    AESGCMSecretProtector,
-    RateLimiter,
-    RateLimitPolicy,
-    SecretProtectorKey,
-    StoreRateLimiter,
-)
+from litestar_security import SecretKey
+from litestar_security.accounts import AESGCMSecretProtector, RateLimitPolicy, StoreRateLimiter
 from litestar_security.testing import (
+    FakeClock,
+    InMemoryCredentialStore,
     InMemorySecurityBackend,
-    assert_local_account_store_conformance,
-    assert_mfa_login_challenge_store_conformance,
-    assert_mfa_store_conformance,
-    assert_passkey_store_conformance,
+    assert_account_store_conformance,
+    assert_credential_store_conformance,
+    assert_invitation_store_conformance,
     assert_rate_limiter_conformance,
-    assert_refresh_family_store_conformance,
+    assert_refresh_store_conformance,
     assert_secret_protector_conformance,
-    assert_session_registry_conformance,
-    assert_step_up_store_conformance,
-    assert_webauthn_challenge_store_conformance,
+    assert_security_store_conformance,
+    assert_session_store_conformance,
 )
 from tests.fixtures.accounts_conformance import (
-    _AADIgnoringSecretProtector,
-    _AlwaysAdvanceMFAStore,
-    _AlwaysConsumeRecoveryStore,
     _BrokenAccountStore,
-    _BrokenMFALoginChallengeStore,
-    _BrokenMFAStore,
-    _BrokenPasskeyCloneResultStore,
-    _BrokenPasskeyCloneStateStore,
-    _BrokenPasskeyStore,
+    _BrokenCredentialStore,
+    _BrokenInvitationStore,
     _BrokenRefreshStore,
+    _BrokenSecurityStore,
     _BrokenSessionStore,
-    _BrokenStepUpStore,
-    _BrokenWebAuthnChallengeStore,
-    _DeterministicSecretProtector,
-    _EqualCounterMFAStore,
-    _NonAtomicLimiter,
-    _NonAtomicPasskeyResultStore,
-    _RejectingMFAActivationStore,
-    _RejectingPasskeyStore,
-    _ReplayingMFAChallengeStore,
-    _ReplayingWebAuthnChallengeStore,
-    _ReplayStepUpStore,
-    _RetainedExpiredMFAStore,
-    _RetainedExpiredWebAuthnStore,
-    _UnburnedExpiredMFAStore,
-    _UnburnedMFAEpochStore,
-    _UnburnedWebAuthnPurposeStore,
-    _UnderAdmittingLimiter,
-    _WrongMFAAccountStore,
-    _WrongMFAEpochStore,
-    _WrongSecretRoundTripProtector,
-    _WrongSecretVersionProtector,
-    _WrongWebAuthnBindingStore,
-    _WrongWebAuthnPurposeStore,
-    _YieldingEpochBumpStore,
-    _YieldingPasswordCASStore,
-    _YieldingRegistrationStore,
-    _YieldingSessionStore,
-    _YieldingStepUpStore,
+    _FaultRateLimiter,
+    _FaultSecretProtector,
+    seed_conformance_invitation,
 )
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
 _CONFORMANCE_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-async def test_local_account_store_conformance_accepts_the_reference_store_in_isolation() -> None:
-    await assert_local_account_store_conformance(lambda: InMemorySecurityBackend(clock=lambda: _NOW).accounts)
+async def test_account_store_conformance_accepts_the_reference_store_in_isolation() -> None:
+    await assert_account_store_conformance(lambda: InMemorySecurityBackend(clock=lambda: _NOW).accounts, now=_NOW)
 
 
 @pytest.mark.parametrize(
-    ("toggle", "invariant"),
+    ("fault", "invariant"),
     [
-        ("register_is_atomic", r"RegistrationStore\.register atomicity invariant"),
-        ("register_consumes_invitation", r"RegistrationStore\.register partial-write invariant"),
-        ("password_cas_is_atomic", r"PasswordCredentialStore\.compare_and_replace_password atomicity invariant"),
-        ("cas_persists_winner", r"PasswordCredentialStore\.compare_and_replace_password state invariant"),
-        ("cas_preserves_non_password", r"PasswordCredentialStore\.compare_and_replace_password state invariant"),
-        ("bump_epoch_is_atomic", r"PasswordCredentialStore\.replace_password_and_bump_epoch epoch invariant"),
-        ("bump_epoch_is_exact", r"PasswordCredentialStore\.replace_password_and_bump_epoch epoch invariant"),
-        ("bump_persists_winner", r"PasswordCredentialStore\.replace_password_and_bump_epoch state invariant"),
-        ("verification_is_single_use", r"VerificationTokenStore\.consume_and_verify replay invariant"),
-        ("verification_rejects_expired", r"VerificationTokenStore\.consume_and_verify expiry invariant"),
-        ("verification_burns_attempts", r"VerificationTokenStore\.consume_and_verify attempt invariant"),
-        ("recovery_checks_epoch", r"RecoveryTokenStore\.consume_and_reset epoch invariant"),
-        ("recovery_rejects_expired", r"RecoveryTokenStore\.consume_and_reset expiry invariant"),
-        ("recovery_burns_attempts", r"RecoveryTokenStore\.consume_and_reset attempt invariant"),
-        ("preserves_final_method", r"LoginMethodStore\.revoke_login_method final-method invariant"),
+        ("duplicate_create", r"AccountStore\.create_account uniqueness invariant"),
+        ("verify_accepts_absent", r"AccountStore\.mark_verified invariant"),
+        ("verify_drops_write", r"AccountStore\.mark_verified invariant"),
+        ("bump_accepts_absent", r"AccountStore\.bump_epoch invariant"),
+        ("bump_ignores_epoch", r"AccountStore\.bump_epoch invariant"),
+        ("bump_non_atomic", r"AccountStore\.bump_epoch atomicity invariant"),
+        ("bump_yield", r"AccountStore\.bump_epoch atomicity invariant"),
+        ("bump_skewed_epoch", r"AccountStore\.bump_epoch state invariant"),
     ],
 )
-async def test_local_account_store_conformance_names_each_broken_invariant(toggle: str, invariant: str) -> None:
-    def factory() -> _BrokenAccountStore:
-        store = _BrokenAccountStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-        setattr(store, toggle, False)
-        return store
-
+async def test_account_store_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
     with pytest.raises(AssertionError, match=invariant):
-        await assert_local_account_store_conformance(factory)
-
-
-async def test_local_account_store_conformance_names_partial_registration_exceptions() -> None:
-    def factory() -> _BrokenAccountStore:
-        return _BrokenAccountStore(
-            InMemorySecurityBackend(clock=lambda: _NOW).accounts, registration_partial_raises=True
+        await assert_account_store_conformance(
+            lambda: _BrokenAccountStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts, fault=fault), now=_NOW
         )
 
-    with pytest.raises(AssertionError, match=r"RegistrationStore\.register partial-write invariant"):
-        await assert_local_account_store_conformance(factory)
 
-
-async def test_local_account_store_conformance_detects_a_yielding_password_lost_update() -> None:
-    def factory() -> _YieldingPasswordCASStore:
-        return _YieldingPasswordCASStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-
-    with pytest.raises(
-        AssertionError, match=r"PasswordCredentialStore\.compare_and_replace_password atomicity invariant"
-    ):
-        await assert_local_account_store_conformance(factory)
-
-
-async def test_local_account_store_conformance_detects_a_yielding_registration_lost_update() -> None:
-    def factory() -> _YieldingRegistrationStore:
-        return _YieldingRegistrationStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-
-    with pytest.raises(AssertionError, match=r"RegistrationStore\.register atomicity invariant"):
-        await assert_local_account_store_conformance(factory)
-
-
-async def test_local_account_store_conformance_detects_a_yielding_epoch_lost_update() -> None:
-    def factory() -> _YieldingEpochBumpStore:
-        return _YieldingEpochBumpStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-
-    with pytest.raises(
-        AssertionError, match=r"PasswordCredentialStore\.replace_password_and_bump_epoch epoch invariant"
-    ):
-        await assert_local_account_store_conformance(factory)
-
-
-async def test_local_account_store_conformance_names_shared_factory_state() -> None:
+async def test_account_store_conformance_names_shared_factory_state() -> None:
     shared = InMemorySecurityBackend(clock=lambda: _NOW).accounts
 
-    with pytest.raises(AssertionError, match=r"LocalAccountCapabilities factory invariant"):
-        await assert_local_account_store_conformance(lambda: shared)
+    with pytest.raises(AssertionError, match=r"AccountStore factory invariant"):
+        await assert_account_store_conformance(lambda: shared, now=_NOW)
+    with pytest.raises(AssertionError, match=r"AccountStore factory isolation invariant"):
+        await assert_account_store_conformance(lambda: _BrokenAccountStore(shared), now=_NOW)
 
 
-async def test_local_account_store_conformance_detects_distinct_wrappers_over_shared_storage() -> None:
-    shared = InMemorySecurityBackend(clock=lambda: _NOW).accounts
-
-    with pytest.raises(AssertionError, match=r"LocalAccountCapabilities factory isolation invariant"):
-        await assert_local_account_store_conformance(lambda: _BrokenAccountStore(shared))
+async def test_credential_store_conformance_accepts_the_reference_store_in_isolation() -> None:
+    await assert_credential_store_conformance(InMemoryCredentialStore, now=_NOW)
 
 
-async def test_session_registry_conformance_accepts_the_reference_store_in_isolation() -> None:
-    await assert_session_registry_conformance(
-        lambda: InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).accounts, now=_CONFORMANCE_NOW
+@pytest.mark.parametrize(
+    ("fault", "invariant"),
+    [
+        ("duplicate_primary_writes_additional", r"CredentialStore\.create atomicity invariant"),
+        ("replace_additional_skipped", r"CredentialStore\.create invariant"),
+        ("replace_existing_rejected", r"CredentialStore\.create invariant"),
+        ("get_by_id_misses", r"CredentialStore lookup invariant"),
+        ("duplicate_lookup_accepted", r"CredentialStore lookup uniqueness invariant"),
+        ("cas_non_atomic", r"CredentialStore\.compare_and_update atomicity invariant"),
+        ("cas_yield", r"CredentialStore\.compare_and_update atomicity invariant"),
+        ("drops_final_method", r"CredentialStore\.remove invariant"),
+        ("remove_yield", r"CredentialStore\.remove final-method concurrency invariant"),
+    ],
+)
+async def test_credential_store_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
+    with pytest.raises(AssertionError, match=invariant):
+        await assert_credential_store_conformance(
+            lambda: _BrokenCredentialStore(InMemoryCredentialStore(), fault=fault), now=_NOW
+        )
+
+
+async def test_credential_store_conformance_rejects_shared_factory_state() -> None:
+    shared = InMemoryCredentialStore()
+
+    with pytest.raises(AssertionError, match=r"CredentialStore factory invariant"):
+        await assert_credential_store_conformance(lambda: shared, now=_NOW)
+    with pytest.raises(AssertionError, match=r"CredentialStore factory isolation invariant"):
+        await assert_credential_store_conformance(lambda: _BrokenCredentialStore(shared), now=_NOW)
+
+
+async def test_session_store_conformance_accepts_the_reference_store_in_isolation() -> None:
+    await assert_session_store_conformance(
+        lambda: InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).sessions, now=_CONFORMANCE_NOW
     )
 
 
-async def test_session_registry_conformance_rejects_a_shared_factory_instance() -> None:
-    shared = InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).accounts
+async def test_session_store_conformance_rejects_shared_factory_state() -> None:
+    shared = InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).sessions
 
-    with pytest.raises(AssertionError, match=r"SessionRegistry factory invariant"):
-        await assert_session_registry_conformance(lambda: shared, now=_CONFORMANCE_NOW)
-
-
-async def test_session_registry_conformance_rejects_distinct_wrappers_over_shared_storage() -> None:
-    shared = InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).accounts
-    with pytest.raises(AssertionError, match=r"SessionRegistry factory isolation invariant"):
-        await assert_session_registry_conformance(lambda: _BrokenSessionStore(shared), now=_CONFORMANCE_NOW)
+    with pytest.raises(AssertionError, match=r"SessionStore factory invariant"):
+        await assert_session_store_conformance(lambda: shared, now=_CONFORMANCE_NOW)
+    with pytest.raises(AssertionError, match=r"SessionStore factory isolation invariant"):
+        await assert_session_store_conformance(lambda: _BrokenSessionStore(shared), now=_CONFORMANCE_NOW)
 
 
 @pytest.mark.parametrize(
-    ("toggle", "invariant"),
+    ("fault", "invariant"),
     [
-        ("corrupt_created_record", r"SessionRegistry\.create/get state invariant"),
-        ("returns_expired_record", r"SessionRegistry\.get expiry invariant"),
-        ("rebind_is_atomic", r"SessionRegistry\.rebind atomicity invariant"),
-        ("rebind_returns_exact", r"SessionRegistry\.rebind state invariant"),
-        ("rebind_commits", r"SessionRegistry\.rebind partial-write invariant"),
-        ("checks_ownership", r"SessionRegistry\.revoke_session_for_account ownership invariant"),
-        ("keeps_current", r"SessionRegistry\.revoke_other_sessions keep-current invariant"),
+        ("corrupt_created", r"SessionStore\.create/get state invariant"),
+        ("returns_expired", r"SessionStore\.get expiry invariant"),
+        ("rebind_non_atomic", r"SessionStore\.rebind atomicity invariant"),
+        ("rebind_yield", r"SessionStore\.rebind atomicity invariant"),
+        ("rebind_corrupt", r"SessionStore\.rebind state invariant"),
+        ("rebind_uncommitted", r"SessionStore\.rebind partial-write invariant"),
+        ("ignores_ownership", r"SessionStore\.revoke_session_for_account ownership invariant"),
+        ("drops_keep_current", r"SessionStore\.revoke_other_sessions keep-current invariant"),
+        ("misses_bulk_revocation", r"SessionStore\.revoke_sessions_for_account invariant"),
+        ("misses_external_sid", r"SessionStore\.revoke_by_external_sid invariant"),
+        ("repeat_revoke_nonzero", r"SessionStore\.revoke_by_external_sid invariant"),
+        ("misses_subject", r"SessionStore\.revoke_by_external_sid invariant"),
     ],
 )
-async def test_session_registry_conformance_names_each_broken_invariant(toggle: str, invariant: str) -> None:
-    def factory() -> _BrokenSessionStore:
-        store = _BrokenSessionStore(InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).accounts)
-        setattr(store, toggle, False)
-        return store
-
+async def test_session_store_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
     with pytest.raises(AssertionError, match=invariant):
-        await assert_session_registry_conformance(factory, now=_CONFORMANCE_NOW)
-
-
-async def test_session_registry_conformance_detects_a_yielding_rebind_lost_update() -> None:
-    with pytest.raises(AssertionError, match=r"SessionRegistry\.rebind atomicity invariant"):
-        await assert_session_registry_conformance(
-            lambda: _YieldingSessionStore(InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).accounts),
+        await assert_session_store_conformance(
+            lambda: _BrokenSessionStore(InMemorySecurityBackend(clock=lambda: _CONFORMANCE_NOW).sessions, fault=fault),
             now=_CONFORMANCE_NOW,
         )
 
 
-async def test_refresh_family_store_conformance_accepts_the_reference_store_in_isolation() -> None:
-    await assert_refresh_family_store_conformance(lambda: InMemorySecurityBackend(clock=lambda: _NOW).accounts)
+def _seeded_refresh_store() -> testing_module.InMemoryRefreshStore:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    backend.accounts.seed_account(
+        account_id="conformance-account", normalized_identifier="conformance-account@example.com"
+    )
+    return backend.refresh_tokens
 
 
-async def test_refresh_family_store_conformance_rejects_a_shared_factory_instance() -> None:
-    shared = _BrokenRefreshStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-
-    with pytest.raises(AssertionError, match=r"RefreshTokenFamilyStore factory invariant"):
-        await assert_refresh_family_store_conformance(lambda: shared)
+async def test_refresh_store_conformance_accepts_the_reference_store_in_isolation() -> None:
+    await assert_refresh_store_conformance(_seeded_refresh_store, now=_NOW)
 
 
-async def test_refresh_family_store_conformance_rejects_distinct_wrappers_over_shared_storage() -> None:
-    shared = InMemorySecurityBackend(clock=lambda: _NOW).accounts
+async def test_refresh_store_conformance_rejects_shared_factory_state() -> None:
+    shared = _seeded_refresh_store()
 
-    with pytest.raises(AssertionError, match=r"RefreshTokenFamilyStore factory isolation invariant"):
-        await assert_refresh_family_store_conformance(lambda: _BrokenRefreshStore(shared))
-
-
-@pytest.mark.parametrize(
-    ("toggle", "invariant"),
-    [
-        ("create_rejects_collisions", r"RefreshTokenFamilyStore\.create_family collision invariant"),
-        ("rejects_expiry", r"RefreshTokenFamilyStore\.prepare_rotation expiry invariant"),
-        ("rotate_is_atomic", r"RefreshTokenFamilyStore\.rotate atomicity invariant"),
-        ("rotate_commits", r"RefreshTokenFamilyStore\.rotate partial-write invariant"),
-        ("rotate_rejects_expiry", r"RefreshTokenFamilyStore\.rotate late-expiry invariant"),
-        ("rotate_revalidates_epoch", r"RefreshTokenFamilyStore\.rotate epoch invariant"),
-        ("idempotency_receipt", r"RefreshTokenFamilyStore\.prepare_rotation idempotency invariant"),
-        ("replays_revoke", r"RefreshTokenFamilyStore\.prepare_rotation replay invariant"),
-        ("checks_ownership", r"RefreshTokenFamilyStore\.revoke_token_for_account ownership invariant"),
-    ],
-)
-async def test_refresh_family_store_conformance_names_each_broken_invariant(toggle: str, invariant: str) -> None:
-    def factory() -> _BrokenRefreshStore:
-        store = _BrokenRefreshStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-        setattr(store, toggle, False)
-        return store
-
-    with pytest.raises(AssertionError, match=invariant):
-        await assert_refresh_family_store_conformance(factory)
+    with pytest.raises(AssertionError, match=r"RefreshStore factory invariant"):
+        await assert_refresh_store_conformance(lambda: shared, now=_NOW)
+    with pytest.raises(AssertionError, match=r"RefreshStore factory isolation invariant"):
+        await assert_refresh_store_conformance(lambda: _BrokenRefreshStore(shared), now=_NOW)
 
 
 @pytest.mark.parametrize(
-    ("attribute", "value", "invariant"),
+    ("fault", "invariant"),
     [
-        ("rejected_create_marker", 1, r"create_family state invariant"),
-        ("corrupt_context_marker", 1, r"prepare_rotation state invariant"),
-        ("rejected_create_marker", 2, r"create_family expiry setup invariant"),
-        ("rejected_create_marker", 15, r"prepare_rotation expiry setup invariant"),
-        ("accepts_shared_expiry", True, r"prepare_rotation shared-expiry invariant"),
-        ("rejected_create_marker", 3, r"rotate atomicity setup invariant"),
-        ("durable_rotation_state", False, r"rotate durable-state invariant"),
-        ("rejected_create_marker", 6, r"rotate partial-write setup invariant"),
-        ("rejected_create_marker", 10, r"rotate late-expiry setup invariant"),
-        ("corrupt_context_marker", 10, r"rotate late-expiry setup invariant"),
-        ("rejected_create_marker", 13, r"rotate epoch setup invariant"),
-        ("has_password_state", False, r"rotate epoch setup invariant"),
-        ("rejected_create_marker", 8, r"prepare_rotation replay setup invariant"),
-        ("replay_revocation_is_durable", False, r"prepare_rotation replay invariant"),
-        ("rejected_create_marker", 11, r"revoke_token_for_account ownership setup invariant"),
-        ("ownership_mutates_silently", True, r"revoke_token_for_account ownership invariant"),
+        ("collision_accepted", r"RefreshStore\.create_family uniqueness invariant"),
+        ("rotate_non_atomic", r"RefreshStore\.rotate atomicity invariant"),
+        ("misses_idempotency_receipt", r"RefreshStore\.prepare_rotation idempotency invariant"),
+        ("misses_replay_revocation", r"RefreshStore\.prepare_rotation replay invariant"),
+        ("ignores_ownership", r"RefreshStore\.revoke_token_for_account ownership invariant"),
+        ("revoke_family_ignores_state", r"RefreshStore\.revoke_family invariant"),
     ],
 )
-async def test_refresh_family_store_conformance_names_setup_and_exact_state_invariants(
-    attribute: str, value: object, invariant: str
-) -> None:
-    def factory() -> _BrokenRefreshStore:
-        store = _BrokenRefreshStore(InMemorySecurityBackend(clock=lambda: _NOW).accounts)
-        setattr(store, attribute, value)
-        return store
-
+async def test_refresh_store_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
     with pytest.raises(AssertionError, match=invariant):
-        await assert_refresh_family_store_conformance(factory)
+        await assert_refresh_store_conformance(
+            lambda: _BrokenRefreshStore(_seeded_refresh_store(), fault=fault), now=_NOW
+        )
 
 
-async def test_mfa_store_conformance_rejects_a_non_monotonic_store() -> None:
-    with pytest.raises(AssertionError, match="monotonicity invariant"):
-        await assert_mfa_store_conformance(_BrokenMFAStore)
+async def test_invitation_store_conformance_accepts_and_names_broken_invariants() -> None:
+    await assert_invitation_store_conformance(
+        lambda: InMemorySecurityBackend(clock=lambda: _NOW).invitations, seed=seed_conformance_invitation, now=_NOW
+    )
+    shared = InMemorySecurityBackend(clock=lambda: _NOW).invitations
+    with pytest.raises(AssertionError, match=r"InvitationStore factory invariant"):
+        await assert_invitation_store_conformance(lambda: shared, seed=seed_conformance_invitation, now=_NOW)
+    with pytest.raises(AssertionError, match=r"InvitationStore factory isolation invariant"):
+        await assert_invitation_store_conformance(
+            lambda: _BrokenInvitationStore(shared), seed=seed_conformance_invitation, now=_NOW
+        )
 
 
 @pytest.mark.parametrize(
-    ("factory", "invariant"),
+    ("fault", "invariant"),
     [
-        (_AlwaysAdvanceMFAStore, r"MFAStore\.advance_totp_counter atomicity invariant"),
-        (_EqualCounterMFAStore, r"MFAStore\.advance_totp_counter monotonicity invariant"),
-        (_AlwaysConsumeRecoveryStore, r"MFAStore\.consume_recovery_code atomicity invariant"),
+        ("accepts_expired", r"InvitationStore\.consume expiry invariant"),
+        ("accepts_unknown", r"InvitationStore\.consume invariant"),
+        ("consume_non_atomic", r"InvitationStore\.consume atomicity invariant"),
+        ("release_noop", r"InvitationStore\.release invariant"),
     ],
 )
-async def test_mfa_store_conformance_names_atomic_invariants(
-    factory: Callable[[], testing_module.MFAStore], invariant: str
-) -> None:
+async def test_invitation_store_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
     with pytest.raises(AssertionError, match=invariant):
-        await assert_mfa_store_conformance(factory)
+        await assert_invitation_store_conformance(
+            lambda: _BrokenInvitationStore(InMemorySecurityBackend(clock=lambda: _NOW).invitations, fault=fault),
+            seed=seed_conformance_invitation,
+            now=_NOW,
+        )
 
 
-async def test_mfa_store_conformance_names_activation_setup_invariant() -> None:
-    with pytest.raises(AssertionError, match=r"MFAStore setup invariant"):
-        await assert_mfa_store_conformance(_RejectingMFAActivationStore)
-
-
-async def test_mfa_login_challenge_conformance_rejects_an_unburned_binding() -> None:
-    with pytest.raises(AssertionError, match="account-binding burn invariant"):
-        await assert_mfa_login_challenge_store_conformance(_BrokenMFALoginChallengeStore)
+async def test_security_store_conformance_accepts_the_reference_store() -> None:
+    await assert_security_store_conformance(MemoryStore, clock=FakeClock(_CONFORMANCE_NOW))
 
 
 @pytest.mark.parametrize(
-    ("factory", "invariant"),
+    ("fault", "invariant"),
     [
-        (_WrongMFAAccountStore, r"MFALoginChallengeStore binding invariant"),
-        (_WrongMFAEpochStore, r"MFALoginChallengeStore epoch invariant"),
-        (_RetainedExpiredMFAStore, r"MFALoginChallengeStore expiry invariant"),
-        (_UnburnedMFAEpochStore, r"MFALoginChallengeStore epoch-binding burn invariant"),
-        (_ReplayingMFAChallengeStore, r"MFALoginChallengeStore atomicity invariant"),
-        (_UnburnedExpiredMFAStore, r"MFALoginChallengeStore expiry burn invariant"),
+        ("clobbers_set_if_absent", r"Store\.put overwrite invariant"),
+        ("destructive_get", r"Store\.get invariant"),
+        ("pop_non_atomic", r"Store\.pop atomicity invariant"),
+        ("pop_yield", r"Store\.pop atomicity invariant"),
+        ("drops_before_ttl", r"Store expiry invariant"),
+        ("bad_increment", r"Store\.increment invariant"),
     ],
 )
-async def test_mfa_login_challenge_conformance_names_rejected_value_invariants(
-    factory: Callable[[], testing_module.MFALoginChallengeStore], invariant: str
-) -> None:
+async def test_security_store_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
+    clock = FakeClock(_CONFORMANCE_NOW)
     with pytest.raises(AssertionError, match=invariant):
-        await assert_mfa_login_challenge_store_conformance(factory)
-
-
-async def test_webauthn_challenge_conformance_rejects_an_unburned_binding() -> None:
-    with pytest.raises(AssertionError, match="binding burn invariant"):
-        await assert_webauthn_challenge_store_conformance(_BrokenWebAuthnChallengeStore)
-
-
-@pytest.mark.parametrize(
-    ("factory", "invariant"),
-    [
-        (_WrongWebAuthnBindingStore, r"WebAuthnChallengeStore binding invariant"),
-        (_WrongWebAuthnPurposeStore, r"WebAuthnChallengeStore purpose invariant"),
-        (_RetainedExpiredWebAuthnStore, r"WebAuthnChallengeStore expiry invariant"),
-        (_UnburnedWebAuthnPurposeStore, r"WebAuthnChallengeStore purpose burn invariant"),
-        (_ReplayingWebAuthnChallengeStore, r"WebAuthnChallengeStore atomicity invariant"),
-    ],
-)
-async def test_webauthn_challenge_conformance_names_rejected_value_invariants(
-    factory: Callable[[], testing_module.WebAuthnChallengeStore], invariant: str
-) -> None:
-    with pytest.raises(AssertionError, match=invariant):
-        await assert_webauthn_challenge_store_conformance(factory)
-
-
-async def test_passkey_conformance_rejects_unpersisted_assertion_state() -> None:
-    with pytest.raises(AssertionError, match="state invariant"):
-        await assert_passkey_store_conformance(_BrokenPasskeyStore)
-
-
-@pytest.mark.parametrize(
-    ("store", "invariant"),
-    [
-        (_RejectingPasskeyStore, r"PasskeyStore setup invariant"),
-        (_NonAtomicPasskeyResultStore, r"PasskeyStore\.record_assertion atomicity invariant"),
-    ],
-)
-async def test_passkey_conformance_names_setup_and_atomicity_invariants(
-    store: Callable[[], testing_module.InMemoryPasskeyStore], invariant: str
-) -> None:
-    with pytest.raises(AssertionError, match=invariant):
-        await assert_passkey_store_conformance(store)
-
-
-@pytest.mark.parametrize(
-    ("store", "invariant"),
-    [
-        (_BrokenPasskeyCloneResultStore, r"clone-risk invariant"),
-        (_BrokenPasskeyCloneStateStore, r"clone-state invariant"),
-    ],
-)
-async def test_passkey_conformance_names_clone_risk_invariants(
-    store: Callable[[], testing_module.InMemoryPasskeyStore], invariant: str
-) -> None:
-    with pytest.raises(AssertionError, match=invariant):
-        await assert_passkey_store_conformance(store)
-
-
-async def test_step_up_store_conformance_accepts_the_reference_store() -> None:
-    await assert_step_up_store_conformance(testing_module.InMemoryStepUpStore)
-
-
-@pytest.mark.parametrize("binding", ["principal", "epoch", "purpose", "transport", "expiry"])
-async def test_step_up_store_conformance_names_each_bound_value(binding: str) -> None:
-    with pytest.raises(AssertionError, match=rf"StepUpStore\.consume {binding} invariant"):
-        await assert_step_up_store_conformance(lambda: _BrokenStepUpStore(ignored_binding=binding))
-
-
-async def test_step_up_store_conformance_detects_yielding_double_consume() -> None:
-    with pytest.raises(AssertionError, match=r"StepUpStore\.consume atomicity invariant"):
-        await assert_step_up_store_conformance(_YieldingStepUpStore)
-
-
-async def test_step_up_store_conformance_detects_a_replayed_grant() -> None:
-    with pytest.raises(AssertionError, match=r"StepUpStore\.consume replay invariant"):
-        await assert_step_up_store_conformance(_ReplayStepUpStore)
+        await assert_security_store_conformance(lambda: _BrokenSecurityStore(MemoryStore(), fault=fault), clock=clock)
 
 
 async def test_rate_limiter_conformance_accepts_the_reference_limiter() -> None:
@@ -415,10 +244,10 @@ async def test_rate_limiter_conformance_accepts_the_reference_limiter() -> None:
     )
 
 
-@pytest.mark.parametrize("limiter", [_NonAtomicLimiter, _UnderAdmittingLimiter])
-async def test_rate_limiter_conformance_names_exact_admission_invariant(limiter: Callable[[int], RateLimiter]) -> None:
+@pytest.mark.parametrize("fault", ["non_atomic", "under_admit"])
+async def test_rate_limiter_conformance_names_exact_admission_invariant(fault: str) -> None:
     with pytest.raises(AssertionError, match=r"RateLimiter\.acquire atomicity invariant: .*admit exactly k"):
-        await assert_rate_limiter_conformance(limiter)
+        await assert_rate_limiter_conformance(lambda limit: _FaultRateLimiter(limit=limit, fault=fault))
 
 
 @pytest.mark.parametrize(("limit", "concurrency"), [(0, 20), (5, 0), (5, 4), (True, 20), (5, True)])
@@ -429,39 +258,24 @@ async def test_rate_limiter_conformance_rejects_invalid_scenario_bounds(limit: o
                 policies={"conformance.rate_limit": RateLimitPolicy(limit=valid_limit, window=timedelta(minutes=5))},
                 store=MemoryStore(),
             ),
-            limit=limit,  # type: ignore[arg-type]  # parametrization proves runtime validation rejects non-integers
-            concurrency=concurrency,  # type: ignore[arg-type]  # parametrization proves runtime validation rejects non-integers
+            limit=limit,  # type: ignore[arg-type]
+            concurrency=concurrency,  # type: ignore[arg-type]
         )
 
 
-async def test_reference_account_conformance_families() -> None:
-    await assert_mfa_store_conformance(testing_module.InMemoryMFAStore)
-    await assert_mfa_login_challenge_store_conformance(testing_module.InMemoryMFALoginChallengeStore)
-    await assert_webauthn_challenge_store_conformance(testing_module.InMemoryWebAuthnChallengeStore)
-    await assert_passkey_store_conformance(testing_module.InMemoryPasskeyStore)
-
-
 async def test_secret_protector_conformance_accepts_the_reference_protector() -> None:
-    await assert_secret_protector_conformance(
-        lambda: AESGCMSecretProtector(active_key=SecretProtectorKey("v1", b"s" * 32))
-    )
-
-
-async def test_secret_protector_conformance_rejects_ignored_associated_data() -> None:
-    with pytest.raises(AssertionError, match="associated data"):
-        await assert_secret_protector_conformance(_AADIgnoringSecretProtector)
+    await assert_secret_protector_conformance(lambda: AESGCMSecretProtector(active_key=SecretKey("v1", b"s" * 32)))
 
 
 @pytest.mark.parametrize(
-    ("factory", "invariant"),
+    ("fault", "invariant"),
     [
-        (_WrongSecretRoundTripProtector, r"SecretProtector round-trip invariant"),
-        (_WrongSecretVersionProtector, r"SecretProtector key-version invariant"),
-        (_DeterministicSecretProtector, r"SecretProtector non-determinism invariant"),
+        ("aad_ignored", r"associated data"),
+        ("wrong_round_trip", r"SecretProtector round-trip invariant"),
+        ("wrong_version", r"SecretProtector key-version invariant"),
+        ("deterministic", r"SecretProtector non-determinism invariant"),
     ],
 )
-async def test_secret_protector_conformance_names_the_remaining_invariants(
-    factory: Callable[[], testing_module.SecretProtector], invariant: str
-) -> None:
+async def test_secret_protector_conformance_names_each_broken_invariant(fault: str, invariant: str) -> None:
     with pytest.raises(AssertionError, match=invariant):
-        await assert_secret_protector_conformance(factory)
+        await assert_secret_protector_conformance(lambda: _FaultSecretProtector(fault=fault))

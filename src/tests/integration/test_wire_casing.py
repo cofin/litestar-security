@@ -32,6 +32,7 @@ from litestar_security.accounts import (
     LocalMFAChallenge,
     LocalSession,
     LocalSessionList,
+    NotificationCommand,
     OperationMessage,
     PurposeTokenCodec,
     RefreshReceiptKey,
@@ -45,8 +46,9 @@ from litestar_security.authentication import public
 from litestar_security.providers import LocalKeyRing, SigningKey
 from litestar_security.providers.oauth import OAuthOperationSummary, ProtectedResourceConfig
 from litestar_security.schema import WirePolicy, WireStruct
+from litestar_security.testing import InMemorySecurityBackend
 from tests.fixtures.auth_stubs import resolved_return_dto
-from tests.fixtures.collaborators import NotifyingLocalAccountStore, build_token_pair
+from tests.fixtures.collaborators import build_token_pair
 from tests.integration.test_openapi_document import build_documented_app
 
 SNAKE = WirePolicy()
@@ -57,7 +59,7 @@ LENIENT = WirePolicy(rename="camel", forbid_unknown_fields=False)
 _EXEMPT_SCHEMAS = frozenset({"OIDCBackchannelLogout", "RouteError", "TokenPair"})
 _SNAKE_MEMBER = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)+$")
 _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
-_PASSWORD = "correct horse battery staple"  # noqa: S105 - a fixed test password
+_PASSWORD = "correct horse battery staple"  # noqa: S105
 
 
 def _schemas(document: dict[str, Any]) -> dict[str, Any]:
@@ -111,8 +113,11 @@ def _nesting_depth(schema: type[Any], seen: frozenset[type[Any]] = frozenset()) 
     return max(nested, default=0)
 
 
-async def _discard(*_args: object, **_kwargs: object) -> None:
-    return None
+def _token_for(delivered: list[NotificationCommand], template: str) -> str:
+    """Return the most recent one-time token issued under one template."""
+    tokens = [command.token for command in delivered if command.template == template]
+    assert tokens, f"no {template} token was delivered"
+    return tokens[-1]
 
 
 @get("/csrf", auth=public(), csrf_required=True)
@@ -121,9 +126,13 @@ async def _csrf_seed() -> None:
     return
 
 
-def _runtime_app(policy: WirePolicy, accounts: NotifyingLocalAccountStore, private_key: bytes) -> Litestar:
+def _runtime_app(
+    policy: WirePolicy, backend: InMemorySecurityBackend, delivered: list[NotificationCommand], private_key: bytes
+) -> Litestar:
+    async def on_notify(notification: NotificationCommand) -> None:
+        delivered.append(notification)
+
     local_auth = LocalAuth.hybrid(
-        accounts=cast("Any", accounts),
         secrets=LocalAuthSecrets(
             purpose_tokens=PurposeTokenCodec(pepper=b"p" * 32),
             refresh_codec=RefreshTokenCodec(pepper=b"q" * 32),
@@ -136,12 +145,13 @@ def _runtime_app(policy: WirePolicy, accounts: NotifyingLocalAccountStore, priva
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-client",  # noqa: S106 - a public JWT audience
+        token_audience="local-client",  # noqa: S106
         registration=RegistrationPolicy.public(),
+        on_notify=on_notify,
     )
     return Litestar(
         route_handlers=[_csrf_seed],
-        csrf_config=CSRFConfig(secret="wire-casing-csrf-secret"),  # noqa: S106 - a fixed test secret
+        csrf_config=CSRFConfig(secret="wire-casing-csrf-secret"),  # noqa: S106
         middleware=[
             CookieBackendConfig(
                 secret=bytes(range(16)),
@@ -155,9 +165,7 @@ def _runtime_app(policy: WirePolicy, accounts: NotifyingLocalAccountStore, priva
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
-                    local_auth=local_auth,
-                    wire_rename=policy.rename,
-                    wire_forbid_unknown_fields=policy.forbid_unknown_fields,
+                    local_auth=local_auth, wire=policy, **cast("dict[str, Any]", backend.security_config_kwargs())
                 )
             )
         ],
@@ -254,9 +262,8 @@ def test_a_documented_returned_body_is_the_one_the_route_sends(documents: dict[s
     paths = documents["camel"]["paths"]
     logout = paths["/auth/oauth/{provider}/logout"]["post"]["responses"]["200"]
     link = paths["/auth/oauth/{provider}/links/{provider_account_id}/unlink"]["post"]["responses"]["200"]
-    arms = logout["content"]["application/json"]["schema"]["oneOf"]
 
-    assert any(arm.get("$ref", "").endswith("/OAuthOperationSummary") for arm in arms)
+    assert logout["content"]["application/json"]["schema"]["$ref"].endswith("/OAuthOperationSummary")
     assert link["content"]["application/json"]["schema"]["$ref"].endswith("/OAuthOperationSummary")
     assert "providerAccountId" in _members(documents["camel"], "OAuthOperationSummary")
 
@@ -295,11 +302,10 @@ def test_no_documented_response_publishes_an_empty_media_type(documents: dict[st
 def test_a_generated_route_decodes_the_configured_casing_and_rejects_the_other(
     policy: WirePolicy, identifier: str, accepted: str, rejected: str, private_key: bytes
 ) -> None:
-    accounts = NotifyingLocalAccountStore(
-        _discard, clock=lambda: _NOW, identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    delivered: list[NotificationCommand] = []
 
-    with TestClient(_runtime_app(policy, accounts, private_key)) as client:
+    with TestClient(_runtime_app(policy, backend, delivered, private_key)) as client:
         body = {identifier: "person@example.com", "PASSWORD" if policy is SHOUTED else "password": _PASSWORD}
         assert client.post("/auth/register", json={**body, accepted: "Person"}).status_code == HTTP_202_ACCEPTED
         assert client.post("/auth/register", json={**body, rejected: "Person"}).status_code == HTTP_400_BAD_REQUEST
@@ -309,11 +315,10 @@ def test_a_generated_route_decodes_the_configured_casing_and_rejects_the_other(
 def test_an_unknown_member_is_rejected_only_when_the_policy_forbids_it(
     policy: WirePolicy, expected: int, private_key: bytes
 ) -> None:
-    accounts = NotifyingLocalAccountStore(
-        _discard, clock=lambda: _NOW, identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    delivered: list[NotificationCommand] = []
 
-    with TestClient(_runtime_app(policy, accounts, private_key)) as client:
+    with TestClient(_runtime_app(policy, backend, delivered, private_key)) as client:
         response = client.post(
             "/auth/register", json={"identifier": "person@example.com", "password": _PASSWORD, "nickname": "Person"}
         )
@@ -322,16 +327,15 @@ def test_an_unknown_member_is_rejected_only_when_the_policy_forbids_it(
 
 
 def test_a_generated_response_and_its_nested_members_encode_in_the_configured_casing(private_key: bytes) -> None:
-    accounts = NotifyingLocalAccountStore(
-        _discard, clock=lambda: _NOW, identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    delivered: list[NotificationCommand] = []
 
-    with TestClient(_runtime_app(CAMEL, accounts, private_key)) as client:
+    with TestClient(_runtime_app(CAMEL, backend, delivered, private_key)) as client:
         registration = client.post(
             "/auth/register", json={"identifier": "person@example.com", "password": _PASSWORD, "displayName": "Person"}
         )
         assert registration.status_code == HTTP_202_ACCEPTED
-        confirmation = client.post("/auth/verification/confirm", json={"token": accounts.token_for("local.verify")})
+        confirmation = client.post("/auth/verification/confirm", json={"token": _token_for(delivered, "local.verify")})
         assert confirmation.status_code == HTTP_200_OK
         assert client.get("/csrf").status_code == HTTP_200_OK
         csrf_headers = {"x-csrftoken": cast("str", client.cookies.get("csrftoken"))}
@@ -350,11 +354,10 @@ def test_a_generated_response_and_its_nested_members_encode_in_the_configured_ca
 
 def test_the_token_response_keeps_its_specification_member_names(private_key: bytes) -> None:
     """RFC 6749 names every member of the token response, so no policy renames them."""
-    accounts = NotifyingLocalAccountStore(
-        _discard, clock=lambda: _NOW, identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    delivered: list[NotificationCommand] = []
 
-    with TestClient(_runtime_app(CAMEL, accounts, private_key)) as client:
+    with TestClient(_runtime_app(CAMEL, backend, delivered, private_key)) as client:
         assert (
             client.post(
                 "/auth/register",
@@ -363,7 +366,7 @@ def test_the_token_response_keeps_its_specification_member_names(private_key: by
             == HTTP_202_ACCEPTED
         )
         assert (
-            client.post("/auth/verification/confirm", json={"token": accounts.token_for("local.verify")}).status_code
+            client.post("/auth/verification/confirm", json={"token": _token_for(delivered, "local.verify")}).status_code
             == HTTP_200_OK
         )
         issued = client.post("/auth/token", json={"identifier": "person@example.com", "password": _PASSWORD})
@@ -380,7 +383,7 @@ def test_the_protected_resource_metadata_is_unaffected_by_the_casing_policy() ->
             authorization_servers=("https://issuer.example.com",),
             scopes_supported=("read",),
         ),
-        wire_rename="camel",
+        wire=WirePolicy(rename="camel"),
     )
 
     with create_test_client([], plugins=[SecurityPlugin(config)]) as client:

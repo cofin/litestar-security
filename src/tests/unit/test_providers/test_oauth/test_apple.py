@@ -8,14 +8,15 @@ from hashlib import sha256
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
-import httpx2
+import httpx
 import jwt
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._typing import HTTPX2_INSTALLED, MissingDependencyError
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
-from litestar_security.config import WorkerLimits
 from litestar_security.context import AuthenticationEvidence
+from litestar_security.providers._http import HTTPOutcome
 from litestar_security.providers.jwt import JSONValue, JWTClaims, JWTValidationConfig, VerificationKey
 from litestar_security.providers.oauth import (
     APPLE_AUTHORIZATION_ENDPOINT,
@@ -47,6 +48,7 @@ from litestar_security.providers.oauth import (
     is_private_relay_email,
     parse_apple_user,
 )
+from litestar_security.workers import WorkerLimits
 from tests.fixtures.collaborators import AsyncRecordingJWTVerifier as StubVerifier
 
 _NOW = datetime(2026, 7, 28, 12, 0, tzinfo=timezone.utc)
@@ -113,7 +115,7 @@ def _c_hash(code: str) -> str:
     return urlsafe_b64encode(sha256(code.encode("ascii")).digest()[:16]).rstrip(b"=").decode("ascii")
 
 
-def _sign_apple_token(  # noqa: PLR0913 - test helper mirrors JWT header/key dimensions
+def _sign_apple_token(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
     payload: Mapping[str, object],
     *,
@@ -149,7 +151,7 @@ def _sign_apple_token(  # noqa: PLR0913 - test helper mirrors JWT header/key dim
     return token
 
 
-def _id_token_payload(  # noqa: PLR0913 - test helper exposes optional Apple ID-token claims
+def _id_token_payload(
     *,
     aud: str | list[str] = _WEB_CLIENT_ID,
     sub: str = "001234.abcdef0123456789.0123",
@@ -210,8 +212,8 @@ def _start(*, scopes: frozenset[str] = APPLE_DEFAULT_SCOPES) -> OAuthTransaction
     )
 
 
-def _json_response(request: httpx2.Request, payload: dict[str, object], *, status_code: int = 200) -> httpx2.Response:
-    return httpx2.Response(
+def _json_response(request: httpx.Request, payload: dict[str, object], *, status_code: int = 200) -> httpx.Response:
+    return httpx.Response(
         status_code, headers={"content-type": "application/json"}, content=json.dumps(payload).encode(), request=request
     )
 
@@ -221,7 +223,7 @@ def test_apple_constants_and_jwks_source() -> None:
 
     assert APPLE_ISSUER == "https://appleid.apple.com"
     assert APPLE_AUTHORIZATION_ENDPOINT == "https://appleid.apple.com/auth/authorize"
-    assert APPLE_TOKEN_ENDPOINT == "https://appleid.apple.com/auth/token"  # noqa: S105 - public URL
+    assert APPLE_TOKEN_ENDPOINT == "https://appleid.apple.com/auth/token"  # noqa: S105
     assert APPLE_REVOCATION_ENDPOINT == "https://appleid.apple.com/auth/revoke"
     assert APPLE_JWKS_URI == "https://appleid.apple.com/auth/keys"
     assert APPLE_PRIVATE_RELAY_DOMAIN == "privaterelay.appleid.com"
@@ -382,7 +384,7 @@ def test_parse_apple_user_rejects_malformed_payloads(payload: Any) -> None:
 
 def test_apple_value_objects_redact_secrets_and_validate() -> None:
     exchange = AppleNativeExchange(
-        identity_token="id-tok-secret",  # noqa: S106 - unit test fixture token
+        identity_token="id-tok-secret",  # noqa: S106
         authorization_code="code-secret",
         nonce="nonce-secret",
         raw_nonce="raw-nonce-secret",
@@ -393,6 +395,9 @@ def test_apple_value_objects_redact_secrets_and_validate() -> None:
     assert "code-secret" not in rendered
     assert "nonce-secret" not in rendered
     assert "raw-nonce-secret" not in rendered
+    assert "Ada" not in rendered
+    assert "Lovelace" not in rendered
+    assert "ada@example.com" not in rendered
     assert exchange.user is not None
     assert exchange.user.to_profile().display_name == "Ada Lovelace"
 
@@ -459,7 +464,7 @@ async def test_apple_web_exchange_and_identity_normalization(
         typ=typ,
     )
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen_forms.append(parse_qs(request.content.decode()))
         return _json_response(
             request,
@@ -476,7 +481,7 @@ async def test_apple_web_exchange_and_identity_normalization(
         client_id=_WEB_CLIENT_ID,
         client_secret=_apple_signer(jwt_key_material),
         jwks=_apple_jwks(jwt_key_material),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_public_resolver,
     )
     tx = _transaction()
@@ -516,25 +521,25 @@ async def test_apple_web_exchange_and_identity_normalization(
 async def test_apple_provider_supports_refresh_and_revoke(jwt_key_material: Mapping[str, tuple[bytes, bytes]]) -> None:
     seen_paths: list[str] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen_paths.append(request.url.path)
         if request.url.path == "/auth/token":
             return _json_response(
                 request, {"access_token": "refreshed-access", "token_type": "Bearer", "expires_in": 3600}
             )
-        return httpx2.Response(200, request=request)
+        return httpx.Response(200, request=request)
 
     provider = AppleOAuthProvider(
         client_id=_WEB_CLIENT_ID,
         client_secret=_apple_signer(jwt_key_material),
         jwks=_apple_jwks(jwt_key_material),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_public_resolver,
     )
     refreshed = await provider.refresh(SecretStr("apple-refresh"), current_scopes=APPLE_DEFAULT_SCOPES, now=_NOW)
     await provider.revoke(
         SecretStr("apple-refresh"),
-        token_type_hint="refresh_token",  # noqa: S106 - RFC 7009 token type hint
+        token_type_hint="refresh_token",  # noqa: S106
     )
     await provider.aclose()
 
@@ -568,7 +573,7 @@ async def test_apple_native_exchange_verifies_bundle_id_nonce_c_hash_and_exchang
     )
     seen_forms: list[dict[str, list[str]]] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen_forms.append(parse_qs(request.content.decode()))
         return _json_response(
             request,
@@ -586,7 +591,7 @@ async def test_apple_native_exchange_verifies_bundle_id_nonce_c_hash_and_exchang
         client_secret=_apple_signer(jwt_key_material),
         jwks=_apple_jwks(jwt_key_material),
         native_client_ids=frozenset({_IOS_BUNDLE_ID}),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_public_resolver,
     )
 
@@ -653,7 +658,7 @@ async def test_apple_native_exchange_rejects_mismatched_c_hash_and_exchanged_sub
         jwt_key_material, _id_token_payload(aud=_IOS_BUNDLE_ID, sub="different-subject", nonce=None)
     )
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         return _json_response(
             request,
             {
@@ -669,7 +674,7 @@ async def test_apple_native_exchange_rejects_mismatched_c_hash_and_exchanged_sub
         client_secret=_apple_signer(jwt_key_material),
         jwks=_apple_jwks(jwt_key_material),
         native_client_ids=frozenset({_IOS_BUNDLE_ID}),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_public_resolver,
     )
     with pytest.raises(OAuthProviderError):
@@ -848,7 +853,7 @@ async def test_apple_server_notification_verifier_accepts_valid_events(
     assert result.event_type is event_type
     assert result.subject == "001234.abcdef.0123"
     assert result.event_time == datetime.fromtimestamp(event_seconds, timezone.utc)
-    assert result.token_id == "apple-event-jti-1"  # noqa: S105 - JWT jti identifier fixture
+    assert result.token_id == "apple-event-jti-1"  # noqa: S105
     assert result.audiences == frozenset({_WEB_CLIENT_ID})
     assert result.email == email
     if email is not None:
@@ -1039,7 +1044,7 @@ async def test_apple_native_secrets_variants_and_identity_edge_cases(
         ),
     )
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen_secrets.append(parse_qs(request.content.decode())["client_secret"][0])
         return _json_response(request, {"access_token": "native-access", "token_type": "Bearer", "expires_in": 3600})
 
@@ -1049,7 +1054,7 @@ async def test_apple_native_secrets_variants_and_identity_edge_cases(
         jwks=_apple_jwks(jwt_key_material),
         native_client_ids=frozenset({_IOS_BUNDLE_ID}),
         native_client_secrets={_IOS_BUNDLE_ID: lambda: SecretStr("ios-callable-secret")},
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_public_resolver,
     )
     outcome = await provider.exchange_native(
@@ -1095,7 +1100,7 @@ async def test_apple_native_secret_factory_errors_and_custom_verifier_rejection(
         jwks=_apple_jwks(jwt_key_material),
         native_client_ids=frozenset({_IOS_BUNDLE_ID}),
         native_client_secrets={_IOS_BUNDLE_ID: bad_return_secret},
-        transport=httpx2.MockTransport(lambda req: httpx2.Response(200, request=req)),
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req)),
         resolver=_public_resolver,
     )
     with pytest.raises(OAuthProviderError):
@@ -1143,3 +1148,68 @@ async def test_apple_id_token_rejects_malformed_optional_claims(
 
     with pytest.raises(OAuthProviderError):
         await provider.verify_identity_token(token, now=_NOW)
+
+
+class _RecordingAppleTransport:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        data: Mapping[str, str] | None = None,
+        json_body: object | None = None,
+        sni_hostname: str | None = None,
+        maximum_bytes: int,
+    ) -> HTTPOutcome:
+        del method, url, headers, data, json_body, sni_hostname, maximum_bytes
+        return HTTPOutcome(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body=b'{"access_token":"apple-access","token_type":"Bearer","expires_in":3600}',
+        )
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_apple_accepts_custom_transport_and_httpx2_backend(
+    jwt_key_material: Mapping[str, tuple[bytes, bytes]],
+) -> None:
+    custom_transport = _RecordingAppleTransport()
+    provider = AppleOAuthProvider(
+        client_id=_WEB_CLIENT_ID,
+        client_secret=_apple_signer(jwt_key_material),
+        jwks=_apple_jwks(jwt_key_material),
+        transport=custom_transport,
+        resolver=_public_resolver,
+    )
+    refreshed = await provider.refresh(SecretStr("apple-refresh"), current_scopes=APPLE_DEFAULT_SCOPES, now=_NOW)
+    await provider.aclose()
+    assert refreshed.access_token.get_secret_value() == "apple-access"
+    assert custom_transport.closed is True
+
+    if HTTPX2_INSTALLED:
+        httpx2_provider = AppleOAuthProvider(
+            client_id=_WEB_CLIENT_ID,
+            client_secret=_apple_signer(jwt_key_material),
+            jwks=_apple_jwks(jwt_key_material),
+            resolver=_public_resolver,
+            http_backend="httpx2",
+        )
+        assert httpx2_provider.oauth is not None
+        assert httpx2_provider.oauth.closed is False
+        await httpx2_provider.aclose()
+        assert httpx2_provider.oauth.closed is True
+    else:
+        with pytest.raises(MissingDependencyError, match=r"litestar-security\[httpx2\]"):
+            AppleOAuthProvider(
+                client_id=_WEB_CLIENT_ID,
+                client_secret=_apple_signer(jwt_key_material),
+                jwks=_apple_jwks(jwt_key_material),
+                resolver=_public_resolver,
+                http_backend="httpx2",
+            )

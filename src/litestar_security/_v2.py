@@ -12,6 +12,7 @@ from litestar.controller import Controller
 from litestar.di import Provide
 from litestar.dto._codegen_backend import DTOCodegenBackend
 from litestar.handlers.base import BaseRouteHandler
+from litestar.handlers.websocket_handlers import WebsocketListener
 from litestar.middleware._internal.exceptions import ExceptionHandlerMiddleware
 from litestar.middleware.csrf import CSRFMiddleware
 from litestar.openapi.config import OpenAPIConfig
@@ -32,7 +33,6 @@ __all__ = (
     "handler_ownership_layers",
     "init_dto_subclass",
     "iter_handler_layers",
-    "iter_router_entries",
     "make_provider",
     "openapi_controller_modules",
     "prepare_v2_router",
@@ -43,7 +43,7 @@ __all__ = (
     "resolve_guards",
     "resolve_response_class",
     "resolve_security",
-    "resolve_signature_namespace",
+    "transform_router_handlers_v2",
     "wrap_csrf_middleware",
     "wrap_exception_handler",
 )
@@ -58,12 +58,7 @@ class V2DTOBackendBase(DTOCodegenBackend):
         return model_name
 
 
-def make_provider(
-    fn: Any,  # noqa: ANN401 - arbitrary dependency factory callable
-    *,
-    scope: str = "handler",
-    sync_to_thread: bool | None = None,
-) -> Provide:
+def make_provider(fn: Any, *, scope: str = "handler", sync_to_thread: bool | None = None) -> Provide:
     """Create a Litestar 2 ``Provide`` wrapper matching v3 scope semantics."""
     return Provide(fn, use_cache=(scope != "handler"), sync_to_thread=sync_to_thread)
 
@@ -85,20 +80,13 @@ def iter_handler_layers(route_handler: object) -> Iterator[object]:
             value = getattr(route_handler, name)
             if isinstance(value, BaseRouteHandler):
                 yield value
-    elif isinstance(route_handler, BaseRouteHandler):
+    elif (isinstance(route_handler, type) and issubclass(route_handler, WebsocketListener)) or isinstance(
+        route_handler, BaseRouteHandler
+    ):
         yield route_handler
 
 
-def iter_router_entries(router: Router) -> tuple[object, ...]:
-    """Return deduplicated route handlers owned by a Litestar 2 router."""
-    handlers: dict[int, object] = {}
-    for route in router.routes:
-        for handler in cast("tuple[object, ...]", getattr(route, "route_handlers", ())):
-            handlers[id(handler)] = handler
-    return tuple(handlers.values())
-
-
-def clone_handler(handler: Any, **changes: Any) -> Any:  # noqa: ANN401 - returns updated Litestar 2 route handler
+def clone_handler(handler: Any, **changes: Any) -> Any:
     """Apply attribute changes onto a Litestar 2 route handler copy."""
     cloned = copy(handler)
     existing_opt = getattr(cloned, "opt", None)
@@ -113,10 +101,7 @@ def clone_handler(handler: Any, **changes: Any) -> Any:  # noqa: ANN401 - return
 
 def resolve_response_class(handler: "HTTPRouteHandler") -> type[object]:
     """Resolve the handler response class via Litestar 2's layer lookup."""
-    return cast(
-        "type[object]",
-        handler.resolve_response_class(),  # pyright: ignore[reportUnknownMemberType] - unparameterized Response type
-    )
+    return cast("type[object]", handler.resolve_response_class())
 
 
 def resolve_guards(handler: BaseRouteHandler) -> tuple[object, ...]:
@@ -135,11 +120,6 @@ def resolve_exception_handlers(handler: BaseRouteHandler) -> dict[Any, Any]:
     return dict(cast("dict[Any, Any]", cast("Any", handler).resolve_exception_handlers()))
 
 
-def resolve_signature_namespace(handler: BaseRouteHandler) -> dict[str, Any]:
-    """Resolve the signature namespace via Litestar 2's layer lookup."""
-    return dict(handler.resolve_signature_namespace())
-
-
 def resolve_security(handler: "HTTPRouteHandler") -> Sequence[Any]:
     """Resolve OpenAPI security requirements via Litestar 2's layer lookup."""
     return tuple(cast("Sequence[Any]", handler.resolve_security() or ()))
@@ -147,7 +127,7 @@ def resolve_security(handler: "HTTPRouteHandler") -> Sequence[Any]:
 
 def reset_resolved_security(handler: "HTTPRouteHandler") -> None:
     """Clear Litestar 2's memoized ``_resolved_security`` after updating ``handler.security``."""
-    handler._resolved_security = Empty  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - Litestar 2 exposes no invalidation API
+    handler._resolved_security = Empty  # noqa: SLF001
 
 
 def openapi_controller_modules() -> tuple[str, ...]:
@@ -185,9 +165,9 @@ def init_dto_subclass(cls: type[Any]) -> None:
     cls._dto_backends = {}
 
 
-def register_union_backend(dto_cls: type[Any], handler_id: str, build: Callable[[], Any]) -> Any:  # noqa: ANN401 - matches AbstractDTO.create_for_field_definition return contract
+def register_union_backend(dto_cls: type[Any], handler_id: str, build: Callable[[], Any]) -> Any:
     """Register one return-only union backend on a Litestar 2 DTO class."""
-    backends = cast("dict[str, dict[str, Any]]", dto_cls._dto_backends).setdefault(handler_id, {})  # noqa: SLF001 - Litestar 2 backend registry
+    backends = cast("dict[str, dict[str, Any]]", dto_cls._dto_backends).setdefault(handler_id, {})  # noqa: SLF001
     if "return_backend" not in backends:
         backends["return_backend"] = build()
     return None
@@ -229,13 +209,30 @@ def apply_route_docs_v2(
 
 
 def _iter_v2_route_handlers(route: object) -> Iterator[tuple[int | None, BaseRouteHandler]]:
-    route_handlers = cast("tuple[BaseRouteHandler, ...] | None", getattr(route, "route_handlers", None))
-    if route_handlers is not None:
+    route_handlers = cast("Sequence[BaseRouteHandler] | None", getattr(route, "route_handlers", None))
+    if route_handlers:
         yield from enumerate(route_handlers)
         return
     single = cast("BaseRouteHandler | None", getattr(route, "route_handler", None))
     if single is not None:
         yield None, single
+
+
+def transform_router_handlers_v2(
+    router: Router, transform: Callable[[BaseRouteHandler, Mapping[str, Any]], Mapping[str, Any]]
+) -> Router:
+    """Apply handler attribute changes across a freshly built Litestar 2 router."""
+    seen_handlers: set[int] = set()
+    for route in router.routes:
+        for _, handler in _iter_v2_route_handlers(route):
+            handler_id = id(handler)
+            if handler_id in seen_handlers:
+                continue
+            seen_handlers.add(handler_id)
+            changes = transform(handler, dict(handler.resolve_signature_namespace()))
+            for name, value in changes.items():
+                setattr(handler, name, value)
+    return router
 
 
 def prepare_v2_router(

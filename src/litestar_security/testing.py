@@ -3,105 +3,66 @@
 Conformance failures intentionally name their exact violated invariant.
 """
 
-# ruff: noqa: EM101, TRY003
-
-from base64 import urlsafe_b64encode
-from collections.abc import Awaitable, Callable, Mapping
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 from hmac import compare_digest
-from typing import ClassVar, Generic, Protocol, TypeVar, cast
-from urllib.parse import parse_qsl
+from typing import Any, Generic, NoReturn, Protocol, TypeVar, cast
 
-import httpx2
-from anyio import Event, Lock, create_task_group
+from litestar.stores.base import Store
+from litestar.stores.memory import MemoryStore
 
-from litestar_security._internal import FrozenDict
+from litestar_security._internal import FrozenDict, aware_utc, encode_base64url
+from litestar_security._store import _ProcessAsyncLock, resolve_security_store
 from litestar_security.accounts import (
+    VIABLE_LOGIN_KINDS,
+    AccountStore,
     CreateRefreshFamilyCommand,
     CreateSessionCommand,
-    LocalAccountCapabilities,
+    CredentialKind,
+    CredentialState,
+    CredentialStore,
+    InvitationStore,
     LocalAccountState,
-    LoginMethod,
-    MFALoginChallenge,
-    MFALoginChallengeStore,
-    MFAStore,
-    NotificationCommand,
-    PasskeyAssertionStatus,
-    PasskeyCredential,
-    PasskeyStore,
     PasswordChangeOutcome,
     PasswordChangeStatus,
-    PasswordCredentialState,
-    PasswordResetOutcome,
-    PasswordResetStatus,
-    PendingTOTPEnrollment,
-    ProtectedSecret,
-    PurposeTokenCodec,
-    PurposeTokenDelivery,
     RateLimitAttempt,
     RateLimiter,
-    RecoveryCodeDigest,
     RefreshFamilyContext,
     RefreshPreflightOutcome,
     RefreshReceiptReplay,
     RefreshRotationOutcome,
     RefreshRotationStatus,
-    RefreshTokenFamilyStore,
+    RefreshStore,
     RefreshTokenProof,
     RegistrationCommand,
     RegistrationOutcome,
     RegistrationStatus,
-    RegistrationStore,
+    ResolvedUserAuthSession,
     RevokeLoginMethodOutcome,
     RevokeLoginMethodStatus,
     RotateRefreshCommand,
     SecretProtector,
     SecurityEvent,
-    SessionRegistry,
-    StepUpGrantState,
-    StepUpStore,
-    TokenIssue,
-    TokenPurpose,
-    TOTPMethod,
-    TOTPPolicy,
+    SessionStore,
     UserAuthSession,
-    UserVerification,
     VerificationOutcome,
     VerificationStatus,
-    WebAuthnChallenge,
-    WebAuthnChallengeStore,
 )
 from litestar_security.authentication import AuthorizationResolution, IdentityResolution
-from litestar_security.context import AuthorizationSnapshot, CredentialRestrictions, Principal
+from litestar_security.context import AuthenticationEvidence, AuthorizationSnapshot, Principal
+from litestar_security.providers import HTTPOutcome
 from litestar_security.providers.api_key import APIKeyState, APIKeyStore
 from litestar_security.providers.oauth import (
-    MemoryOAuthAccountStore,
-    MemoryOAuthTransactionStore,
-    OAuthAccountError,
-    OAuthAccountStore,
-    OAuthOperation,
     OAuthTransaction,
-    OAuthTransactionProtector,
     OAuthTransactionStart,
-    OAuthTransactionStore,
-    OIDCLogoutIdentity,
-    OIDCSessionLogoutStore,
-    ProtectedOAuthSecret,
-    ProviderGrant,
     ProviderIdentity,
     ProviderTokenSet,
     SecretStr,
-    UnlinkStatus,
 )
-from litestar_security.websocket import (
-    InMemoryWebSocketConnectTokenStore,
-    WebSocketBinding,
-    WebSocketConnectAuthorization,
-    WebSocketConnectTokenStore,
-)
+from litestar_security.websocket import WebSocketBinding
 
 __all__ = (
     "BackendBarrier",
@@ -110,54 +71,115 @@ __all__ = (
     "FakeOAuthHTTPTransport",
     "FakeOAuthProvider",
     "InMemoryAPIKeyStore",
-    "InMemoryLocalAccountStore",
-    "InMemoryMFALoginChallengeStore",
-    "InMemoryMFAStore",
-    "InMemoryOIDCSessionLogoutStore",
-    "InMemoryPasskeyStore",
+    "InMemoryAccountStore",
+    "InMemoryCredentialStore",
+    "InMemoryInvitationStore",
+    "InMemoryRefreshStore",
     "InMemorySecurityBackend",
-    "InMemoryStepUpStore",
-    "InMemoryWebAuthnChallengeStore",
-    "InMemoryWebSocketConnectTokenStore",
+    "InMemorySessionStore",
     "InMemoryWebSocketRevocationSource",
-    "MemoryOAuthAccountStore",
-    "MemoryOAuthTransactionStore",
     "OAuthRequestObservation",
     "StaticAuthorizationResolver",
     "StaticAuthorizationSnapshotRefresher",
     "StaticIdentityResolver",
     "StoreConformanceFactories",
+    "assert_account_store_conformance",
     "assert_api_key_store_conformance",
-    "assert_local_account_store_conformance",
-    "assert_mfa_login_challenge_store_conformance",
-    "assert_mfa_store_conformance",
-    "assert_oauth_account_store_conformance",
-    "assert_oauth_transaction_protector_conformance",
-    "assert_oauth_transaction_store_conformance",
-    "assert_oidc_session_logout_store_conformance",
-    "assert_passkey_store_conformance",
+    "assert_credential_store_conformance",
+    "assert_invitation_store_conformance",
     "assert_rate_limiter_conformance",
-    "assert_refresh_family_store_conformance",
+    "assert_refresh_store_conformance",
     "assert_secret_protector_conformance",
     "assert_security_backend_conformance",
-    "assert_session_registry_conformance",
-    "assert_step_up_store_conformance",
-    "assert_webauthn_challenge_store_conformance",
-    "assert_websocket_connect_token_store_conformance",
+    "assert_security_store_conformance",
+    "assert_session_store_conformance",
 )
 
 _DEFAULT_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _DEFAULT_CREDENTIAL_HASH = "$litestar-security$deterministic-test-hash"
+_GLOBALLY_UNIQUE_CREDENTIAL_KINDS: frozenset[str] = frozenset({"totp", "passkey", "oauth"})
+_MAXIMUM_SECURITY_EPOCH = 9_223_372_036_854_775_807
+_STORE_WINDOW_SECONDS = 10
+_STORE_EXPECTED_COUNT = 3
+_STORE_ROLLOVER_SAFE_MICROSECOND = 600_000
+_OIDC_ISSUER = "https://issuer.example"
+_ObserveFn = Callable[[str, Mapping[str, str]], Awaitable[None]]
+_ClockFn = Callable[[], datetime]
+_IdentifierFn = Callable[[str, int], str]
+_CredentialKey = tuple[str, CredentialKind, str]
+_KindKey = tuple[CredentialKind, str]
 ClaimsT = TypeVar("ClaimsT")
 ResultT = TypeVar("ResultT")
 UserT = TypeVar("UserT")
-_StatusT = TypeVar("_StatusT", VerificationStatus, PasswordResetStatus)
+_StoreT = TypeVar("_StoreT")
+
+
+async def _noop_observe(operation: str, details: Mapping[str, str]) -> None:
+    del operation, details
+
+
+def _fail(message: str) -> NoReturn:
+    raise AssertionError(message)
+
+
+def _check(condition: bool, message: str) -> None:  # noqa: FBT001
+    if not condition:
+        raise AssertionError(message)
+
+
+def _value_error(message: str) -> NoReturn:
+    raise ValueError(message)
+
+
+def _type_error(message: str) -> NoReturn:
+    raise TypeError(message)
+
+
+def _require_callable(value: object, message: str) -> None:
+    if value is not None and not callable(value):
+        _type_error(message)
+
+
+def _isolated_pair(factory: Callable[[], _StoreT], label: str) -> tuple[_StoreT, _StoreT]:
+    first, second = factory(), factory()
+    _check(first is not second, f"{label} factory invariant: each call must return isolated state")
+    return first, second
+
+
+def _find_digest(pool: Iterable[bytes], target: bytes) -> bytes | None:
+    return next((digest for digest in pool if compare_digest(digest, target)), None)
+
+
+def _refresh_expired(state: "_InMemoryRefreshState", now: datetime) -> bool:
+    return state.token_expires_at <= now or state.family_expires_at <= now
+
+
+class _CooperativeAsyncLock(_ProcessAsyncLock):
+    __slots__ = ()
+
+    async def acquire(self) -> None:
+        await asyncio.sleep(0)
+        await super().acquire()
+
+
+class _InMemoryStoreBase:
+    __slots__ = ("_lock", "_observe")
+
+    def __init__(self, observe: _ObserveFn | None = None) -> None:
+        self._lock = _CooperativeAsyncLock()
+        self._observe: _ObserveFn = _noop_observe if observe is None else observe
+
+
+class _ClockedMemoryStore(MemoryStore):
+    __slots__ = ("_security_clock",)
+
+    def __init__(self, clock: _ClockFn) -> None:
+        super().__init__()
+        self._security_clock = clock
 
 
 @dataclass(frozen=True, slots=True)
 class _ConformanceAccountIds:
-    """Account-scoped identifiers referenced by the conformance scenarios."""
-
     account: str = "conformance-account"
     principal: str = "conformance-principal"
     session_other: str = "conformance-session-other"
@@ -165,12 +187,10 @@ class _ConformanceAccountIds:
     subject: str = "conformance-subject"
 
     def seeded(self) -> tuple[str, ...]:
-        """Return every account identifier a referential backend must pre-create."""
         return (self.account, self.principal, self.session_other, self.session_owner, self.subject)
 
     @classmethod
-    def resolve(cls, identifiers: Callable[[str, int], str] | None) -> "_ConformanceAccountIds":
-        """Derive account identifiers from the supplied factory, or keep the fixed defaults."""
+    def resolve(cls, identifiers: _IdentifierFn | None) -> "_ConformanceAccountIds":
         if identifiers is None:
             return cls()
         return cls(
@@ -195,37 +215,45 @@ class OAuthRequestObservation:
     form_fields: frozenset[str]
 
 
-class FakeOAuthHTTPTransport(httpx2.AsyncBaseTransport):
-    """Deterministic queued HTTPX transport for provider conformance tests."""
+class FakeOAuthHTTPTransport:
+    """Queued ``HTTPTransport`` test double for provider conformance tests."""
 
-    def __init__(self, responses: list[httpx2.Response]) -> None:
-        """Initialize with responses consumed in order.
+    __slots__ = ("closed", "requests", "responses")
 
-        Args:
-            responses: Provider responses to return.
-        """
-        self.responses = list(responses)
+    def __init__(self, responses: Sequence[HTTPOutcome]) -> None:
+        """Initialize with responses consumed in order."""
+        self.responses: list[HTTPOutcome] = list(responses)
         self.requests: list[OAuthRequestObservation] = []
+        self.closed: bool = False
 
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        """Record one request and return the next response."""
+    async def send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        data: Mapping[str, str] | None = None,
+        json_body: object | None = None,
+        sni_hostname: str | None = None,
+        maximum_bytes: int,
+    ) -> HTTPOutcome:
+        """Record one request without secrets and return the next outcome."""
+        del json_body, sni_hostname, maximum_bytes
         self.requests.append(
             OAuthRequestObservation(
-                method=request.method,
-                url=str(request.url),
-                header_names=frozenset(name.lower() for name in request.headers if name.lower() != "authorization"),
-                form_fields=frozenset(
-                    key for key, _value in parse_qsl(request.content.decode(), keep_blank_values=True)
-                ),
+                method=method,
+                url=url,
+                header_names=frozenset(name.lower() for name in headers if name.lower() != "authorization"),
+                form_fields=frozenset(data.keys()) if data is not None else frozenset(),
             )
         )
         if not self.responses:
-            message = "Fake OAuth HTTP responses exhausted"
-            raise AssertionError(message)
-        response = self.responses.pop(0)
-        return httpx2.Response(
-            response.status_code, headers=response.headers, content=response.content, request=request
-        )
+            _fail("Fake OAuth HTTP responses exhausted")
+        return self.responses.pop(0)
+
+    async def aclose(self) -> None:
+        """Mark the transport as closed."""
+        self.closed = True
 
 
 class FakeOAuthProvider:
@@ -279,42 +307,17 @@ class FakeClock:
     __slots__ = ("_now",)
 
     def __init__(self, now: datetime) -> None:
-        """Initialize at one timezone-aware instant.
-
-        Args:
-            now: Initial time.
-
-        Raises:
-            ValueError: If ``now`` is naive.
-        """
-        if now.tzinfo is None or now.utcoffset() is None:
-            message = "FakeClock requires a timezone-aware datetime"
-            raise ValueError(message)
-        self._now = now.astimezone(timezone.utc)
+        """Initialize at one timezone-aware instant."""
+        self._now = aware_utc(now, message="FakeClock requires a timezone-aware datetime")
 
     def __call__(self) -> datetime:
-        """Return the current instant.
-
-        Returns:
-            The current UTC datetime.
-        """
+        """Return the current UTC instant."""
         return self._now
 
     def advance(self, delta: timedelta) -> datetime:
-        """Advance by a positive duration.
-
-        Args:
-            delta: Positive duration to add.
-
-        Returns:
-            The updated UTC datetime.
-
-        Raises:
-            ValueError: If ``delta`` is not positive.
-        """
+        """Advance by a positive duration and return the updated UTC datetime."""
         if delta <= timedelta():
-            message = "FakeClock advance must be positive"
-            raise ValueError(message)
+            _value_error("FakeClock advance must be positive")
         self._now += delta
         return self._now
 
@@ -326,17 +329,7 @@ class StaticIdentityResolver(Generic[ClaimsT, UserT]):
     resolution: IdentityResolution[UserT]
 
     async def resolve(self, claims: ClaimsT) -> IdentityResolution[UserT]:
-        """Return the configured identity-resolution outcome.
-
-        Args:
-            claims: Ignored verified claims, which are never retained.
-
-        Returns:
-            The configured principal or sanitized identity-resolution outcome.
-
-        Raises:
-            None.
-        """
+        """Return the configured identity-resolution outcome."""
         del claims
         return self.resolution
 
@@ -348,17 +341,7 @@ class StaticAuthorizationResolver(Generic[UserT]):
     resolution: AuthorizationResolution
 
     async def resolve(self, principal: Principal[UserT]) -> AuthorizationResolution:
-        """Return the configured authorization-resolution outcome.
-
-        Args:
-            principal: Ignored authenticated principal, which is never mutated.
-
-        Returns:
-            The configured immutable snapshot or sanitized authorization-resolution outcome.
-
-        Raises:
-            None.
-        """
+        """Return the configured authorization-resolution outcome."""
         del principal
         return self.resolution
 
@@ -369,50 +352,16 @@ class InMemoryWebSocketRevocationSource:
     __slots__ = ("_events",)
 
     def __init__(self) -> None:
-        """Initialize an isolated set of per-binding revocation events.
-
-        Args:
-            None.
-
-        Returns:
-            None.
-
-        Raises:
-            None.
-        """
-        self._events: dict[WebSocketBinding, Event] = {}
+        """Initialize isolated per-binding revocation events."""
+        self._events: dict[WebSocketBinding, asyncio.Event] = {}
 
     async def wait(self, binding: WebSocketBinding) -> None:
-        """Block until the exact binding has been revoked.
-
-        Args:
-            binding: The complete secret-free binding to supervise.
-
-        Returns:
-            None after ``revoke()`` releases this exact binding.
-
-        Raises:
-            None.
-        """
-        await self._event(binding).wait()
+        """Block until the exact binding has been revoked."""
+        await self._events.setdefault(binding, asyncio.Event()).wait()
 
     def revoke(self, binding: WebSocketBinding) -> None:
-        """Release waiters for one exact binding.
-
-        Args:
-            binding: The complete secret-free binding to revoke.
-
-        Returns:
-            None.
-
-        Raises:
-            None.
-        """
-        self._event(binding).set()
-
-    def _event(self, binding: WebSocketBinding) -> Event:
-        """Return the private revocation event for one complete binding."""
-        return self._events.setdefault(binding, Event())
+        """Release waiters for one exact binding."""
+        self._events.setdefault(binding, asyncio.Event()).set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,19 +373,7 @@ class StaticAuthorizationSnapshotRefresher(Generic[UserT]):
     async def refresh(
         self, *, principal: Principal[UserT], previous: AuthorizationSnapshot, route_name: str
     ) -> AuthorizationSnapshot:
-        """Return the configured immutable authorization snapshot.
-
-        Args:
-            principal: Ignored authenticated principal, which is never mutated.
-            previous: Ignored prior snapshot, which is never mutated or returned.
-            route_name: Ignored bound route name.
-
-        Returns:
-            The configured immutable authorization snapshot.
-
-        Raises:
-            None.
-        """
+        """Return the configured immutable authorization snapshot."""
         del principal, previous, route_name
         return self.snapshot
 
@@ -458,24 +395,19 @@ class BackendEvent:
 class BackendBarrier:
     """Deterministically pause one named backend operation."""
 
-    reached: Event = dataclass_field(default_factory=Event)
-    release: Event = dataclass_field(default_factory=Event)
+    reached: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
+    release: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
 
 
-class InMemoryAPIKeyStore:
+class InMemoryAPIKeyStore(_InMemoryStoreBase):
     """Atomic digest-only API-key store for tests and examples."""
 
-    __slots__ = ("_lock", "_observe", "_records")
+    __slots__ = ("_records",)
 
-    def __init__(self, observe: Callable[[str, Mapping[str, str]], Awaitable[None]]) -> None:
-        """Initialize isolated records and an aggregate diagnostic callback.
-
-        Args:
-            observe: Async operation callback owned by the aggregate backend.
-        """
+    def __init__(self, observe: _ObserveFn) -> None:
+        """Initialize isolated records and an aggregate diagnostic callback."""
+        super().__init__(observe)
         self._records: dict[str, APIKeyState] = {}
-        self._lock = Lock()
-        self._observe = observe
 
     @property
     def records(self) -> tuple[APIKeyState, ...]:
@@ -493,8 +425,7 @@ class InMemoryAPIKeyStore:
         await self._observe("api_key.create", {"key_id": record.key_id})
         async with self._lock:
             if record.key_id in self._records:
-                message = "API-key ID already exists"
-                raise ValueError(message)
+                _value_error("API-key ID already exists")
             self._records[record.key_id] = record
 
     async def rotate(
@@ -507,8 +438,7 @@ class InMemoryAPIKeyStore:
         async with self._lock:
             current = self._records.get(current_key_id)
             if current is None or current.revoked_at is not None or replacement.key_id in self._records:
-                message = "API-key rotation conflict"
-                raise ValueError(message)
+                _value_error("API-key rotation conflict")
             bounded_overlap = (
                 min(overlap_until, current.expires_at)
                 if overlap_until is not None and current.expires_at is not None
@@ -523,15 +453,12 @@ class InMemoryAPIKeyStore:
         async with self._lock:
             record = self._records.get(key_id)
             if record is None:
-                message = "API-key does not exist"
-                raise ValueError(message)
+                _value_error("API-key does not exist")
             self._records[key_id] = replace(record, revoked_at=now, overlap_until=None)
 
 
 @dataclass(slots=True)
 class _InMemoryRefreshState:
-    """One opaque refresh token retained by the reference store."""
-
     token_id: str
     token_digest: bytes
     account_id: str
@@ -544,73 +471,70 @@ class _InMemoryRefreshState:
     revoked: bool = False
     idempotency_digest: bytes | None = None
     sealed_receipt: bytes | None = None
+    receipt_expires_at: datetime | None = None
+    evidence: AuthenticationEvidence | None = None
 
 
-class InMemoryLocalAccountStore:
-    """Atomic in-memory local-account, session, and refresh reference store."""
+class InMemoryAccountStore(_InMemoryStoreBase):
+    """Atomic in-memory unified account and security-epoch store."""
 
-    _VERIFICATION_STATUSES: ClassVar[Mapping[str, VerificationStatus]] = FrozenDict({
-        "used": VerificationStatus.USED,
-        "invalid": VerificationStatus.INVALID,
-        "expired": VerificationStatus.EXPIRED,
-        "conflict": VerificationStatus.INVALID,
-    })
-    _RESET_STATUSES: ClassVar[Mapping[str, PasswordResetStatus]] = FrozenDict({
-        "used": PasswordResetStatus.USED,
-        "invalid": PasswordResetStatus.INVALID,
-        "expired": PasswordResetStatus.EXPIRED,
-        "conflict": PasswordResetStatus.CONFLICT,
-    })
-
-    __slots__ = (
-        "_accounts",
-        "_clock",
-        "_entropy",
-        "_identifiers",
-        "_lock",
-        "_login_methods",
-        "_observe",
-        "_password_hashes",
-        "_purpose_attempts",
-        "_purpose_tokens",
-        "_refresh_tokens",
-        "_sessions",
-        "_used_purpose_tokens",
-    )
+    __slots__ = ("_accounts", "_identifier_sequence", "_identifiers")
 
     def __init__(
         self,
-        observe: Callable[[str, Mapping[str, str]], Awaitable[None]],
+        observe: _ObserveFn | None = None,
         *,
-        clock: Callable[[], datetime],
-        identifiers: Callable[[str], str],
-        entropy: Callable[[int], bytes],
+        clock: _ClockFn | None = None,
+        identifiers: Callable[[str], str] | None = None,
     ) -> None:
-        """Initialize isolated state with aggregate deterministic sources."""
+        """Initialize isolated account state with deterministic sources."""
+        del clock
+        super().__init__(observe)
         self._accounts: dict[str, LocalAccountState[object]] = {}
-        self._password_hashes: dict[str, str] = {}
-        self._login_methods: dict[str, dict[str, LoginMethod]] = {}
-        self._purpose_attempts: dict[str, int] = {}
-        self._purpose_tokens: dict[str, TokenIssue] = {}
-        self._used_purpose_tokens: set[str] = set()
-        self._sessions: dict[str, UserAuthSession] = {}
-        self._refresh_tokens: dict[str, _InMemoryRefreshState] = {}
-        self._clock = clock
-        self._identifiers = identifiers
-        self._entropy = entropy
-        self._lock = Lock()
-        self._observe = observe
+        self._identifier_sequence = 0
+        self._identifiers: Callable[[str], str] = self._next_identifier if identifiers is None else identifiers
+
+    def seed_account(
+        self,
+        account: LocalAccountState[object] | None = None,
+        *,
+        account_id: str | None = None,
+        normalized_identifier: str | None = None,
+        display_name: str | None = None,
+        active: bool = True,
+        verified: bool = True,
+        security_epoch: int = 1,
+        user: object | None = None,
+    ) -> LocalAccountState[object]:
+        """Insert one pre-built or keyword-described account for tests."""
+        if account is not None:
+            if account_id is not None or normalized_identifier is not None:
+                _value_error("Pass either an account state or account_id/normalized_identifier, not both")
+            record = account
+        else:
+            if account_id is None or normalized_identifier is None:
+                _value_error("seed_account requires either an account state or account_id and normalized_identifier")
+            record = LocalAccountState(
+                account_id=account_id,
+                normalized_identifier=normalized_identifier,
+                display_name=display_name,
+                active=active,
+                verified=verified,
+                security_epoch=security_epoch,
+                user=user,
+            )
+        if record.account_id in self._accounts:
+            _value_error("In-memory account identifier collision")
+        if self._has_identifier_locked(record.normalized_identifier):
+            _value_error("In-memory account identifier already exists")
+        self._accounts[record.account_id] = record
+        return record
 
     async def find_for_login(self, normalized_identifier: str) -> LocalAccountState[object] | None:
-        """Find one account through its normalized identifier."""
+        """Find one account through its exact normalized identifier."""
         async with self._lock:
             return next(
-                (
-                    account
-                    for account in self._accounts.values()
-                    if account.normalized_identifier == normalized_identifier
-                ),
-                None,
+                (acct for acct in self._accounts.values() if acct.normalized_identifier == normalized_identifier), None
             )
 
     async def get_by_id(self, account_id: str) -> LocalAccountState[object] | None:
@@ -619,219 +543,291 @@ class InMemoryLocalAccountStore:
             return self._accounts.get(account_id)
 
     async def current_epoch(self, account_id: str) -> int | None:
-        """Return the authoritative account epoch."""
+        """Return the authoritative account security epoch."""
         async with self._lock:
             account = self._accounts.get(account_id)
             return account.security_epoch if account is not None else None
 
-    async def get_password_state(self, account_id: str) -> PasswordCredentialState | None:
-        """Return one atomic password and account-state snapshot."""
+    async def create_account(
+        self, command: RegistrationCommand, *, verified: bool, now: datetime, event: SecurityEvent
+    ) -> RegistrationOutcome[object]:
+        """Atomically create an account when its normalized identifier is unused."""
+        del now, event
+        await self._observe("accounts.create_account", {"normalized_identifier": command.normalized_identifier})
+        async with self._lock:
+            if self._has_identifier_locked(command.normalized_identifier):
+                return RegistrationOutcome(RegistrationStatus.DUPLICATE)
+            account_id = self._identifiers("account")
+            if account_id in self._accounts:
+                _value_error("In-memory account identifier collision")
+            account = LocalAccountState(
+                account_id=account_id,
+                normalized_identifier=command.normalized_identifier,
+                display_name=command.display_name,
+                active=True,
+                verified=verified,
+                security_epoch=1,
+                user=object(),
+            )
+            self._accounts[account_id] = account
+            return RegistrationOutcome(RegistrationStatus.CREATED, account)
+
+    async def mark_verified(self, account_id: str, *, now: datetime, event: SecurityEvent) -> VerificationOutcome:
+        """Atomically mark an existing account verified."""
+        del now, event
+        await self._observe("accounts.mark_verified", {"account_id": account_id})
         async with self._lock:
             account = self._accounts.get(account_id)
-            password_hash = self._password_hashes.get(account_id)
-            if account is None or password_hash is None:
-                return None
-            return PasswordCredentialState(
-                password_hash=password_hash,
-                security_epoch=account.security_epoch,
-                active=account.active,
-                verified=account.verified,
-            )
+            if account is None:
+                return VerificationOutcome(VerificationStatus.INVALID)
+            updated = replace(account, verified=True)
+            self._accounts[account_id] = updated
+            return VerificationOutcome(VerificationStatus.CONSUMED, updated.account_id, updated.security_epoch)
 
-    async def compare_and_replace_password(
-        self, account_id: str, expected_hash: str, password_hash: str, *, event: SecurityEvent
-    ) -> bool:
-        """Replace one current password hash atomically."""
+    async def bump_epoch(self, account_id: str, *, expected_epoch: int, event: SecurityEvent) -> PasswordChangeOutcome:
+        """Atomically advance an account epoch when ``expected_epoch`` matches."""
         del event
-        await self._observe("accounts.compare_and_replace_password", {"account_id": account_id})
-        async with self._lock:
-            if account_id not in self._accounts or self._password_hashes.get(account_id) != expected_hash:
-                return False
-            self._password_hashes[account_id] = password_hash
-            return True
-
-    async def replace_password_and_bump_epoch(
-        self, account_id: str, password_hash: str, *, expected_epoch: int, event: SecurityEvent
-    ) -> PasswordChangeOutcome:
-        """Replace a password and advance its exact security epoch."""
-        del event
-        await self._observe("accounts.replace_password_and_bump_epoch", {"account_id": account_id})
+        await self._observe("accounts.bump_epoch", {"account_id": account_id})
         async with self._lock:
             account = self._accounts.get(account_id)
             if account is None:
                 return PasswordChangeOutcome(PasswordChangeStatus.NOT_FOUND)
             if account.security_epoch != expected_epoch:
                 return PasswordChangeOutcome(PasswordChangeStatus.CONFLICT)
-            self._password_hashes[account_id] = password_hash
-            self._accounts[account_id] = replace(account, security_epoch=expected_epoch + 1)
-            return PasswordChangeOutcome(PasswordChangeStatus.CHANGED, expected_epoch + 1)
+            if expected_epoch >= _MAXIMUM_SECURITY_EPOCH:
+                return PasswordChangeOutcome(PasswordChangeStatus.EPOCH_EXHAUSTED)
+            next_epoch = expected_epoch + 1
+            self._accounts[account_id] = replace(account, security_epoch=next_epoch)
+            return PasswordChangeOutcome(PasswordChangeStatus.CHANGED, next_epoch)
 
-    async def list_methods(self, account_id: str) -> tuple[LoginMethod, ...]:
-        """Return every login method recorded for an account."""
-        await self._observe("accounts.list_methods", {"account_id": account_id})
+    def _has_identifier_locked(self, normalized_identifier: str) -> bool:
+        return any(acct.normalized_identifier == normalized_identifier for acct in self._accounts.values())
+
+    def _next_identifier(self, namespace: str) -> str:
+        self._identifier_sequence += 1
+        return f"{namespace}-{self._identifier_sequence:04d}"
+
+
+class InMemoryCredentialStore(_InMemoryStoreBase):
+    """Single-map atomic in-memory store for all account credential kinds."""
+
+    __slots__ = ("_by_id", "_by_lookup", "_records")
+
+    def __init__(self, observe: _ObserveFn | None = None) -> None:
+        """Initialize one lock-protected credential map and unique secondary indices."""
+        super().__init__(observe)
+        self._records: dict[_CredentialKey, CredentialState] = {}
+        self._by_lookup: dict[_KindKey, _CredentialKey] = {}
+        self._by_id: dict[_KindKey, _CredentialKey] = {}
+
+    async def get(self, account_id: str, kind: CredentialKind, credential_id: str) -> CredentialState | None:
+        """Load one credential owned by ``account_id``."""
         async with self._lock:
-            return tuple(self._login_methods.get(account_id, {}).values())
+            return self._records.get((account_id, kind, credential_id))
 
-    async def register_login_method(self, account_id: str, method: LoginMethod, *, event: SecurityEvent) -> None:
-        """Record a login method for an existing account."""
-        del event
-        await self._observe("accounts.register_login_method", {"account_id": account_id, "method_id": method.method_id})
+    async def get_by_id(self, kind: CredentialKind, credential_id: str) -> CredentialState | None:
+        """Resolve one credential by ``(kind, credential_id)`` without an account ID."""
         async with self._lock:
-            self._login_methods.setdefault(account_id, {})[method.method_id] = method
+            if kind in _GLOBALLY_UNIQUE_CREDENTIAL_KINDS:
+                key = self._by_id.get((kind, credential_id))
+                return self._records.get(key) if key is not None else None
+            matches = [rec for (_, rk, rid), rec in self._records.items() if rk == kind and rid == credential_id]
+            return matches[0] if len(matches) == 1 else None
 
-    async def revoke_login_method(
-        self, account_id: str, method_id: str, *, require_remaining: bool = True, event: SecurityEvent
-    ) -> RevokeLoginMethodOutcome:
-        """Revoke one login method while preserving the requested invariant."""
-        del event
-        await self._observe("accounts.revoke_login_method", {"account_id": account_id, "method_id": method_id})
+    async def get_by_lookup(self, kind: CredentialKind, lookup_key: str) -> CredentialState | None:
+        """Resolve one credential by its globally unique ``lookup_key`` within ``kind``."""
         async with self._lock:
-            methods = self._login_methods.get(account_id)
-            if methods is None or method_id not in methods:
-                return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.NOT_FOUND)
-            if require_remaining and len(methods) == 1:
-                return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.FINAL_METHOD)
-            del methods[method_id]
-            return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.REVOKED)
+            key = self._by_lookup.get((kind, lookup_key))
+            return self._records.get(key) if key is not None else None
 
-    async def register(  # noqa: PLR0913 - protocol has explicit registration inputs
+    async def list_for_account(
+        self, account_id: str, *, kind: CredentialKind | None = None
+    ) -> tuple[CredentialState, ...]:
+        """List credentials owned by ``account_id``, optionally filtered by ``kind``."""
+        async with self._lock:
+            return tuple(
+                rec
+                for (rec_acct, rec_kind, _), rec in self._records.items()
+                if rec_acct == account_id and (kind is None or rec_kind == kind)
+            )
+
+    async def create(
         self,
-        command: RegistrationCommand,
-        password_hash: str,
+        record: CredentialState,
         *,
-        invitation_digest: bytes | None,
-        verification: PurposeTokenDelivery | None,
-        now: datetime,
         event: SecurityEvent,
-    ) -> RegistrationOutcome[object]:
-        """Create one account and optional verification issue atomically."""
-        del event
-        await self._observe("accounts.register", {"normalized_identifier": command.normalized_identifier})
-        async with self._lock:
-            if any(
-                account.normalized_identifier == command.normalized_identifier for account in self._accounts.values()
-            ):
-                return RegistrationOutcome(RegistrationStatus.DUPLICATE)
-            invitation = (
-                next(
-                    (
-                        issue
-                        for issue in self._purpose_tokens.values()
-                        if issue.purpose is TokenPurpose.INVITATION and compare_digest(issue.digest, invitation_digest)
-                    ),
-                    None,
-                )
-                if invitation_digest is not None
-                else None
-            )
-            if invitation_digest is not None and (invitation is None or invitation.expires_at <= now):
-                return RegistrationOutcome(RegistrationStatus.INVALID_INVITATION)
-            if verification is not None and self._purpose_token_id_exists_locked(verification.issue.token_id):
-                message = "In-memory purpose-token identifier collision"
-                raise ValueError(message)
-            account_id = self._identifiers("account")
-            if account_id in self._accounts:
-                message = "In-memory account identifier collision"
-                raise ValueError(message)
-            account = LocalAccountState(
-                account_id=account_id,
-                normalized_identifier=command.normalized_identifier,
-                display_name=command.display_name,
-                active=True,
-                verified=verification is None,
-                security_epoch=1,
-                user=object(),
-            )
-            if verification is not None:
-                issue, _notification = verification.bind(account_id)
-                self._purpose_tokens[issue.token_id] = issue
-            self._accounts[account_id] = account
-            self._password_hashes[account_id] = password_hash
-            if invitation is not None:
-                self._retire_purpose_token_locked(invitation.token_id)
-            return RegistrationOutcome(RegistrationStatus.CREATED, account)
-
-    async def issue(self, issue: TokenIssue, notification: NotificationCommand, *, event: SecurityEvent) -> None:
-        """Store one purpose-token issue without retaining its delivery secret."""
-        del notification, event
-        await self._observe("accounts.issue", {"account_id": issue.account_id, "token_id": issue.token_id})
-        async with self._lock:
-            if self._purpose_token_id_exists_locked(issue.token_id):
-                message = "In-memory purpose-token identifier collision"
-                raise ValueError(message)
-            self._purpose_tokens[issue.token_id] = issue
-
-    async def issue_absent(self) -> None:
-        """Perform the deterministic no-op used for absent accounts."""
-        await self._observe("accounts.issue_absent", {})
-        async with self._lock:
-            return
-
-    async def consume_and_verify(
-        self, token_id: str, digest: bytes, *, now: datetime, event: SecurityEvent
-    ) -> VerificationOutcome:
-        """Consume one verification token and mark its account verified."""
-        del event
-        await self._observe("accounts.consume_and_verify", {"token_id": token_id})
-        async with self._lock:
-            result = self._consume_purpose_token_locked(
-                token_id, digest, purpose=TokenPurpose.VERIFICATION, now=now, statuses=self._VERIFICATION_STATUSES
-            )
-            if isinstance(result, VerificationStatus):
-                return VerificationOutcome(result)
-            self._accounts[result.account_id] = replace(result, verified=True)
-            return VerificationOutcome(VerificationStatus.CONSUMED, result.account_id, result.security_epoch)
-
-    async def consume_and_reset(
-        self, token_id: str, digest: bytes, new_password_hash: str, *, now: datetime, event: SecurityEvent
-    ) -> PasswordResetOutcome:
-        """Consume one recovery token and reset its account password atomically."""
-        del event
-        await self._observe("accounts.consume_and_reset", {"token_id": token_id})
-        async with self._lock:
-            result = self._consume_purpose_token_locked(
-                token_id, digest, purpose=TokenPurpose.RECOVERY, now=now, statuses=self._RESET_STATUSES
-            )
-            if isinstance(result, PasswordResetStatus):
-                return PasswordResetOutcome(result)
-            next_epoch = result.security_epoch + 1
-            self._password_hashes[result.account_id] = new_password_hash
-            self._accounts[result.account_id] = replace(result, security_epoch=next_epoch)
-            return PasswordResetOutcome(PasswordResetStatus.RESET, result.account_id, next_epoch)
-
-    async def create(self, command: CreateSessionCommand, *, event: SecurityEvent) -> UserAuthSession:
-        """Create one native session record."""
+        replace_existing: bool = False,
+        additional: Sequence[CredentialState] = (),
+        replace_additional: bool = False,
+    ) -> bool:
+        """Validate all primary and additional records before mutating any state."""
         del event
         await self._observe(
-            "accounts.create_session", {"account_id": command.account_id, "session_id": command.session_id}
+            "credentials.create",
+            {"account_id": record.account_id, "kind": record.kind, "credential_id": record.credential_id},
         )
+        entries = ((record, replace_existing), *((item, replace_additional) for item in additional))
         async with self._lock:
-            if command.session_id in self._sessions:
-                message = "In-memory session identifier collision"
-                raise ValueError(message)
-            record = _conformance_session_record(command)
-            self._sessions[record.session_id] = record
-            return record
+            replaced_keys = self._validate_create_batch_locked(entries)
+            if replaced_keys is None:
+                return False
+            for replaced_key in replaced_keys:
+                self._set_indices_locked(self._records.pop(replaced_key), None)
+            for candidate, _ in entries:
+                key = (candidate.account_id, candidate.kind, candidate.credential_id)
+                self._records[key] = candidate
+                self._set_indices_locked(candidate, key)
+            return True
+
+    async def compare_and_update(
+        self,
+        account_id: str,
+        kind: CredentialKind,
+        credential_id: str,
+        *,
+        expected_version: int,
+        updated: CredentialState,
+        event: SecurityEvent | None = None,
+    ) -> bool:
+        """Atomically replace a credential when ``expected_version`` matches."""
+        del event
+        await self._observe(
+            "credentials.compare_and_update", {"account_id": account_id, "kind": kind, "credential_id": credential_id}
+        )
+        key = (account_id, kind, credential_id)
+        async with self._lock:
+            existing = self._records.get(key)
+            if existing is None or existing.version != expected_version:
+                return False
+            if (updated.account_id, updated.kind, updated.credential_id) != key:
+                _value_error("Updated credential must match target account_id, kind, and credential_id")
+            if updated.lookup_key is not None:
+                owner = self._by_lookup.get((updated.kind, updated.lookup_key))
+                if owner is not None and owner != key:
+                    return False
+            self._set_indices_locked(existing, None)
+            self._records[key] = updated
+            self._set_indices_locked(updated, key)
+            return True
+
+    async def remove(
+        self,
+        account_id: str,
+        kind: CredentialKind,
+        credential_id: str,
+        *,
+        require_remaining: bool = True,
+        event: SecurityEvent,
+    ) -> RevokeLoginMethodOutcome:
+        """Atomically remove one credential while enforcing cross-kind final-method protection."""
+        del event
+        await self._observe(
+            "credentials.remove", {"account_id": account_id, "kind": kind, "credential_id": credential_id}
+        )
+        key = (account_id, kind, credential_id)
+        async with self._lock:
+            existing = self._records.get(key)
+            if existing is None:
+                return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.NOT_FOUND)
+            if require_remaining and not any(
+                other_key != key and other.account_id == account_id and other.kind in VIABLE_LOGIN_KINDS
+                for other_key, other in self._records.items()
+            ):
+                return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.FINAL_METHOD)
+            del self._records[key]
+            self._set_indices_locked(existing, None)
+            return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.REVOKED)
+
+    def _validate_create_batch_locked(
+        self, entries: tuple[tuple[CredentialState, bool], ...]
+    ) -> set[_CredentialKey] | None:
+        batch_keys: set[_CredentialKey] = set()
+        replaced_keys: set[_CredentialKey] = set()
+        for candidate, allow_replace in entries:
+            key = (candidate.account_id, candidate.kind, candidate.credential_id)
+            if key in batch_keys or (key in self._records and not allow_replace):
+                return None
+            batch_keys.add(key)
+            if key in self._records:
+                replaced_keys.add(key)
+        batch_lookups: set[_KindKey] = set()
+        batch_ids: set[_KindKey] = set()
+        for candidate, _ in entries:
+            if candidate.lookup_key is not None and not self._claim_unique_locked(
+                self._by_lookup, batch_lookups, (candidate.kind, candidate.lookup_key), replaced_keys
+            ):
+                return None
+            if candidate.kind in _GLOBALLY_UNIQUE_CREDENTIAL_KINDS and not self._claim_unique_locked(
+                self._by_id, batch_ids, (candidate.kind, candidate.credential_id), replaced_keys
+            ):
+                return None
+        return replaced_keys
+
+    @staticmethod
+    def _claim_unique_locked(
+        index: dict[_KindKey, _CredentialKey], seen: set[_KindKey], item: _KindKey, replaced: set[_CredentialKey]
+    ) -> bool:
+        owner = index.get(item)
+        if item in seen or (owner is not None and owner not in replaced):
+            return False
+        seen.add(item)
+        return True
+
+    def _set_indices_locked(self, record: CredentialState, key: _CredentialKey | None) -> None:
+        targets: list[tuple[dict[_KindKey, _CredentialKey], _KindKey]] = []
+        if record.lookup_key is not None:
+            targets.append((self._by_lookup, (record.kind, record.lookup_key)))
+        if record.kind in _GLOBALLY_UNIQUE_CREDENTIAL_KINDS:
+            targets.append((self._by_id, (record.kind, record.credential_id)))
+        for index, index_key in targets:
+            if key is None:
+                index.pop(index_key, None)
+            else:
+                index[index_key] = key
+
+
+class InMemorySessionStore(_InMemoryStoreBase):
+    """Atomic in-memory unified session store with external OIDC revocation."""
+
+    __slots__ = ("_accounts", "_clock", "_sessions")
+
+    def __init__(
+        self,
+        observe: _ObserveFn | None = None,
+        *,
+        clock: _ClockFn | None = None,
+        accounts: InMemoryAccountStore | None = None,
+    ) -> None:
+        """Initialize isolated session storage and optional paired account store."""
+        super().__init__(observe)
+        self._sessions: dict[str, UserAuthSession] = {}
+        self._clock: _ClockFn = (lambda: _DEFAULT_NOW) if clock is None else clock
+        self._accounts = accounts
+
+    async def create(self, command: CreateSessionCommand, *, event: SecurityEvent) -> UserAuthSession:
+        """Create one session record preserving external OIDC bindings."""
+        del event
+        await self._observe("sessions.create", {"account_id": command.account_id, "session_id": command.session_id})
+        async with self._lock:
+            return self._insert_session_locked(command)
 
     async def get(self, session_id: str) -> UserAuthSession | None:
-        """Return one currently stored native session."""
+        """Return one unexpired session record."""
         async with self._lock:
             record = self._sessions.get(session_id)
             return record if record is not None and record.expires_at > self._clock() else None
 
     async def list_for_account(self, account_id: str) -> tuple[UserAuthSession, ...]:
-        """Return the account's current native-session records."""
+        """Return the account's unexpired session records."""
         async with self._lock:
             current = self._clock()
             return tuple(
-                record
-                for record in self._sessions.values()
-                if record.account_id == account_id and record.expires_at > current
+                rec for rec in self._sessions.values() if rec.account_id == account_id and rec.expires_at > current
             )
 
     async def touch(self, session_id: str, *, now: datetime) -> UserAuthSession | None:
-        """Advance one session's last-seen time."""
-        await self._observe("accounts.touch_session", {"session_id": session_id})
+        """Advance one active session's last-seen timestamp."""
+        await self._observe("sessions.touch", {"session_id": session_id})
         async with self._lock:
             record = self._sessions.get(session_id)
             if record is None or record.expires_at <= now or record.expires_at <= self._clock():
@@ -841,9 +837,9 @@ class InMemoryLocalAccountStore:
             return updated
 
     async def revoke_session_for_account(self, account_id: str, session_id: str, *, event: SecurityEvent) -> bool:
-        """Revoke one account-owned native session."""
+        """Revoke one session only when owned by ``account_id``."""
         del event
-        await self._observe("accounts.revoke_session", {"account_id": account_id, "session_id": session_id})
+        await self._observe("sessions.revoke_for_account", {"account_id": account_id, "session_id": session_id})
         async with self._lock:
             record = self._sessions.get(session_id)
             if record is None or record.account_id != account_id:
@@ -852,161 +848,236 @@ class InMemoryLocalAccountStore:
             return True
 
     async def revoke_sessions_for_account(self, account_id: str, *, event: SecurityEvent) -> int:
-        """Revoke every native session owned by one account."""
+        """Revoke every session owned by ``account_id``."""
         del event
-        await self._observe("accounts.revoke_sessions", {"account_id": account_id})
+        await self._observe("sessions.revoke_all", {"account_id": account_id})
         async with self._lock:
-            return self._revoke_sessions_locked(account_id)
+            return self._pop_matching_locked(lambda rec: rec.account_id == account_id)
 
     async def revoke_other_sessions(self, account_id: str, session_id: str, *, event: SecurityEvent) -> int:
-        """Revoke all native sessions except the named current one."""
+        """Revoke every session owned by ``account_id`` except ``session_id``."""
         del event
-        await self._observe("accounts.revoke_other_sessions", {"account_id": account_id, "session_id": session_id})
+        await self._observe("sessions.revoke_others", {"account_id": account_id, "session_id": session_id})
         async with self._lock:
-            return self._revoke_sessions_locked(account_id, exclude_session_id=session_id)
+            return self._pop_matching_locked(lambda rec: rec.account_id == account_id and rec.session_id != session_id)
 
     async def rebind(
         self, prior_session_id: str, command: CreateSessionCommand, *, event: SecurityEvent
     ) -> UserAuthSession | None:
-        """Replace one existing session with a successor atomically."""
+        """Atomically replace one existing session with its successor."""
         del event
-        await self._observe(
-            "accounts.rebind_session", {"prior_session_id": prior_session_id, "session_id": command.session_id}
-        )
+        await self._observe("sessions.rebind", {"prior_session_id": prior_session_id, "session_id": command.session_id})
         async with self._lock:
             if prior_session_id not in self._sessions:
                 return None
-            if command.session_id in self._sessions:
-                message = "In-memory session identifier collision"
-                raise ValueError(message)
+            record = self._insert_session_locked(command)
             del self._sessions[prior_session_id]
-            record = _conformance_session_record(command)
-            self._sessions[record.session_id] = record
             return record
 
+    async def revoke_by_external_sid(
+        self,
+        *,
+        provider: str,
+        issuer: str,
+        subject: str | None = None,
+        external_sid: str | None = None,
+        event: SecurityEvent,
+    ) -> int:
+        """Revoke active sessions matching the external OIDC identity or session ID."""
+        del event
+        await self._observe("sessions.revoke_by_external_sid", {"provider": provider, "issuer": issuer})
+        if subject is None and external_sid is None:
+            return 0
+        async with self._lock:
+            return self._pop_matching_locked(
+                lambda rec: (
+                    rec.external_provider == provider
+                    and rec.external_issuer == issuer
+                    and (subject is None or rec.external_subject == subject)
+                    and (external_sid is None or rec.external_sid == external_sid)
+                )
+            )
+
+    async def resolve_user_auth_session(
+        self, session_id: str, account_id: str, *, now: datetime
+    ) -> ResolvedUserAuthSession[object] | None:
+        """Resolve one active session and its account together when paired with an account store."""
+        if self._accounts is None:
+            message = "InMemorySessionStore requires an InMemoryAccountStore for resolve_user_auth_session"
+            raise RuntimeError(message)
+        async with self._lock:
+            record = self._sessions.get(session_id)
+            if record is None or record.account_id != account_id or record.expires_at <= now:
+                return None
+            account = await self._accounts.get_by_id(account_id)
+            return ResolvedUserAuthSession(session=record, account=account) if account is not None else None
+
+    def _insert_session_locked(self, command: CreateSessionCommand) -> UserAuthSession:
+        if command.session_id in self._sessions:
+            _value_error("In-memory session identifier collision")
+        record = _conformance_session_record(command)
+        self._sessions[record.session_id] = record
+        return record
+
+    def _pop_matching_locked(self, predicate: Callable[[UserAuthSession], bool]) -> int:
+        now = self._clock()
+        matching_ids = tuple(session_id for session_id, rec in self._sessions.items() if predicate(rec))
+        return sum(self._sessions.pop(session_id).expires_at > now for session_id in matching_ids)
+
+
+class InMemoryRefreshStore(_InMemoryStoreBase):
+    """Atomic in-memory unified refresh-token family store."""
+
+    __slots__ = ("_accounts", "_tokens")
+
+    def __init__(self, observe: _ObserveFn | None = None, *, accounts: InMemoryAccountStore | None = None) -> None:
+        """Initialize isolated refresh-family storage and optional epoch lookup."""
+        super().__init__(observe)
+        self._tokens: dict[str, _InMemoryRefreshState] = {}
+        self._accounts = accounts
+
     async def create_family(self, command: CreateRefreshFamilyCommand, *, event: SecurityEvent) -> bool:
-        """Create a refresh family when its account epoch remains current."""
+        """Create one refresh family when identifiers are unused and account epoch matches."""
         del event
         await self._observe(
-            "accounts.create_refresh_family",
+            "refresh.create_family",
             {"account_id": command.account_id, "family_id": command.family_id, "token_id": command.token_id},
         )
         async with self._lock:
-            account = self._accounts.get(command.account_id)
-            if (
-                account is None
-                or account.security_epoch != command.security_epoch
-                or command.token_id in self._refresh_tokens
-                or any(state.family_id == command.family_id for state in self._refresh_tokens.values())
+            if not await self._epoch_matches_locked(command.account_id, command.security_epoch):
+                return False
+            if command.token_id in self._tokens or any(
+                state.family_id == command.family_id for state in self._tokens.values()
             ):
                 return False
-            self._refresh_tokens[command.token_id] = _InMemoryRefreshState(
-                token_id=command.token_id,
-                token_digest=command.token_digest,
-                account_id=command.account_id,
-                family_id=command.family_id,
-                security_epoch=command.security_epoch,
-                token_expires_at=command.token_expires_at,
-                family_expires_at=command.family_expires_at,
-                scopes=command.scopes,
-            )
+            self._tokens[command.token_id] = self._new_state(command)
             return True
 
-    async def prepare_rotation(  # noqa: PLR0911 - explicit refresh-state outcomes are security critical
+    async def prepare_rotation(
         self, proof: RefreshTokenProof, idempotency_digest: bytes | None, *, now: datetime, event: SecurityEvent
     ) -> RefreshFamilyContext | RefreshReceiptReplay | RefreshPreflightOutcome:
-        """Resolve one exact refresh token for a later atomic rotation."""
+        """Resolve one refresh token, recover an idempotent receipt, or revoke on replay."""
         del event
-        await self._observe("accounts.prepare_refresh_rotation", {"token_id": proof.token_id})
+        await self._observe("refresh.prepare_rotation", {"token_id": proof.token_id})
         async with self._lock:
-            state = self._refresh_tokens.get(proof.token_id)
-            if state is None or state.token_digest != proof.digest:
+            state = self._tokens.get(proof.token_id)
+            if state is None or not compare_digest(state.token_digest, proof.digest):
                 return RefreshPreflightOutcome(RefreshRotationStatus.INVALID)
             if state.revoked:
                 return RefreshPreflightOutcome(RefreshRotationStatus.REVOKED, family_revoked=True)
             if state.consumed:
-                if state.idempotency_digest == idempotency_digest and state.sealed_receipt is not None:
-                    return RefreshReceiptReplay(self._refresh_context(state), state.sealed_receipt)
-                self._revoke_family_locked(state.family_id)
-                return RefreshPreflightOutcome(RefreshRotationStatus.REPLAY_DETECTED, family_revoked=True)
-            if state.token_expires_at <= now or state.family_expires_at <= now:
+                return self._prepare_consumed_locked(state, idempotency_digest, now=now)
+            if _refresh_expired(state, now):
                 return RefreshPreflightOutcome(RefreshRotationStatus.EXPIRED)
-            account = self._accounts.get(state.account_id)
-            if account is None or account.security_epoch != state.security_epoch:
+            if not await self._epoch_matches_locked(state.account_id, state.security_epoch):
                 return RefreshPreflightOutcome(RefreshRotationStatus.EPOCH_MISMATCH)
             return self._refresh_context(state)
 
     async def rotate(
         self, command: RotateRefreshCommand, *, now: datetime, event: SecurityEvent
     ) -> RefreshRotationOutcome:
-        """Atomically rotate one prepared refresh token."""
+        """Atomically revalidate and rotate one prepared refresh token."""
         del event
-        await self._observe("accounts.rotate_refresh", {"family_id": command.family_id, "token_id": command.token_id})
+        await self._observe("refresh.rotate", {"family_id": command.family_id, "token_id": command.token_id})
         async with self._lock:
-            state = self._refresh_tokens.get(command.token_id)
-            account = self._accounts.get(command.account_id)
-            if (
-                state is None
-                or state.consumed
-                or state.revoked
-                or account is None
-                or state.token_digest != command.token_digest
-                or state.account_id != command.account_id
-                or state.family_id != command.family_id
-                or state.security_epoch != command.security_epoch
-                or account.security_epoch != command.security_epoch
-                or command.successor_id in self._refresh_tokens
-            ):
+            state = self._tokens.get(command.token_id)
+            if not await self._can_rotate_locked(state, command):
                 return RefreshRotationOutcome(RefreshRotationStatus.INVALID)
-            if state.token_expires_at <= now or state.family_expires_at <= now:
+            assert state is not None  # noqa: S101
+            if _refresh_expired(state, now):
                 return RefreshRotationOutcome(RefreshRotationStatus.EXPIRED)
             state.consumed = True
             state.idempotency_digest = command.idempotency_digest
             state.sealed_receipt = command.sealed_receipt
-            self._refresh_tokens[command.successor_id] = _InMemoryRefreshState(
-                token_id=command.successor_id,
-                token_digest=command.successor_digest,
-                account_id=command.account_id,
-                family_id=command.family_id,
-                security_epoch=command.security_epoch,
-                token_expires_at=command.successor_expires_at,
-                family_expires_at=command.family_expires_at,
-                scopes=command.scopes,
-            )
+            state.receipt_expires_at = command.receipt_expires_at
+            self._tokens[command.successor_id] = self._new_state(command)
             return RefreshRotationOutcome(RefreshRotationStatus.ROTATED, command.sealed_receipt)
 
     async def revoke_family(self, family_id: str, *, event: SecurityEvent) -> bool:
         """Revoke every token in one refresh family."""
         del event
-        await self._observe("accounts.revoke_refresh_family", {"family_id": family_id})
+        await self._observe("refresh.revoke_family", {"family_id": family_id})
         async with self._lock:
             return self._revoke_family_locked(family_id)
 
     async def revoke_token(self, token_id: str, token_digest: bytes, *, event: SecurityEvent) -> bool:
         """Revoke the family owning one exact presented token."""
         del event
-        await self._observe("accounts.revoke_refresh_token", {"token_id": token_id})
+        await self._observe("refresh.revoke_token", {"token_id": token_id})
         async with self._lock:
-            return self._revoke_refresh_token_locked(token_id, token_digest)
+            return self._revoke_token_locked(token_id, token_digest)
 
     async def revoke_token_for_account(
         self, account_id: str, token_id: str, token_digest: bytes, *, event: SecurityEvent
     ) -> bool:
-        """Revoke one exact refresh token only for its owning account."""
+        """Revoke one exact refresh token only when owned by ``account_id``."""
         del event
-        await self._observe("accounts.revoke_refresh_token", {"account_id": account_id, "token_id": token_id})
+        await self._observe("refresh.revoke_token_for_account", {"account_id": account_id, "token_id": token_id})
         async with self._lock:
-            return self._revoke_refresh_token_locked(token_id, token_digest, account_id=account_id)
+            return self._revoke_token_locked(token_id, token_digest, account_id=account_id)
 
     async def revoke_for_account(self, account_id: str, *, event: SecurityEvent) -> int:
-        """Revoke every refresh family owned by one account."""
+        """Revoke every active refresh family owned by ``account_id``."""
         del event
-        await self._observe("accounts.revoke_refresh_for_account", {"account_id": account_id})
+        await self._observe("refresh.revoke_for_account", {"account_id": account_id})
         async with self._lock:
-            family_ids = {state.family_id for state in self._refresh_tokens.values() if state.account_id == account_id}
+            family_ids = {state.family_id for state in self._tokens.values() if state.account_id == account_id}
             return sum(1 for family_id in family_ids if self._revoke_family_locked(family_id))
 
-    def _refresh_context(self, state: _InMemoryRefreshState) -> RefreshFamilyContext:
+    async def _can_rotate_locked(self, state: _InMemoryRefreshState | None, command: RotateRefreshCommand) -> bool:
+        return (
+            state is not None
+            and not state.consumed
+            and not state.revoked
+            and compare_digest(state.token_digest, command.token_digest)
+            and state.account_id == command.account_id
+            and state.family_id == command.family_id
+            and state.security_epoch == command.security_epoch
+            and await self._epoch_matches_locked(command.account_id, command.security_epoch)
+            and command.successor_id not in self._tokens
+        )
+
+    def _prepare_consumed_locked(
+        self, state: _InMemoryRefreshState, idempotency_digest: bytes | None, *, now: datetime
+    ) -> RefreshReceiptReplay | RefreshPreflightOutcome:
+        if (
+            state.idempotency_digest is not None
+            and idempotency_digest is not None
+            and compare_digest(state.idempotency_digest, idempotency_digest)
+            and state.sealed_receipt is not None
+            and (state.receipt_expires_at is None or state.receipt_expires_at > now)
+        ):
+            return RefreshReceiptReplay(self._refresh_context(state), state.sealed_receipt)
+        self._revoke_family_locked(state.family_id)
+        return RefreshPreflightOutcome(RefreshRotationStatus.REPLAY_DETECTED, family_revoked=True)
+
+    async def _epoch_matches_locked(self, account_id: str, expected_epoch: int) -> bool:
+        return self._accounts is None or await self._accounts.current_epoch(account_id) == expected_epoch
+
+    @staticmethod
+    def _new_state(command: CreateRefreshFamilyCommand | RotateRefreshCommand) -> _InMemoryRefreshState:
+        if isinstance(command, CreateRefreshFamilyCommand):
+            token_id, token_digest, expires_at = command.token_id, command.token_digest, command.token_expires_at
+        else:
+            token_id, token_digest, expires_at = (
+                command.successor_id,
+                command.successor_digest,
+                command.successor_expires_at,
+            )
+        return _InMemoryRefreshState(
+            token_id=token_id,
+            token_digest=token_digest,
+            account_id=command.account_id,
+            family_id=command.family_id,
+            security_epoch=command.security_epoch,
+            token_expires_at=expires_at,
+            family_expires_at=command.family_expires_at,
+            scopes=command.scopes,
+            evidence=command.evidence,
+        )
+
+    @staticmethod
+    def _refresh_context(state: _InMemoryRefreshState) -> RefreshFamilyContext:
         return RefreshFamilyContext(
             account_id=state.account_id,
             family_id=state.family_id,
@@ -1014,62 +1085,17 @@ class InMemoryLocalAccountStore:
             token_expires_at=state.token_expires_at,
             family_expires_at=state.family_expires_at,
             scopes=state.scopes,
+            evidence=state.evidence,
         )
 
-    def _retire_purpose_token_locked(self, token_id: str) -> None:
-        self._purpose_tokens.pop(token_id, None)
-        self._purpose_attempts.pop(token_id, None)
-        self._used_purpose_tokens.add(token_id)
-
-    def _consume_purpose_token_locked(
-        self, token_id: str, digest: bytes, *, purpose: TokenPurpose, now: datetime, statuses: Mapping[str, _StatusT]
-    ) -> LocalAccountState[object] | _StatusT:
-        issue = self._purpose_tokens.get(token_id)
-        if issue is None or issue.purpose is not purpose:
-            return statuses["used" if token_id in self._used_purpose_tokens else "invalid"]
-        if not compare_digest(issue.digest, digest):
-            self._record_failed_purpose_proof_locked(issue)
-            return statuses["invalid"]
-        if issue.expires_at <= now:
-            return statuses["expired"]
-        account = self._accounts.get(issue.account_id)
-        if account is None or (
-            purpose is TokenPurpose.RECOVERY and issue.issued_security_epoch != account.security_epoch
-        ):
-            return statuses["conflict"]
-        self._retire_purpose_token_locked(token_id)
-        return account
-
-    def _record_failed_purpose_proof_locked(self, issue: TokenIssue) -> None:
-        attempts = self._purpose_attempts.get(issue.token_id, 0) + 1
-        if attempts < issue.maximum_attempts:
-            self._purpose_attempts[issue.token_id] = attempts
-            return
-        self._retire_purpose_token_locked(issue.token_id)
-
-    def _purpose_token_id_exists_locked(self, token_id: str) -> bool:
-        return token_id in self._purpose_tokens or token_id in self._used_purpose_tokens
-
-    def _revoke_sessions_locked(self, account_id: str, *, exclude_session_id: str | None = None) -> int:
-        session_ids = tuple(
-            key
-            for key, record in self._sessions.items()
-            if record.account_id == account_id and (exclude_session_id is None or key != exclude_session_id)
-        )
-        for session_id in session_ids:
-            del self._sessions[session_id]
-        return len(session_ids)
-
-    def _revoke_refresh_token_locked(
-        self, token_id: str, token_digest: bytes, *, account_id: str | None = None
-    ) -> bool:
-        state = self._refresh_tokens.get(token_id)
+    def _revoke_token_locked(self, token_id: str, token_digest: bytes, *, account_id: str | None = None) -> bool:
+        state = self._tokens.get(token_id)
         if state is None or (account_id is not None and state.account_id != account_id):
             return False
-        return state.token_digest == token_digest and self._revoke_family_locked(state.family_id)
+        return compare_digest(state.token_digest, token_digest) and self._revoke_family_locked(state.family_id)
 
     def _revoke_family_locked(self, family_id: str) -> bool:
-        states = tuple(state for state in self._refresh_tokens.values() if state.family_id == family_id)
+        states = tuple(state for state in self._tokens.values() if state.family_id == family_id)
         if not states or all(state.revoked for state in states):
             return False
         for state in states:
@@ -1077,12 +1103,47 @@ class InMemoryLocalAccountStore:
         return True
 
 
+class InMemoryInvitationStore(_InMemoryStoreBase):
+    """Atomic in-memory single-use invitation digest store."""
+
+    __slots__ = ("_consumed", "_invitations")
+
+    def __init__(self, observe: _ObserveFn | None = None) -> None:
+        """Initialize isolated invitation digests and consumption state."""
+        super().__init__(observe)
+        self._invitations: dict[bytes, datetime] = {}
+        self._consumed: set[bytes] = set()
+
+    def seed(self, invitation_digest: bytes, *, expires_at: datetime) -> None:
+        """Insert one invitation digest with an aware expiration timestamp for tests."""
+        if invitation_digest.__class__ is not bytes or not invitation_digest:
+            _value_error("Invitation digest must be non-empty bytes")
+        self._invitations[invitation_digest] = aware_utc(
+            expires_at, message="Invitation expires_at must be timezone-aware"
+        )
+
+    async def consume(self, invitation_digest: bytes, *, now: datetime, event: SecurityEvent) -> bool:
+        """Atomically consume one unexpired, unconsumed invitation digest."""
+        del event
+        await self._observe("invitations.consume", {})
+        async with self._lock:
+            matched = _find_digest(self._invitations, invitation_digest)
+            if matched is None or matched in self._consumed or self._invitations[matched] <= now:
+                return False
+            self._consumed.add(matched)
+            return True
+
+    async def release(self, invitation_digest: bytes) -> None:
+        """Release a previously consumed invitation digest during rollback."""
+        await self._observe("invitations.release", {})
+        async with self._lock:
+            matched = _find_digest(self._consumed, invitation_digest)
+            if matched is not None:
+                self._consumed.discard(matched)
+
+
 class InMemorySecurityBackend:
     """Deterministic aggregate backend intended only for tests and examples."""
-
-    _clock: Callable[[], datetime]
-    _entropy: Callable[[int], bytes] | None
-    _identifiers: Callable[[str, int], str]
 
     __slots__ = (
         "_barriers",
@@ -1097,60 +1158,31 @@ class InMemorySecurityBackend:
         "_identifiers",
         "accounts",
         "api_keys",
-        "challenges",
-        "mfa",
-        "mfa_login",
-        "oauth_accounts",
-        "oauth_transactions",
-        "oidc_session_logout",
-        "passkeys",
+        "credentials",
+        "invitations",
         "password_hash",
-        "step_up",
-        "websocket_connect_tokens",
+        "refresh_tokens",
+        "sessions",
+        "store",
     )
 
     def __init__(
         self,
         *,
-        clock: Callable[[], datetime] | None = None,
-        identifiers: Callable[[str, int], str] | None = None,
+        clock: _ClockFn | None = None,
+        identifiers: _IdentifierFn | None = None,
         entropy: Callable[[int], bytes] | None = None,
         password_hash: str = _DEFAULT_CREDENTIAL_HASH,
-        protector: OAuthTransactionProtector | None = None,
     ) -> None:
-        """Create isolated deterministic stores and value sources.
-
-        Args:
-            clock: Injected timezone-aware clock.
-            identifiers: Deterministic namespace and sequence formatter.
-            entropy: Exact-length byte factory.
-            password_hash: Precomputed test hash; plaintext passwords are never accepted.
-            protector: Test protector for recoverable OAuth transaction secrets.
-
-        Raises:
-            ValueError: If a deterministic source is malformed.
-        """
-        clock_value = cast("object", clock)
-        identifiers_value = cast("object", identifiers)
-        entropy_value = cast("object", entropy)
-        password_hash_value = cast("object", password_hash)
-        if clock_value is not None and not callable(clock_value):
-            message = "In-memory backend clock must be callable"
-            raise TypeError(message)
-        if identifiers_value is not None and not callable(identifiers_value):
-            message = "In-memory backend identifier factory must be callable"
-            raise TypeError(message)
-        if entropy_value is not None and not callable(entropy_value):
-            message = "In-memory backend entropy factory must be callable"
-            raise TypeError(message)
-        selected_clock = (lambda: _DEFAULT_NOW) if clock is None else clock
-        selected_identifiers = self._default_identifier if identifiers is None else identifiers
-        if not isinstance(password_hash_value, str) or not password_hash_value.strip():
-            message = "In-memory backend password hash must be non-empty"
-            raise ValueError(message)
-        self._clock = selected_clock
-        self._identifiers = selected_identifiers
-        self._entropy = entropy
+        """Create isolated deterministic stores and value sources."""
+        _require_callable(cast("object", clock), "In-memory backend clock must be callable")
+        _require_callable(cast("object", identifiers), "In-memory backend identifier factory must be callable")
+        _require_callable(cast("object", entropy), "In-memory backend entropy factory must be callable")
+        if not isinstance(cast("object", password_hash), str) or not password_hash.strip():
+            _value_error("In-memory backend password hash must be non-empty")
+        self._clock: _ClockFn = (lambda: _DEFAULT_NOW) if clock is None else clock
+        self._identifiers: _IdentifierFn = self._default_identifier if identifiers is None else identifiers
+        self._entropy: Callable[[int], bytes] | None = entropy
         self._entropy_offset = 0
         self._identifier_sequence = 0
         self._event_sequence = 0
@@ -1159,22 +1191,24 @@ class InMemorySecurityBackend:
         self._barriers: dict[str, BackendBarrier] = {}
         self._failpoints: dict[str, Exception] = {}
         self.password_hash = password_hash
-        selected_protector = _DeterministicProtector() if protector is None else protector
-        self.mfa = InMemoryMFAStore()
-        self.mfa_login = InMemoryMFALoginChallengeStore()
-        self.challenges = InMemoryWebAuthnChallengeStore()
-        self.passkeys = InMemoryPasskeyStore()
-        self.step_up = InMemoryStepUpStore()
-        self.oauth_accounts = MemoryOAuthAccountStore()
-        self.oauth_transactions = MemoryOAuthTransactionStore(protector=selected_protector)
-        self.oidc_session_logout = InMemoryOIDCSessionLogoutStore(
-            session_mappings=(), frontchannel_bindings={}, clock=self.clock
-        )
-        self.accounts = InMemoryLocalAccountStore(
-            self._observe, clock=self.clock, identifiers=self.next_identifier, entropy=self.entropy
-        )
+        self.accounts = InMemoryAccountStore(self._observe, clock=self.clock, identifiers=self.next_identifier)
+        self.credentials = InMemoryCredentialStore(self._observe)
+        self.sessions = InMemorySessionStore(self._observe, clock=self.clock, accounts=self.accounts)
+        self.refresh_tokens = InMemoryRefreshStore(self._observe, accounts=self.accounts)
+        self.invitations = InMemoryInvitationStore(self._observe)
         self.api_keys = InMemoryAPIKeyStore(self._observe)
-        self.websocket_connect_tokens = InMemoryWebSocketConnectTokenStore()
+        self.store: MemoryStore = _ClockedMemoryStore(self.clock)
+
+    def security_config_kwargs(self) -> dict[str, object]:
+        """Return keyword arguments wiring unified stores into ``SecurityConfig``."""
+        return {
+            "accounts": self.accounts,
+            "credentials": self.credentials,
+            "sessions": self.sessions,
+            "refresh_tokens": self.refresh_tokens,
+            "invitations": self.invitations,
+            "store": self.store,
+        }
 
     @property
     def call_counts(self) -> Mapping[str, int]:
@@ -1188,27 +1222,20 @@ class InMemorySecurityBackend:
 
     def clock(self) -> datetime:
         """Return one timezone-aware UTC instant."""
-        value = self._clock()
-        if value.tzinfo is None or value.utcoffset() is None:
-            message = "In-memory backend clock returned a naive datetime"
-            raise ValueError(message)
-        return value.astimezone(timezone.utc)
+        return aware_utc(self._clock(), message="In-memory backend clock returned a naive datetime")
 
     def next_identifier(self, namespace: str) -> str:
         """Return the next deterministic identifier in one aggregate sequence."""
         self._identifier_sequence += 1
         value = self._identifiers(namespace, self._identifier_sequence)
-        value_object = cast("object", value)
-        if not isinstance(value_object, str) or not value_object.strip():
-            message = "In-memory backend identifier factory returned an invalid value"
-            raise ValueError(message)
-        return value_object
+        if not isinstance(cast("object", value), str) or not value.strip():
+            _value_error("In-memory backend identifier factory returned an invalid value")
+        return value
 
     def entropy(self, length: int) -> bytes:
         """Return exact-length deterministic bytes."""
         if length.__class__ is not int or length < 1:
-            message = "In-memory backend entropy length must be positive"
-            raise ValueError(message)
+            _value_error("In-memory backend entropy length must be positive")
         if self._entropy is None:
             start = self._entropy_offset
             value = bytes((start + offset) % 256 for offset in range(length))
@@ -1216,8 +1243,7 @@ class InMemorySecurityBackend:
         else:
             value = self._entropy(length)
         if value.__class__ is not bytes or len(value) != length:
-            message = "In-memory backend entropy factory returned an invalid value"
-            raise ValueError(message)
+            _value_error("In-memory backend entropy factory returned an invalid value")
         return value
 
     def install_barrier(self, operation: str) -> BackendBarrier:
@@ -1228,11 +1254,9 @@ class InMemorySecurityBackend:
 
     def set_failpoint(self, operation: str, error: Exception) -> None:
         """Raise one injected error whenever the named operation is reached."""
-        error_value = cast("object", error)
-        if not isinstance(error_value, Exception):
-            message = "In-memory backend failpoint requires an exception"
-            raise TypeError(message)
-        self._failpoints[operation] = error_value
+        if not isinstance(cast("object", error), Exception):
+            _type_error("In-memory backend failpoint requires an exception")
+        self._failpoints[operation] = error
 
     def clear_controls(self) -> None:
         """Remove every barrier and failpoint without changing stored state."""
@@ -1258,69 +1282,23 @@ class InMemorySecurityBackend:
 
 @dataclass(frozen=True, slots=True)
 class StoreConformanceFactories:
-    """Isolated zero-argument factories for explicitly enabled capabilities."""
+    """Isolated zero-argument factories for unified security stores."""
 
+    account_store: Callable[[], AccountStore[Any]] | None = None
+    credential_store: Callable[[], CredentialStore] | None = None
+    session_store: Callable[[], SessionStore[Any]] | None = None
+    refresh_store: Callable[[], RefreshStore] | None = None
+    invitation_store: Callable[[], InvitationStore] | None = None
     api_key_store: Callable[[], APIKeyStore] | None = None
-    local_account_store: "Callable[[], _ConformanceLocalAccountStore] | None" = None
-    mfa_login_challenge_store: "Callable[[], MFALoginChallengeStore] | None" = None
-    mfa_store: "Callable[[], MFAStore] | None" = None
-    oidc_session_logout_store: Callable[[], OIDCSessionLogoutStore] | None = None
-    oauth_account_store: Callable[[], OAuthAccountStore] | None = None
-    oauth_transaction_protector: Callable[[], OAuthTransactionProtector] | None = None
-    oauth_transaction_store: Callable[[], OAuthTransactionStore] | None = None
-    passkey_store: "Callable[[], PasskeyStore] | None" = None
-    refresh_family_store: "Callable[[], _ConformanceRefreshFamilyStore] | None" = None
-    secret_protector: "Callable[[], SecretProtector] | None" = None
-    session_registry: Callable[[], SessionRegistry] | None = None
-    step_up_store: "Callable[[], StepUpStore] | None" = None
-    webauthn_challenge_store: "Callable[[], WebAuthnChallengeStore] | None" = None
-    websocket_connect_token_store: Callable[[], WebSocketConnectTokenStore] | None = None
-
-
-async def assert_oauth_transaction_protector_conformance(factory: Callable[[], OAuthTransactionProtector]) -> None:
-    """Assert OAuth transaction protection preserves all required AEAD properties.
-
-    Args:
-        factory: Isolated zero-argument protector factory.
-
-    Returns:
-        None when the protector authenticates associated data and uses a fresh ciphertext.
-
-    Raises:
-        AssertionError: If the protector violates a round-trip, key-version,
-            associated-data, or non-determinism invariant.
-    """
-    await _assert_aead_protector_conformance(
-        factory,
-        label="OAuthTransactionProtector",
-        associated_data=b"conformance|transaction=a|purpose=pkce",
-        other_associated_data=b"conformance|transaction=b|purpose=pkce",
-    )
+    secret_protector: Callable[[], SecretProtector] | None = None
+    store: Callable[[], Store] | None = None
 
 
 async def assert_api_key_store_conformance(
-    factory: Callable[[], APIKeyStore], *, identifiers: "Callable[[str, int], str] | None" = None
+    factory: Callable[[], APIKeyStore], *, identifiers: _IdentifierFn | None = None
 ) -> None:
-    """Assert API-key isolation and atomic rotation behavior.
-
-    Args:
-        factory: Isolated zero-argument store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every invariant holds.
-
-    Raises:
-        AssertionError: If ``APIKeyStore`` isolation, lookup, or atomic rotation is violated.
-    """
-    store = factory()
-    isolated = factory()
-    if store is isolated:
-        message = "APIKeyStore factory invariant: each call must return isolated state"
-        raise AssertionError(message)
+    """Assert API-key isolation and atomic rotation behavior."""
+    store, isolated = _isolated_pair(factory, "APIKeyStore")
     ids = _ConformanceAccountIds.resolve(identifiers)
     current = _conformance_api_key_record("a2tra2tra2tra2tr", subject_id=ids.subject)
     replacements = (
@@ -1328,9 +1306,10 @@ async def assert_api_key_store_conformance(
         _conformance_api_key_record("Z2dnZ2dnZ2dnZ2dn", subject_id=ids.subject),
     )
     await store.create(current)
-    if await store.get(current.key_id) != current or await isolated.get(current.key_id) is not None:
-        message = "APIKeyStore.create/get isolation invariant: created records must be exact and factory-local"
-        raise AssertionError(message)
+    _check(
+        await store.get(current.key_id) == current and await isolated.get(current.key_id) is None,
+        "APIKeyStore.create/get isolation invariant: created records must be exact and factory-local",
+    )
 
     async def rotate(replacement: APIKeyState) -> bool:
         try:
@@ -1340,1892 +1319,765 @@ async def assert_api_key_store_conformance(
                 overlap_until=_DEFAULT_NOW + timedelta(seconds=30),
                 now=_DEFAULT_NOW,
             )
-        except Exception:  # noqa: BLE001 - conformance accepts implementation-specific conflict exceptions
+        except Exception:  # noqa: BLE001
             return False
         return True
 
-    contenders = tuple(lambda replacement=replacement: rotate(replacement) for replacement in replacements)
-    winners = await _single_winner(contenders)
-    if winners != 1:
-        message = (
-            "APIKeyStore.rotate atomicity invariant: two contenders must produce one atomic winner "
-            f"(observed {winners})"
-        )
-        raise AssertionError(message)
-    persisted_records: list[APIKeyState | None] = []
-    for replacement in replacements:
-        persisted_records.append(  # noqa: PERF401 - sequential awaited protocol calls
-            await store.get(replacement.key_id)
-        )
-    persisted = tuple(persisted_records)
-    if sum(record is not None for record in persisted) != 1:
-        message = "APIKeyStore.rotate partial-write invariant: exactly one successor must be persisted"
-        raise AssertionError(message)
+    def contender(replacement: APIKeyState) -> Callable[[], Awaitable[bool]]:
+        return lambda: rotate(replacement)
+
+    winners = await _single_winner(tuple(contender(replacement) for replacement in replacements))
+    _check(
+        winners == 1,
+        f"APIKeyStore.rotate atomicity invariant: two contenders must produce one atomic winner (observed {winners})",
+    )
+    persisted = [await store.get(replacement.key_id) for replacement in replacements]
+    _check(
+        sum(rec is not None for rec in persisted) == 1,
+        "APIKeyStore.rotate partial-write invariant: exactly one successor must be persisted",
+    )
     current_after = await store.get(current.key_id)
-    if current_after is None or current_after.revoked_at != _DEFAULT_NOW:
-        message = "APIKeyStore.rotate current-state invariant: the winning transition must revoke the current key"
-        raise AssertionError(message)
-
-
-async def assert_secret_protector_conformance(factory: "Callable[[], SecretProtector]") -> None:
-    """Assert MFA-secret protection preserves all required AEAD properties.
-
-    Args:
-        factory: Isolated zero-argument protector factory.
-
-    Returns:
-        None when the protector authenticates associated data and uses a fresh ciphertext.
-
-    Raises:
-        AssertionError: If the protector violates a round-trip, key-version,
-            associated-data, or non-determinism invariant.
-    """
-    await _assert_aead_protector_conformance(
-        factory,
-        label="SecretProtector",
-        associated_data=b"conformance|account=a|purpose=totp",
-        other_associated_data=b"conformance|account=b|purpose=totp",
+    _check(
+        current_after is not None and current_after.revoked_at == _DEFAULT_NOW,
+        "APIKeyStore.rotate current-state invariant: the winning transition must revoke the current key",
     )
 
 
-class _ConformanceLocalAccountStore(LocalAccountCapabilities[object], RegistrationStore[object], Protocol):
-    """Combined local-account protocol exercised by the conformance scenarios."""
-
-
-async def assert_local_account_store_conformance(factory: Callable[[], _ConformanceLocalAccountStore]) -> None:
-    """Assert local-account isolation and atomic security transitions.
-
-    Args:
-        factory: Isolated zero-argument local-account store factory.
-
-    Returns:
-        None when every local-account capability invariant holds.
-
-    Raises:
-        AssertionError: If a local-account capability violates an atomicity, replay, or final-method invariant.
-    """
-    store = factory()
-    await _assert_local_account_factory_isolation(factory, store)
-    account = await _conformance_register_account(store, "conformance@example.com")
-    verification, verification_account = await _assert_registration_scenarios(store)
-    await _assert_password_cas(store, account)
-    await _assert_password_epoch_bump(store, account)
-    await _assert_verification_scenarios(store, verification, verification_account)
-    await _assert_recovery_epoch(store, account)
-    await _assert_recovery_expiry(store, account)
-    await _assert_recovery_attempt_exhaustion(store, account)
-    await _assert_final_login_method(store, account)
-
-
-async def _assert_local_account_factory_isolation(
-    factory: Callable[[], _ConformanceLocalAccountStore], store: _ConformanceLocalAccountStore
-) -> None:
-    isolated = factory()
-    if store is isolated:
-        message = "LocalAccountCapabilities factory invariant: each call must return isolated state"
-        raise AssertionError(message)
-    account = await _conformance_register_account(store, "factory-isolation@example.com")
-    if await isolated.get_by_id(account.account_id) is not None:
-        message = "LocalAccountCapabilities factory isolation invariant: state must not cross factory calls"
-        raise AssertionError(message)
-
-
-async def _assert_registration_scenarios(
-    store: _ConformanceLocalAccountStore,
-) -> tuple[PurposeTokenDelivery, LocalAccountState[object]]:
-    command = _conformance_registration_command("atomic-registration@example.com")
-    outcomes: list[RegistrationOutcome[object]] = []
-
-    async def register() -> None:
-        outcomes.append(
-            await store.register(
-                command,
-                "conformance-password-hash",
-                invitation_digest=None,
-                verification=None,
-                now=_DEFAULT_NOW,
-                event=_conformance_event("register"),
-            )
-        )
-
-    async with create_task_group() as task_group:
-        task_group.start_soon(register)
-        task_group.start_soon(register)
-    statuses = tuple(result.status for result in outcomes)
-    if statuses.count(RegistrationStatus.CREATED) != 1 or statuses.count(RegistrationStatus.DUPLICATE) != 1:
-        message = (
-            "RegistrationStore.register atomicity invariant: two contenders must return exactly CREATED and DUPLICATE"
-        )
-        raise AssertionError(message)
-
-    invitation_delivery = _conformance_token_delivery(TokenPurpose.INVITATION, marker=1)
-    invitation, notification = invitation_delivery.bind("conformance-invitation")
-    await store.issue(invitation, notification, event=_conformance_event("issue-invitation"))
-    duplicate_verification = _conformance_verification_delivery(_DEFAULT_NOW, marker=2)
-    duplicate = await store.register(
-        _conformance_registration_command("conformance@example.com"),
-        "conformance-password-hash",
-        invitation_digest=invitation.digest,
-        verification=duplicate_verification,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("duplicate-registration"),
+async def assert_secret_protector_conformance(factory: Callable[[], SecretProtector]) -> None:
+    """Assert secret protection preserves all required AEAD properties."""
+    protector = factory()
+    secret, aad, other_aad = (
+        b"conformance-secret",
+        b"conformance|account=a|purpose=totp",
+        b"conformance|account=b|purpose=totp",
     )
-    duplicate_probe = await store.consume_and_verify(
-        duplicate_verification.issue.token_id,
-        duplicate_verification.issue.digest,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("probe-duplicate-verification"),
+    first, second = (
+        await protector.protect(secret, associated_data=aad),
+        await protector.protect(secret, associated_data=aad),
     )
-    verification = _conformance_verification_delivery(_DEFAULT_NOW, marker=3)
+    recovered = await protector.unprotect(first, associated_data=aad)
+    _check(
+        recovered == secret,
+        "SecretProtector round-trip invariant: matching associated data must recover the original secret",
+    )
+    ver = protector.active_key_version
+    _check(
+        bool(ver) and first.key_version == ver and second.key_version == ver,
+        "SecretProtector key-version invariant: envelope version must be the non-empty active key version",
+    )
+    rejected = False
     try:
-        after_duplicate = await store.register(
-            _conformance_registration_command("partial-write@example.com"),
-            "conformance-password-hash",
-            invitation_digest=invitation.digest,
-            verification=verification,
-            now=_DEFAULT_NOW,
-            event=_conformance_event("partial-write-registration"),
+        await protector.unprotect(first, associated_data=other_aad)
+    except Exception:  # noqa: BLE001
+        rejected = True
+    _check(rejected, "SecretProtector associated data invariant: altered associated data must fail closed")
+    _check(
+        first.ciphertext != second.ciphertext,
+        "SecretProtector non-determinism invariant: equivalent protections require distinct ciphertext",
+    )
+
+
+class _SecurityStoreView(Protocol):
+    async def put(self, namespace: str, key: str, value: bytes, *, ttl: timedelta, overwrite: bool = True) -> bool: ...
+    async def get(self, namespace: str, key: str) -> bytes | None: ...
+    async def pop(self, namespace: str, key: str) -> bytes | None: ...
+    async def increment(self, namespace: str, key: str, *, window_seconds: int, cost: int = 1) -> tuple[int, int]: ...
+
+
+async def assert_security_store_conformance(factory: Callable[[], Store], *, clock: FakeClock | None = None) -> None:
+    """Assert Litestar ``Store`` isolation, overwrite, atomicity, expiry, and counter invariants."""
+    raw_first, raw_second = _isolated_pair(factory, "Store")
+    store: _SecurityStoreView = (
+        resolve_security_store(raw_first) if clock is None else resolve_security_store(raw_first, clock=clock)
+    )
+    isolated: _SecurityStoreView = (
+        resolve_security_store(raw_second) if clock is None else resolve_security_store(raw_second, clock=clock)
+    )
+    await _assert_store_kv_and_pop(store, isolated)
+    if clock is None and callable(getattr(raw_first, "_security_clock", None)):
+        count_one, retry_one = await store.increment("rl", "client", window_seconds=_STORE_WINDOW_SECONDS, cost=1)
+        count_two, _ = await store.increment("rl", "client", window_seconds=_STORE_WINDOW_SECONDS, cost=2)
+        ok = count_one == 1 and count_two == _STORE_EXPECTED_COUNT and 1 <= retry_one <= _STORE_WINDOW_SECONDS
+        _check(ok, "Store.increment invariant: counters must accumulate within a window")
+        return
+    await _assert_store_expiry_and_window(store, clock=clock)
+
+
+async def _assert_store_kv_and_pop(store: _SecurityStoreView, isolated: _SecurityStoreView) -> None:
+    ttl = timedelta(seconds=30)
+    ok = await store.put("ns", "key-1", b"first", ttl=ttl, overwrite=True)
+    _check(ok, "Store.put invariant: storing a fresh key must return True")
+    _check(
+        await isolated.get("ns", "key-1") is None, "Store factory isolation invariant: entries must be factory-local"
+    )
+    rejected = not await store.put("ns", "key-1", b"second", ttl=ttl, overwrite=False)
+    _check(rejected, "Store.put overwrite invariant: overwrite=False must reject live entries")
+    same = await store.get("ns", "key-1") == b"first" and await store.get("ns", "key-1") == b"first"
+    _check(same, "Store.get invariant: get must be non-destructive")
+    replaced = await store.put("ns", "key-1", b"updated", ttl=ttl, overwrite=True)
+    _check(replaced, "Store.put overwrite invariant: overwrite=True must replace live entries")
+    _check(
+        await store.get("ns", "key-1") == b"updated", "Store.put overwrite invariant: replaced value must be readable"
+    )
+    await store.put("ns", "race", b"payload", ttl=ttl, overwrite=True)
+    popped = await _run_concurrent((lambda: store.pop("ns", "race"), lambda: store.pop("ns", "race")))
+    ok = sorted(item is not None for item in popped) == [False, True] and b"payload" in popped
+    _check(ok, "Store.pop atomicity invariant: concurrent pop must have exactly one winner")
+
+
+async def _assert_store_expiry_and_window(store: _SecurityStoreView, *, clock: FakeClock | None) -> None:
+    if clock is not None:
+        await store.put("ns", "expiring", b"short", ttl=timedelta(seconds=30), overwrite=True)
+        clock.advance(timedelta(seconds=29, microseconds=999_999))
+        _check(
+            await store.get("ns", "expiring") == b"short", "Store expiry invariant: entry must remain live before TTL"
         )
-    except Exception as exc:
-        message = (
-            "RegistrationStore.register partial-write invariant: duplicate outcomes must not consume invitation "
-            "or issue verification"
+        clock.advance(timedelta(microseconds=1))
+        expired = await store.get("ns", "expiring") is None and await store.pop("ns", "expiring") is None
+        _check(expired, "Store expiry invariant: entry must expire at exact TTL boundary")
+        reborn = await store.put("ns", "expiring", b"reborn", ttl=timedelta(seconds=30), overwrite=False)
+        _check(reborn, "Store.put overwrite invariant: overwrite=False must accept expired keys")
+        window = _STORE_WINDOW_SECONDS
+
+        async def advance() -> None:
+            clock.advance(timedelta(seconds=window))
+
+    else:
+        await store.put("ns", "expiring", b"short", ttl=timedelta(milliseconds=40), overwrite=True)
+        _check(
+            await store.get("ns", "expiring") == b"short", "Store expiry invariant: entry must remain live before TTL"
         )
-        raise AssertionError(message) from exc
-    if (
-        duplicate.status is not RegistrationStatus.DUPLICATE
-        or duplicate_probe.status is not VerificationStatus.INVALID
-        or after_duplicate.status is not RegistrationStatus.CREATED
-        or after_duplicate.account is None
-    ):
-        message = (
-            "RegistrationStore.register partial-write invariant: duplicate outcomes must not consume invitation "
-            "or issue verification"
-        )
-        raise AssertionError(message)
-    return verification, after_duplicate.account
+        await asyncio.sleep(0.06)
+        expired = await store.get("ns", "expiring") is None and await store.pop("ns", "expiring") is None
+        _check(expired, "Store expiry invariant: entry must expire after TTL")
+        now = datetime.now(timezone.utc)
+        if now.microsecond > _STORE_ROLLOVER_SAFE_MICROSECOND:
+            await asyncio.sleep((1_050_000 - now.microsecond) / 1_000_000)
+        window = 1
+
+        async def advance() -> None:
+            await asyncio.sleep((1_050_000 - datetime.now(timezone.utc).microsecond) / 1_000_000)
+
+    count_one, retry_one = await store.increment("rl", "client", window_seconds=window, cost=1)
+    count_two, _ = await store.increment("rl", "client", window_seconds=window, cost=2)
+    await advance()
+    rolled_count, _ = await store.increment("rl", "client", window_seconds=window, cost=1)
+    ok = count_one == 1 and count_two == _STORE_EXPECTED_COUNT and 1 <= retry_one <= window and rolled_count == 1
+    _check(ok, "Store.increment invariant: counters must accumulate and reset on window rollover")
 
 
-async def _assert_password_cas(store: _ConformanceLocalAccountStore, account: LocalAccountState[object]) -> None:
-    account_before = await store.get_by_id(account.account_id)
-    password_state = await store.get_password_state(account.account_id)
-    if account_before is None or password_state is None:  # pragma: no cover - account was just registered
-        message = (
-            "PasswordCredentialStore.get_password_state invariant: registered accounts must retain their password state"
-        )
-        raise AssertionError(message)
-    replacement_hashes = ("conformance-password-a", "conformance-password-b")
-
-    async def replace_password(replacement_hash: str) -> bool:
-        return await store.compare_and_replace_password(
-            account.account_id,
-            password_state.password_hash,
-            replacement_hash,
-            event=_conformance_event("compare-and-replace-password"),
-        )
-
-    outcomes: list[bool] = []
-
-    async def record(replacement_hash: str) -> None:
-        outcomes.append(await replace_password(replacement_hash))
-
-    async with create_task_group() as task_group:
-        for replacement_hash in replacement_hashes:
-            task_group.start_soon(record, replacement_hash)
-    if outcomes.count(True) != 1 or outcomes.count(False) != 1:
-        message = (
-            "PasswordCredentialStore.compare_and_replace_password atomicity invariant: two contenders must "
-            "return exactly True and False"
-        )
-        raise AssertionError(message)
-    password_after = await store.get_password_state(account.account_id)
-    account_after = await store.get_by_id(account.account_id)
-    if password_after is None or password_after.password_hash not in replacement_hashes:
-        message = (
-            "PasswordCredentialStore.compare_and_replace_password state invariant: stored password must be "
-            "exactly one winner"
-        )
-        raise AssertionError(message)
-    before_non_password = (password_state.security_epoch, password_state.active, password_state.verified)
-    after_non_password = (password_after.security_epoch, password_after.active, password_after.verified)
-    if account_after != account_before or after_non_password != before_non_password:
-        message = (
-            "PasswordCredentialStore.compare_and_replace_password state invariant: non-password account state "
-            "must remain unchanged"
-        )
-        raise AssertionError(message)
-
-
-async def _assert_password_epoch_bump(store: _ConformanceLocalAccountStore, account: LocalAccountState[object]) -> None:
-    password_state = await store.get_password_state(account.account_id)
-    if password_state is None:  # pragma: no cover - preceding CAS guarantees it
-        message = "PasswordCredentialStore.get_password_state invariant: password state must remain readable"
-        raise AssertionError(message)
-    replacement_hashes = ("conformance-epoch-a", "conformance-epoch-b")
-
-    outcomes: list[PasswordChangeOutcome] = []
-
-    async def bump_epoch(replacement_hash: str) -> None:
-        outcomes.append(
-            await store.replace_password_and_bump_epoch(
-                account.account_id,
-                replacement_hash,
-                expected_epoch=password_state.security_epoch,
-                event=_conformance_event("replace-password-and-bump-epoch"),
-            )
-        )
-
-    async with create_task_group() as task_group:
-        for replacement_hash in replacement_hashes:
-            task_group.start_soon(bump_epoch, replacement_hash)
-    statuses = tuple(result.status for result in outcomes)
-    if statuses.count(PasswordChangeStatus.CHANGED) != 1 or statuses.count(PasswordChangeStatus.CONFLICT) != 1:
-        message = (
-            "PasswordCredentialStore.replace_password_and_bump_epoch epoch invariant: two contenders must "
-            "return exactly CHANGED and CONFLICT"
-        )
-        raise AssertionError(message)
-    current_epoch = await store.current_epoch(account.account_id)
-    persisted = await store.get_password_state(account.account_id)
-    if current_epoch != password_state.security_epoch + 1:
-        message = (
-            "PasswordCredentialStore.replace_password_and_bump_epoch epoch invariant: current epoch must "
-            "advance by exactly one"
-        )
-        raise AssertionError(message)
-    if (
-        persisted is None
-        or persisted.password_hash not in replacement_hashes
-        or persisted.security_epoch != current_epoch
-    ):
-        message = (
-            "PasswordCredentialStore.replace_password_and_bump_epoch state invariant: persisted password and "
-            "password-state epoch must match the winning transition"
-        )
-        raise AssertionError(message)
-
-
-async def _assert_verification_scenarios(
-    store: _ConformanceLocalAccountStore, verification: PurposeTokenDelivery, account: LocalAccountState[object]
+async def assert_account_store_conformance(
+    factory: Callable[[], AccountStore[Any]], *, now: datetime = _DEFAULT_NOW
 ) -> None:
-    consumed = await store.consume_and_verify(
-        verification.issue.token_id,
-        verification.issue.digest,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("consume-and-verify"),
+    """Assert unified account creation, verification, lookup, and epoch-bump invariants."""
+    store, isolated = _isolated_pair(factory, "AccountStore")
+    created = await store.create_account(
+        RegistrationCommand(normalized_identifier="user@example.com", display_name="User"),
+        verified=False,
+        now=now,
+        event=_ev("create-account"),
     )
-    replay = await store.consume_and_verify(
-        verification.issue.token_id,
-        verification.issue.digest,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("consume-and-verify-replay"),
+    if created.status is not RegistrationStatus.CREATED or created.account is None or created.account.verified:
+        _fail("AccountStore.create_account invariant: fresh identifier must create an unverified account")
+    account = created.account
+    local = await isolated.get_by_id(account.account_id) is None
+    _check(local, "AccountStore factory isolation invariant: created accounts must be factory-local")
+    dup = await store.create_account(
+        RegistrationCommand(normalized_identifier="user@example.com"),
+        verified=True,
+        now=now,
+        event=_ev("duplicate-account"),
     )
-    stored_account = await store.get_by_id(account.account_id)
-    if (
-        consumed.status is not VerificationStatus.CONSUMED
-        or consumed.account_id != account.account_id
-        or consumed.security_epoch != account.security_epoch
-        or stored_account is None
-        or not stored_account.verified
-        or stored_account.security_epoch != account.security_epoch
-        or replay.status is VerificationStatus.CONSUMED
-    ):
-        message = (
-            "VerificationTokenStore.consume_and_verify replay invariant: a verification token must be consumed once"
-        )
-        raise AssertionError(message)
-    await _assert_verification_expiry(store)
-    await _assert_verification_attempt_exhaustion(store)
-
-
-async def _assert_verification_expiry(store: _ConformanceLocalAccountStore) -> None:
-    delivery = _conformance_verification_delivery(_DEFAULT_NOW, marker=4)
-    account = await _conformance_register_account(store, "expired-verification@example.com", verification=delivery)
-    result = await store.consume_and_verify(
-        delivery.issue.token_id,
-        delivery.issue.digest,
-        now=delivery.issue.expires_at,
-        event=_conformance_event("consume-expired-verification"),
+    _check(
+        dup.status is RegistrationStatus.DUPLICATE,
+        "AccountStore.create_account uniqueness invariant: duplicate identifier must fail",
     )
-    stored = await store.get_by_id(account.account_id)
-    if result.status is not VerificationStatus.EXPIRED or stored is None or stored.verified:
-        message = "VerificationTokenStore.consume_and_verify expiry invariant: expired tokens must not verify accounts"
-        raise AssertionError(message)
-
-
-async def _assert_verification_attempt_exhaustion(store: _ConformanceLocalAccountStore) -> None:
-    delivery = _conformance_verification_delivery(_DEFAULT_NOW, marker=5, maximum_attempts=2)
-    account = await _conformance_register_account(store, "burned-verification@example.com", verification=delivery)
-    invalid_digest = _different_digest(delivery.issue.digest)
-    invalid_results = tuple([
-        await store.consume_and_verify(
-            delivery.issue.token_id,
-            invalid_digest,
-            now=_DEFAULT_NOW,
-            event=_conformance_event("burn-verification-attempt"),
-        )
-        for _attempt in range(delivery.issue.maximum_attempts)
-    ])
-    valid_after_burn = await store.consume_and_verify(
-        delivery.issue.token_id,
-        delivery.issue.digest,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("verification-after-burn"),
+    reads_ok = (
+        await store.find_for_login("user@example.com") == account
+        and await store.get_by_id(account.account_id) == account
+        and await store.current_epoch(account.account_id) == account.security_epoch
+        and await store.current_epoch("missing-account") is None
     )
-    stored = await store.get_by_id(account.account_id)
-    if (
-        any(result.status is not VerificationStatus.INVALID for result in invalid_results)
-        or valid_after_burn.status is not VerificationStatus.USED
-        or stored is None
-        or stored.verified
-    ):
-        message = (
-            "VerificationTokenStore.consume_and_verify attempt invariant: maximum failures must burn the token "
-            "and reject its valid proof"
-        )
-        raise AssertionError(message)
+    _check(reads_ok, "AccountStore lookup invariant: reads must match created account state")
+    await _assert_account_verify_and_bump(store, account, now=now)
 
 
-async def _assert_recovery_epoch(store: _ConformanceLocalAccountStore, account: LocalAccountState[object]) -> None:
-    delivery = _conformance_token_delivery(TokenPurpose.RECOVERY, marker=6)
-    epoch = await store.current_epoch(account.account_id)
-    if epoch is None:  # pragma: no cover - account was just registered
-        message = "SecurityEpochStore.current_epoch invariant: a registered account must have an epoch"
-        raise AssertionError(message)
-    issue, notification = delivery.bind(account.account_id, security_epoch=epoch)
-    await store.issue(issue, notification, event=_conformance_event("issue-recovery"))
-    changed = await store.replace_password_and_bump_epoch(
-        account.account_id,
-        "conformance-password-recovery-change",
-        expected_epoch=epoch,
-        event=_conformance_event("change-before-recovery"),
-    )
-    changed_state = await store.get_password_state(account.account_id)
-    reset = await store.consume_and_reset(
-        issue.token_id,
-        issue.digest,
-        "conformance-password-reset",
-        now=_DEFAULT_NOW,
-        event=_conformance_event("consume-and-reset"),
-    )
-    state_after = await store.get_password_state(account.account_id)
-    replay = await store.consume_and_reset(
-        issue.token_id,
-        issue.digest,
-        "conformance-password-reset-replay",
-        now=_DEFAULT_NOW,
-        event=_conformance_event("consume-and-reset-replay"),
-    )
-    if (
-        changed.status is not PasswordChangeStatus.CHANGED
-        or changed_state is None
-        or reset.status is not PasswordResetStatus.CONFLICT
-        or replay.status is PasswordResetStatus.RESET
-        or state_after != changed_state
-    ):
-        message = (
-            "RecoveryTokenStore.consume_and_reset epoch invariant: a token issued before an epoch bump must be rejected"
-        )
-        raise AssertionError(message)
-
-
-async def _assert_recovery_expiry(store: _ConformanceLocalAccountStore, account: LocalAccountState[object]) -> None:
-    delivery = _conformance_token_delivery(TokenPurpose.RECOVERY, marker=7)
-    epoch = await store.current_epoch(account.account_id)
-    state_before = await store.get_password_state(account.account_id)
-    if epoch is None or state_before is None:  # pragma: no cover - account exists with a password
-        message = "RecoveryTokenStore.consume_and_reset setup invariant: registered accounts require password state"
-        raise AssertionError(message)
-    issue, notification = delivery.bind(account.account_id, security_epoch=epoch)
-    await store.issue(issue, notification, event=_conformance_event("issue-expired-recovery"))
-    result = await store.consume_and_reset(
-        issue.token_id,
-        issue.digest,
-        "expired-recovery-password",
-        now=issue.expires_at,
-        event=_conformance_event("consume-expired-recovery"),
-    )
-    if (
-        result.status is not PasswordResetStatus.EXPIRED
-        or await store.get_password_state(account.account_id) != state_before
-    ):
-        message = "RecoveryTokenStore.consume_and_reset expiry invariant: expired tokens must not change password state"
-        raise AssertionError(message)
-
-
-async def _assert_recovery_attempt_exhaustion(
-    store: _ConformanceLocalAccountStore, account: LocalAccountState[object]
+async def _assert_account_verify_and_bump(
+    store: AccountStore[Any], account: LocalAccountState[Any], *, now: datetime
 ) -> None:
-    delivery = _conformance_token_delivery(TokenPurpose.RECOVERY, marker=8, maximum_attempts=2)
-    epoch = await store.current_epoch(account.account_id)
-    state_before = await store.get_password_state(account.account_id)
-    if epoch is None or state_before is None:  # pragma: no cover - account exists with a password
-        message = "RecoveryTokenStore.consume_and_reset setup invariant: registered accounts require password state"
-        raise AssertionError(message)
-    issue, notification = delivery.bind(account.account_id, security_epoch=epoch)
-    await store.issue(issue, notification, event=_conformance_event("issue-burned-recovery"))
-    invalid_digest = _different_digest(issue.digest)
-    invalid_results: list[PasswordResetOutcome] = []
-    for _attempt in range(issue.maximum_attempts):
-        invalid_results.append(  # noqa: PERF401 - failed attempts must be sequential against one token
-            await store.consume_and_reset(
-                issue.token_id,
-                invalid_digest,
-                "invalid-recovery-password",
-                now=_DEFAULT_NOW,
-                event=_conformance_event("burn-recovery-attempt"),
-            )
-        )
-    valid_after_burn = await store.consume_and_reset(
-        issue.token_id,
-        issue.digest,
-        "valid-after-burn-password",
-        now=_DEFAULT_NOW,
-        event=_conformance_event("recovery-after-burn"),
+    missing = await store.mark_verified("missing-account", now=now, event=_ev("verify-missing"))
+    _check(
+        missing.status is VerificationStatus.INVALID,
+        "AccountStore.mark_verified invariant: absent account must return INVALID",
     )
-    if (
-        any(result.status is not PasswordResetStatus.INVALID for result in invalid_results)
-        or valid_after_burn.status is not PasswordResetStatus.USED
-        or await store.get_password_state(account.account_id) != state_before
-    ):
-        message = (
-            "RecoveryTokenStore.consume_and_reset attempt invariant: maximum failures must burn the token and "
-            "reject its valid proof"
-        )
-        raise AssertionError(message)
+    verified = await store.mark_verified(account.account_id, now=now, event=_ev("verify-account"))
+    after = await store.get_by_id(account.account_id)
+    ok = (
+        verified.status is VerificationStatus.CONSUMED
+        and verified.account_id == account.account_id
+        and verified.security_epoch == account.security_epoch
+        and after is not None
+        and after.verified
+    )
+    _check(ok, "AccountStore.mark_verified invariant: account must transition to verified")
+    bump_missing = await store.bump_epoch("missing-account", expected_epoch=1, event=_ev("bump-missing"))
+    _check(
+        bump_missing.status is PasswordChangeStatus.NOT_FOUND,
+        "AccountStore.bump_epoch invariant: absent account must return NOT_FOUND",
+    )
+    stale = await store.bump_epoch(
+        account.account_id, expected_epoch=account.security_epoch + 1, event=_ev("bump-stale")
+    )
+    _check(
+        stale.status is PasswordChangeStatus.CONFLICT,
+        "AccountStore.bump_epoch invariant: mismatched epoch must return CONFLICT",
+    )
+
+    async def bump_contender() -> PasswordChangeOutcome:
+        return await store.bump_epoch(account.account_id, expected_epoch=account.security_epoch, event=_ev("bump-race"))
+
+    outcomes = await _run_concurrent((bump_contender, bump_contender))
+    statuses = sorted(outcome.status.value for outcome in outcomes)
+    expected = [PasswordChangeStatus.CHANGED.value, PasswordChangeStatus.CONFLICT.value]
+    _check(
+        statuses == expected, "AccountStore.bump_epoch atomicity invariant: exactly one contender must advance epoch"
+    )
+    epoch_ok = await store.current_epoch(account.account_id) == account.security_epoch + 1
+    _check(epoch_ok, "AccountStore.bump_epoch state invariant: epoch must advance by exactly one")
 
 
-async def _assert_final_login_method(store: _ConformanceLocalAccountStore, account: LocalAccountState[object]) -> None:
-    other_account = await _conformance_register_account(store, "login-method-owner@example.com")
-    method = LoginMethod("conformance-password", "password", _DEFAULT_NOW)
-    await store.register_login_method(account.account_id, method, event=_conformance_event("register-login-method"))
-    cross_account = await store.revoke_login_method(
-        other_account.account_id,
-        method.method_id,
-        require_remaining=True,
-        event=_conformance_event("cross-account-login-method-revoke"),
-    )
-    final_method = await store.revoke_login_method(
-        account.account_id,
-        method.method_id,
-        require_remaining=True,
-        event=_conformance_event("revoke-final-login-method"),
-    )
-    absent = await store.revoke_login_method(
-        account.account_id,
-        "missing-login-method",
-        require_remaining=True,
-        event=_conformance_event("revoke-missing-login-method"),
-    )
-    if (
-        cross_account.status is not RevokeLoginMethodStatus.NOT_FOUND
-        or final_method.status is not RevokeLoginMethodStatus.FINAL_METHOD
-        or absent.status is not RevokeLoginMethodStatus.NOT_FOUND
-    ):
-        message = (
-            "LoginMethodStore.revoke_login_method final-method invariant: enforce ownership, preserve the final "
-            "method, and report absent methods"
-        )
-        raise AssertionError(message)
-
-
-async def assert_session_registry_conformance(  # noqa: C901, PLR0915 - one public scenario intentionally names each invariant
-    factory: Callable[[], SessionRegistry],
+async def assert_credential_store_conformance(
+    factory: Callable[[], CredentialStore],
     *,
     now: datetime = _DEFAULT_NOW,
-    identifiers: "Callable[[str, int], str] | None" = None,
+    account_id: str = "conformance-account",
+    other_account_id: str = "conformance-other",
 ) -> None:
-    """Assert session-registry state, atomic replacement, and ownership behavior.
+    """Assert unified credential indexing, CAS concurrency, replacement, and final-method invariants."""
+    store, isolated = _isolated_pair(factory, "CredentialStore")
+    await _assert_credential_create_and_replace(store, isolated, account_id=account_id, now=now)
+    await _assert_credential_lookup_and_cas(store, account_id=account_id, other_account_id=other_account_id, now=now)
+    await _assert_credential_final_method_removal(store, account_id=account_id)
 
-    Args:
-        factory: Isolated zero-argument session-registry factory initialized so
-            ``get()`` evaluates expiry against ``now``.
-        now: Time used for every created record and expiry assertion.
 
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
+class _CredBuilder:
+    __slots__ = ("_account_id", "_now")
 
-    Returns:
-        None when every session-registry invariant holds.
+    def __init__(self, account_id: str, now: datetime) -> None:
+        self._account_id = account_id
+        self._now = now
 
-    Raises:
-        AssertionError: If session creation, expiry, replacement, or revocation
-            violates its public contract.
-    """
-    store = factory()
-    isolated = factory()
-    if store is isolated:
-        message = "SessionRegistry factory invariant: each call must return isolated state"
-        raise AssertionError(message)
+    def __call__(
+        self, kind: CredentialKind, credential_id: str, data: Mapping[str, object], *, lookup_key: str | None = None
+    ) -> CredentialState:
+        return CredentialState(
+            credential_id=credential_id,
+            account_id=self._account_id,
+            kind=kind,
+            data=data,
+            created_at=self._now,
+            lookup_key=lookup_key,
+        )
+
+
+async def _assert_credential_create_and_replace(
+    store: CredentialStore, isolated: CredentialStore, *, account_id: str, now: datetime
+) -> None:
+    cred = _CredBuilder(account_id, now)
+    password = cred("password", "primary", {"hash": _DEFAULT_CREDENTIAL_HASH})
+    totp = cred("totp", "totp-1", {"secret": "sealed"})
+    recovery = cred("recovery_set", "default", {"digests": ("d1",)})
+    replacement = replace(recovery, data={"digests": ("d2",)})
+    _check(
+        await store.create(password, event=_ev("create-password")),
+        "CredentialStore.create invariant: fresh password must commit",
+    )
+    local = await isolated.get(account_id, "password", "primary") is None
+    _check(local, "CredentialStore factory isolation invariant: created credentials must be factory-local")
+    ok = await store.create(totp, additional=(recovery,), replace_additional=True, event=_ev("create-totp"))
+    _check(ok, "CredentialStore.create invariant: primary TOTP and additional recovery set must commit")
+    dup = await store.create(
+        totp, replace_existing=False, additional=(replacement,), replace_additional=True, event=_ev("duplicate-totp")
+    )
+    _check(not dup, "CredentialStore.create invariant: duplicate primary must fail even with replace_additional=True")
+    same = await store.get(account_id, "recovery_set", "default") == recovery
+    _check(same, "CredentialStore.create atomicity invariant: rejected primary must not replace additional records")
+    replaced = await store.create(
+        totp, replace_existing=True, additional=(replacement,), replace_additional=True, event=_ev("replace-totp")
+    )
+    _check(replaced, "CredentialStore.create invariant: replace_existing=True must permit replacement")
+    updated = await store.get(account_id, "recovery_set", "default") == replacement
+    _check(updated, "CredentialStore.create invariant: replace_additional=True must replace additional records")
+    rm_totp = await store.remove(account_id, "totp", "totp-1", event=_ev("remove-totp"))
+    _check(
+        rm_totp.status is RevokeLoginMethodStatus.REVOKED,
+        "CredentialStore.remove invariant: non-viable TOTP must be removable when password exists",
+    )
+    rm_pwd = await store.remove(account_id, "password", "primary", event=_ev("remove-final-password"))
+    _check(
+        rm_pwd.status is RevokeLoginMethodStatus.FINAL_METHOD,
+        "CredentialStore.remove invariant: removing the sole viable password must return FINAL_METHOD",
+    )
+
+
+async def _assert_credential_lookup_and_cas(
+    store: CredentialStore, *, account_id: str, other_account_id: str, now: datetime
+) -> None:
+    cred = _CredBuilder(account_id, now)
+    passkey = cred("passkey", "pk-1", {"public_key": b"k"}, lookup_key="pk-lookup-1")
+    oauth = cred("oauth", "oauth-1", {"provider": "oidc"}, lookup_key=f"{_OIDC_ISSUER}|sub-1")
+    _check(
+        await store.create(passkey, event=_ev("create-passkey")),
+        "CredentialStore.create invariant: fresh passkey must commit",
+    )
+    _check(
+        await store.create(oauth, event=_ev("create-oauth")),
+        "CredentialStore.create invariant: fresh OAuth credential must commit",
+    )
+    lookups = (
+        await store.get_by_id("oauth", "oauth-1") == oauth
+        and await store.get_by_id("passkey", "pk-1") == passkey
+        and await store.get_by_id("oauth", "missing") is None
+        and await store.get_by_lookup("passkey", "pk-lookup-1") == passkey
+    )
+    _check(lookups, "CredentialStore lookup invariant: get_by_id and get_by_lookup must resolve stored records")
+    dup = await store.create(
+        replace(passkey, credential_id="pk-2", account_id=other_account_id), event=_ev("duplicate-lookup")
+    )
+    _check(not dup, "CredentialStore lookup uniqueness invariant: duplicate lookup_key across accounts must fail")
+    contenders = tuple(
+        lambda label=label: store.compare_and_update(
+            account_id,
+            "passkey",
+            "pk-1",
+            expected_version=0,
+            updated=replace(passkey, version=1, display_name=label),
+            event=_ev(f"cas-{label.lower()}"),
+        )
+        for label in ("First", "Second")
+    )
+    ok = await _single_winner(contenders) == 1
+    _check(ok, "CredentialStore.compare_and_update atomicity invariant: exactly one contender must win")
+
+
+async def _assert_credential_final_method_removal(store: CredentialStore, *, account_id: str) -> None:
+    rm_oauth = await store.remove(account_id, "oauth", "oauth-1", event=_ev("remove-oauth"))
+    _check(
+        rm_oauth.status is RevokeLoginMethodStatus.REVOKED,
+        "CredentialStore.remove invariant: removing OAuth with passkey and password remaining must succeed",
+    )
+
+    async def remove_contender(kind: CredentialKind, credential_id: str) -> RevokeLoginMethodStatus:
+        return (await store.remove(account_id, kind, credential_id, event=_ev(f"remove-{kind}"))).status
+
+    outcomes = await _run_concurrent((
+        lambda: remove_contender("password", "primary"),
+        lambda: remove_contender("passkey", "pk-1"),
+    ))
+    expected = [RevokeLoginMethodStatus.FINAL_METHOD.value, RevokeLoginMethodStatus.REVOKED.value]
+    _check(
+        sorted(s.value for s in outcomes) == expected,
+        "CredentialStore.remove final-method concurrency invariant: exactly one viable method must survive",
+    )
+    remaining = [item for item in await store.list_for_account(account_id) if item.kind in VIABLE_LOGIN_KINDS]
+    _check(
+        len(remaining) == 1, "CredentialStore.remove final-method state invariant: one viable credential must remain"
+    )
+    missing = await store.remove(account_id, "passkey", "missing", event=_ev("remove-missing"))
+    _check(
+        missing.status is RevokeLoginMethodStatus.NOT_FOUND,
+        "CredentialStore.remove invariant: absent credential must return NOT_FOUND",
+    )
+    last = remaining[0]
+    rm_last = await store.remove(
+        account_id, last.kind, last.credential_id, require_remaining=False, event=_ev("remove-last")
+    )
+    _check(
+        rm_last.status is RevokeLoginMethodStatus.REVOKED,
+        "CredentialStore.remove invariant: require_remaining=False must remove the last viable method",
+    )
+
+
+async def assert_session_store_conformance(
+    factory: Callable[[], SessionStore[Any]], *, now: datetime = _DEFAULT_NOW, identifiers: _IdentifierFn | None = None
+) -> None:
+    """Assert unified session storage, lifecycle, ownership, and OIDC revocation invariants."""
+    store, isolated = _isolated_pair(factory, "SessionStore")
     ids = _ConformanceAccountIds.resolve(identifiers)
     command = _conformance_session_command(marker=1, account_id=ids.session_owner, now=now)
-    created = await store.create(command, event=_conformance_event("create-session"))
-    expected = _conformance_session_record(command)
-    if created != expected or await store.get(command.session_id) != expected:
-        message = "SessionRegistry.create/get state invariant: created records must be exact"
-        raise AssertionError(message)
-    if await isolated.get(command.session_id) is not None:
-        message = "SessionRegistry factory isolation invariant: created sessions must be factory-local"
-        raise AssertionError(message)
+    created, expected = await store.create(command, event=_ev("create-session")), _conformance_session_record(command)
+    ok = created == expected and await store.get(command.session_id) == expected
+    _check(ok, "SessionStore.create/get state invariant: created records must be exact")
+    local = await isolated.get(command.session_id) is None
+    _check(local, "SessionStore factory isolation invariant: created sessions must be factory-local")
     expired = _conformance_session_command(
         marker=2, account_id=command.account_id, now=now, created_at=now - timedelta(minutes=2), expires_at=now
     )
-    await store.create(expired, event=_conformance_event("create-expired-session"))
-    if await store.get(expired.session_id) is not None:
-        message = "SessionRegistry.get expiry invariant: expired sessions must not be returned"
-        raise AssertionError(message)
-
-    replacements = tuple(
-        _conformance_session_command(marker=marker, account_id=command.account_id, now=now) for marker in (3, 4)
+    await store.create(expired, event=_ev("create-expired-session"))
+    _check(
+        await store.get(expired.session_id) is None,
+        "SessionStore.get expiry invariant: expired sessions must not be returned",
+    )
+    listed = await store.list_for_account(command.account_id) == (expected,)
+    _check(listed, "SessionStore.list_for_account invariant: only active owner sessions must be listed")
+    touched_at = now + timedelta(seconds=15)
+    touched = await store.touch(command.session_id, now=touched_at)
+    _check(
+        touched is not None and touched.last_seen_at == touched_at,
+        "SessionStore.touch invariant: active session last_seen_at must advance",
+    )
+    no_touch = (
+        await store.touch("missing-session", now=touched_at) is None
+        and await store.touch(expired.session_id, now=touched_at) is None
+    )
+    _check(no_touch, "SessionStore.touch invariant: missing and expired sessions must return None")
+    current = await _assert_session_rebind_atomicity(store, command, now=now)
+    await _assert_session_revocation(store, current, other_account_id=ids.session_other, now=now)
+    await _assert_session_external_oidc_revocation(
+        factory(), owner_id=ids.session_owner, other_id=ids.session_other, now=now
     )
 
-    results: list[tuple[CreateSessionCommand, UserAuthSession | None]] = []
 
-    def contender(replacement: CreateSessionCommand) -> Callable[[], Awaitable[bool]]:
-        async def attempt() -> bool:
-            result = await store.rebind(command.session_id, replacement, event=_conformance_event("rebind-session"))
-            results.append((replacement, result))
-            return result is not None
+async def _assert_session_rebind_atomicity(
+    store: SessionStore[Any], command: CreateSessionCommand, *, now: datetime
+) -> UserAuthSession:
+    replacements = tuple(_conformance_session_command(marker=m, account_id=command.account_id, now=now) for m in (3, 4))
 
-        return attempt
+    def contender(
+        replacement: CreateSessionCommand,
+    ) -> Callable[[], Awaitable[tuple[CreateSessionCommand, UserAuthSession | None]]]:
+        return lambda: _rebind_pair(store, command.session_id, replacement)
 
-    winners = await _single_winner(tuple(contender(replacement) for replacement in replacements))
-    if winners != 1:
-        message = "SessionRegistry.rebind atomicity invariant: two contenders must produce one replacement"
-        raise AssertionError(message)
-    winner = next((candidate, result) for candidate, result in results if result is not None)
-    winner_command, winner_record = winner
-    if winner_record != _conformance_session_record(winner_command):
-        message = "SessionRegistry.rebind state invariant: the winning replacement record must be exact"
-        raise AssertionError(message)
-    successor_records = [await store.get(replacement.session_id) for replacement in replacements]
-    if await store.get(command.session_id) is not None or sum(record is not None for record in successor_records) != 1:
-        message = (
-            "SessionRegistry.rebind partial-write invariant: exactly one replacement must remain and the prior session "
-            "must be gone"
-        )
-        raise AssertionError(message)
-
-    other = _conformance_session_command(marker=5, account_id=ids.session_other, now=now)
-    await store.create(other, event=_conformance_event("create-other-session"))
-    if await store.revoke_session_for_account(
-        command.account_id, other.session_id, event=_conformance_event("cross-account-session-revoke")
-    ) or await store.get(other.session_id) != _conformance_session_record(other):
-        message = (
-            "SessionRegistry.revoke_session_for_account ownership invariant: another account's session must remain"
-        )
-        raise AssertionError(message)
-    current = next(record for record in successor_records if record is not None)
-    extra = _conformance_session_command(marker=6, account_id=command.account_id, now=now)
-    await store.create(extra, event=_conformance_event("create-extra-session"))
-    await store.revoke_other_sessions(
-        command.account_id, current.session_id, event=_conformance_event("revoke-other-sessions")
+    results = await _run_concurrent(tuple(contender(rep) for rep in replacements))
+    winners = [(cmd, rec) for cmd, rec in results if rec is not None]
+    _check(len(winners) == 1, "SessionStore.rebind atomicity invariant: two contenders must produce one replacement")
+    winner_command, winner_record = winners[0]
+    exact = winner_record == _conformance_session_record(winner_command)
+    _check(exact, "SessionStore.rebind state invariant: the winning replacement record must be exact")
+    successors = [await store.get(rep.session_id) for rep in replacements]
+    clean = await store.get(command.session_id) is None and sum(rec is not None for rec in successors) == 1
+    _check(
+        clean,
+        "SessionStore.rebind partial-write invariant: "
+        "exactly one replacement must remain and the prior session must be gone",
     )
-    if (
-        await store.get(current.session_id) != current
-        or await store.get(extra.session_id) is not None
-        or await store.get(other.session_id) != _conformance_session_record(other)
-    ):
-        message = "SessionRegistry.revoke_other_sessions keep-current invariant: retain only the named owner session"
-        raise AssertionError(message)
+    return next(rec for rec in successors if rec is not None)
 
 
-class _ConformanceRefreshFamilyStore(RefreshTokenFamilyStore, RegistrationStore[object], Protocol):
-    """Refresh-family port plus the account registration setup required by its epoch contract."""
-
-    async def get_password_state(self, account_id: str) -> PasswordCredentialState | None:
-        """Return the password state used to force an epoch change after preparation."""
-        ...  # pragma: no cover
-
-    async def replace_password_and_bump_epoch(
-        self, account_id: str, password_hash: str, *, expected_epoch: int, event: SecurityEvent
-    ) -> PasswordChangeOutcome:
-        """Advance an account epoch so rotation must revalidate prepared context."""
-        ...  # pragma: no cover
+async def _rebind_pair(
+    store: SessionStore[Any], prior_session_id: str, replacement: CreateSessionCommand
+) -> tuple[CreateSessionCommand, UserAuthSession | None]:
+    return (replacement, await store.rebind(prior_session_id, replacement, event=_ev("rebind-session")))
 
 
-async def assert_refresh_family_store_conformance(factory: Callable[[], _ConformanceRefreshFamilyStore]) -> None:
-    """Assert strict refresh-family creation, rotation, replay, and ownership behavior.
-
-    A valid command requires ``token_expires_at <= family_expires_at``, so an
-    independently expired family with a live token is unrepresentable through
-    the public command contract; the shared-deadline scenario exercises that
-    state boundary while keeping divergent internal store state outside the
-    protocol contract.
-
-    Args:
-        factory: Isolated zero-argument combined local-account and refresh-family
-            store factory frozen at the conformance clock.
-
-    Returns:
-        None when every refresh-family invariant holds.
-
-    Raises:
-        AssertionError: If a refresh-family transition is not exact, atomic, or
-            account-owned.
-    """
-    store = factory()
-    isolated = factory()
-    if store is isolated:
-        message = "RefreshTokenFamilyStore factory invariant: each call must return isolated state"
-        raise AssertionError(message)
-    account = await _conformance_register_account(store, "refresh-owner@example.com")
-    command = _conformance_refresh_family_command(account, marker=1)
-    if not await store.create_family(command, event=_conformance_event("create-refresh-family")):
-        message = "RefreshTokenFamilyStore.create_family state invariant: a current account epoch must create a family"
-        raise AssertionError(message)
-    context = await store.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-refresh"),
-    )
-    expected_context = _conformance_refresh_context(command)
-    if context != expected_context:
-        message = "RefreshTokenFamilyStore.prepare_rotation state invariant: active family context must be exact"
-        raise AssertionError(message)
-    token_collision = replace(command, family_id=_conformance_identifier("rf_", 12))
-    family_collision = replace(command, token_id=_conformance_identifier("rt_", 12), token_digest=bytes((12,)) * 32)
-    if await store.create_family(
-        token_collision, event=_conformance_event("create-refresh-token-collision")
-    ) or await store.create_family(family_collision, event=_conformance_event("create-refresh-family-collision")):
-        message = (
-            "RefreshTokenFamilyStore.create_family collision invariant: "
-            "duplicate token and family identifiers must each fail"
-        )
-        raise AssertionError(message)
-    isolated_result = await isolated.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-isolated-refresh"),
-    )
-    if (
-        not isinstance(isolated_result, RefreshPreflightOutcome)
-        or isolated_result.status is not RefreshRotationStatus.INVALID
-    ):
-        message = "RefreshTokenFamilyStore factory isolation invariant: created families must be factory-local"
-        raise AssertionError(message)
-
-    expired = _conformance_refresh_family_command(account, marker=2, expires_at=_DEFAULT_NOW)
-    if not await store.create_family(expired, event=_conformance_event("create-expired-refresh")):
-        message = (
-            "RefreshTokenFamilyStore.create_family expiry setup invariant: expired families must still be recorded"
-        )
-        raise AssertionError(message)
-    expired_result = await store.prepare_rotation(
-        RefreshTokenProof(expired.token_id, expired.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-expired-refresh"),
-    )
-    if (
-        not isinstance(expired_result, RefreshPreflightOutcome)
-        or expired_result.status is not RefreshRotationStatus.EXPIRED
-    ):
-        message = "RefreshTokenFamilyStore.prepare_rotation expiry invariant: expired tokens must be rejected"
-        raise AssertionError(message)
-
-    shared_expiry = _conformance_refresh_family_command(
-        account, marker=15, token_expires_at=_DEFAULT_NOW, family_expires_at=_DEFAULT_NOW
-    )
-    if not await store.create_family(shared_expiry, event=_conformance_event("create-shared-expiry-refresh")):
-        message = (
-            "RefreshTokenFamilyStore.prepare_rotation expiry setup invariant: a shared-expiry family must be created"
-        )
-        raise AssertionError(message)
-    shared_result = await store.prepare_rotation(
-        RefreshTokenProof(shared_expiry.token_id, shared_expiry.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-shared-expiry-refresh"),
-    )
-    if (
-        not isinstance(shared_result, RefreshPreflightOutcome)
-        or shared_result.status is not RefreshRotationStatus.EXPIRED
-    ):
-        message = (
-            "RefreshTokenFamilyStore.prepare_rotation shared-expiry invariant: "
-            "the token/family deadline must bound rotation"
-        )
-        raise AssertionError(message)
-
-    await _assert_refresh_rotation_atomicity(store, account)
-    await _assert_refresh_rotation_commit(store, account)
-    await _assert_refresh_replay_and_idempotency(store, account)
-    await _assert_refresh_ownership(store, account)
-    await _assert_refresh_late_rotation_rejection(store, account)
-
-
-async def _assert_refresh_rotation_atomicity(
-    store: _ConformanceRefreshFamilyStore, account: LocalAccountState[object]
+async def _assert_session_revocation(
+    store: SessionStore[Any], current: UserAuthSession, *, other_account_id: str, now: datetime
 ) -> None:
-    command = _conformance_refresh_family_command(account, marker=3)
-    if not await store.create_family(command, event=_conformance_event("create-atomic-refresh")):
-        message = "RefreshTokenFamilyStore.rotate atomicity setup invariant: a fresh family must be created"
-        raise AssertionError(message)
-    context = _conformance_refresh_context(command)
-    commands = tuple(_conformance_rotate_command(context, command, marker) for marker in (4, 5))
-    results: list[tuple[RotateRefreshCommand, RefreshRotationOutcome]] = []
-
-    async def rotate(candidate: RotateRefreshCommand) -> bool:
-        result = await store.rotate(candidate, now=_DEFAULT_NOW, event=_conformance_event("rotate-refresh"))
-        results.append((candidate, result))
-        return result.status is RefreshRotationStatus.ROTATED
-
-    def contender(candidate: RotateRefreshCommand) -> Callable[[], Awaitable[bool]]:
-        async def attempt() -> bool:
-            return await rotate(candidate)
-
-        return attempt
-
-    winners = await _single_winner(tuple(contender(candidate) for candidate in commands))
-    if winners != 1:
-        message = "RefreshTokenFamilyStore.rotate atomicity invariant: two contenders must produce one rotation"
-        raise AssertionError(message)
-    winner, winner_result = next(
-        (candidate, result) for candidate, result in results if result.status is RefreshRotationStatus.ROTATED
+    other = _conformance_session_command(marker=5, account_id=other_account_id, now=now)
+    other_record = _conformance_session_record(other)
+    await store.create(other, event=_ev("create-other-session"))
+    denied = not await store.revoke_session_for_account(
+        current.account_id, other.session_id, event=_ev("cross-account-session-revoke")
     )
-    loser, loser_result = next((candidate, result) for candidate, result in results if candidate is not winner)
-    winner_context = await store.prepare_rotation(
-        RefreshTokenProof(winner.successor_id, winner.successor_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-atomic-winner"),
+    _check(
+        denied and await store.get(other.session_id) == other_record,
+        "SessionStore.revoke_session_for_account ownership invariant: another account's session must remain",
     )
-    loser_context = await store.prepare_rotation(
-        RefreshTokenProof(loser.successor_id, loser.successor_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-atomic-loser"),
+    extra = _conformance_session_command(marker=6, account_id=current.account_id, now=now)
+    await store.create(extra, event=_ev("create-extra-session"))
+    revoked_others = await store.revoke_other_sessions(
+        current.account_id, current.session_id, event=_ev("revoke-other-sessions")
     )
-    if (
-        winner_result.sealed_receipt != winner.sealed_receipt
-        or loser_result.status is RefreshRotationStatus.ROTATED
-        or loser_result.sealed_receipt is not None
-        or winner_context != _conformance_successor_context(winner)
-        or not isinstance(loser_context, RefreshPreflightOutcome)
-        or loser_context.status is not RefreshRotationStatus.INVALID
-    ):
-        message = (
-            "RefreshTokenFamilyStore.rotate durable-state invariant: one exact successor and receipt must persist, "
-            "with no loser successor"
-        )
-        raise AssertionError(message)
-    replay = await store.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-atomic-replay"),
+    kept = (
+        revoked_others == 1
+        and await store.get(current.session_id) == current
+        and await store.get(extra.session_id) is None
+        and await store.get(other.session_id) == other_record
     )
-    revoked_successor = await store.prepare_rotation(
-        RefreshTokenProof(winner.successor_id, winner.successor_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-atomic-revoked-successor"),
+    _check(kept, "SessionStore.revoke_other_sessions keep-current invariant: retain only the named owner session")
+    single = _conformance_session_command(marker=7, account_id=current.account_id, now=now)
+    await store.create(single, event=_ev("create-single-session"))
+    revoked_one = await store.revoke_session_for_account(
+        current.account_id, single.session_id, event=_ev("revoke-own-session")
     )
-    if (
-        not isinstance(replay, RefreshPreflightOutcome)
-        or replay.status is not RefreshRotationStatus.REPLAY_DETECTED
-        or not replay.family_revoked
-        or not isinstance(revoked_successor, RefreshPreflightOutcome)
-        or revoked_successor.status is not RefreshRotationStatus.REVOKED
-        or not revoked_successor.family_revoked
-    ):
-        message = (
-            "RefreshTokenFamilyStore.prepare_rotation replay invariant: "
-            "unkeyed consumed-token reuse must revoke the family"
-        )
-        raise AssertionError(message)
+    _check(revoked_one, "SessionStore.revoke_session_for_account invariant: owner must revoke own session")
+    remaining = _conformance_session_command(marker=8, account_id=current.account_id, now=now)
+    await store.create(remaining, event=_ev("create-remaining-session"))
+    revoked_all = await store.revoke_sessions_for_account(current.account_id, event=_ev("revoke-all-owner-sessions"))
+    expected_revoked = 2
+    cleared = (
+        revoked_all == expected_revoked
+        and await store.list_for_account(current.account_id) == ()
+        and await store.get(other.session_id) == other_record
+    )
+    _check(
+        cleared, "SessionStore.revoke_sessions_for_account invariant: revoke all owner sessions without touching others"
+    )
 
 
-async def _assert_refresh_rotation_commit(
-    store: _ConformanceRefreshFamilyStore, account: LocalAccountState[object]
+async def _assert_session_external_oidc_revocation(
+    store: SessionStore[Any], *, owner_id: str, other_id: str, now: datetime
 ) -> None:
-    command = _conformance_refresh_family_command(account, marker=6)
-    if not await store.create_family(command, event=_conformance_event("create-commit-refresh")):
-        message = "RefreshTokenFamilyStore.rotate partial-write setup invariant: a fresh family must be created"
-        raise AssertionError(message)
-    context = _conformance_refresh_context(command)
-    rotation = _conformance_rotate_command(context, command, marker=7)
-    result = await store.rotate(rotation, now=_DEFAULT_NOW, event=_conformance_event("rotate-commit-refresh"))
-    replay = await store.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        rotation.idempotency_digest,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-commit-receipt"),
-    )
-    successor = await store.prepare_rotation(
-        RefreshTokenProof(rotation.successor_id, rotation.successor_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-commit-successor"),
-    )
-    if (
-        result.status is not RefreshRotationStatus.ROTATED
-        or result.sealed_receipt != rotation.sealed_receipt
-        or not isinstance(replay, RefreshReceiptReplay)
-        or replay.sealed_receipt != rotation.sealed_receipt
-        or replay.context != context
-        or successor != _conformance_successor_context(rotation)
-    ):
-        message = (
-            "RefreshTokenFamilyStore.rotate partial-write invariant: "
-            "consume, successor, and receipt must commit together"
+    def oidc(marker: int, account_id: str, sub: str, sid: str) -> CreateSessionCommand:
+        return replace(
+            _conformance_session_command(marker=marker, account_id=account_id, now=now),
+            external_provider="oidc",
+            external_issuer=_OIDC_ISSUER,
+            external_subject=sub,
+            external_sid=sid,
         )
-        raise AssertionError(message)
+
+    first, second = oidc(11, owner_id, "sub-1", "sid-1"), oidc(12, other_id, "sub-2", "sid-2")
+    local = _conformance_session_command(marker=13, account_id=owner_id, now=now)
+    for marker, cmd in ((1, first), (2, second), (3, local)):
+        await store.create(cmd, event=_ev(f"create-oidc-{marker}"))
+    revoked_one = await store.revoke_by_external_sid(
+        provider="oidc", issuer=_OIDC_ISSUER, external_sid="sid-1", event=_ev("revoke-sid-1")
+    )
+    ok = (
+        revoked_one == 1
+        and await store.get(first.session_id) is None
+        and await store.get(second.session_id) is not None
+        and await store.get(local.session_id) is not None
+    )
+    _check(ok, "SessionStore.revoke_by_external_sid invariant: revoke only matching external_sid sessions")
+    repeat = await store.revoke_by_external_sid(
+        provider="oidc", issuer=_OIDC_ISSUER, external_sid="sid-1", event=_ev("revoke-sid-1-again")
+    )
+    _check(repeat == 0, "SessionStore.revoke_by_external_sid invariant: repeating revocation must return 0")
+    revoked_two = await store.revoke_by_external_sid(
+        provider="oidc", issuer=_OIDC_ISSUER, subject="sub-2", event=_ev("revoke-sub-2")
+    )
+    ok = (
+        revoked_two == 1
+        and await store.get(second.session_id) is None
+        and await store.get(local.session_id) is not None
+    )
+    _check(ok, "SessionStore.revoke_by_external_sid invariant: revoke matching subject without touching others")
 
 
-async def _assert_refresh_late_rotation_rejection(
-    store: _ConformanceRefreshFamilyStore, account: LocalAccountState[object]
+async def assert_refresh_store_conformance(
+    factory: Callable[[], RefreshStore],
+    *,
+    account_id: str = "conformance-account",
+    other_account_id: str = "conformance-other",
+    security_epoch: int = 1,
+    now: datetime = _DEFAULT_NOW,
 ) -> None:
-    expiry_command = _conformance_refresh_family_command(account, marker=10)
-    if not await store.create_family(expiry_command, event=_conformance_event("create-late-expiry-refresh")):
-        message = "RefreshTokenFamilyStore.rotate late-expiry setup invariant: a fresh family must be created"
-        raise AssertionError(message)
-    expiry_context = await store.prepare_rotation(
-        RefreshTokenProof(expiry_command.token_id, expiry_command.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-late-expiry-refresh"),
+    """Assert unified refresh-family creation, atomic rotation, replay, and ownership invariants."""
+    store, isolated = _isolated_pair(factory, "RefreshStore")
+    evidence = AuthenticationEvidence(
+        mechanism="local",
+        slot="session",
+        authenticated_at=now,
+        expires_at=now + timedelta(minutes=5),
+        methods=frozenset({"password"}),
+        traits=frozenset({"session"}),
+        amr=("pwd",),
     )
-    if not isinstance(expiry_context, RefreshFamilyContext) or expiry_context != _conformance_refresh_context(
-        expiry_command
-    ):
-        message = "RefreshTokenFamilyStore.rotate late-expiry setup invariant: an active context must be prepared"
-        raise AssertionError(message)
-    expired_rotation = _conformance_rotate_command(expiry_context, expiry_command, marker=16)
-    expired_result = await store.rotate(
-        expired_rotation, now=expiry_command.token_expires_at, event=_conformance_event("rotate-late-expiry-refresh")
+    create = CreateRefreshFamilyCommand(
+        token_id=_conformance_identifier("rt_", 21),
+        token_digest=bytes((21,)) * 32,
+        account_id=account_id,
+        family_id=_conformance_identifier("rf_", 21),
+        security_epoch=security_epoch,
+        created_at=now,
+        token_expires_at=now + timedelta(minutes=5),
+        family_expires_at=now + timedelta(minutes=10),
+        scopes=frozenset({"conformance"}),
+        evidence=evidence,
     )
-    expired_successor = await store.prepare_rotation(
-        RefreshTokenProof(expired_rotation.successor_id, expired_rotation.successor_digest),
-        None,
-        now=expiry_command.token_expires_at,
-        event=_conformance_event("prepare-late-expiry-successor"),
-    )
-    if (
-        expired_result.status is RefreshRotationStatus.ROTATED
-        or expired_result.sealed_receipt is not None
-        or not isinstance(expired_successor, RefreshPreflightOutcome)
-        or expired_successor.status is not RefreshRotationStatus.INVALID
-    ):
-        message = (
-            "RefreshTokenFamilyStore.rotate late-expiry invariant: expired commit must leave no successor or receipt"
-        )
-        raise AssertionError(message)
-
-    epoch_command = _conformance_refresh_family_command(account, marker=13)
-    if not await store.create_family(epoch_command, event=_conformance_event("create-late-epoch-refresh")):
-        message = "RefreshTokenFamilyStore.rotate epoch setup invariant: a fresh family must be created"
-        raise AssertionError(message)
-    epoch_context = await store.prepare_rotation(
-        RefreshTokenProof(epoch_command.token_id, epoch_command.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-late-epoch-refresh"),
-    )
-    password_state = await store.get_password_state(account.account_id)
-    if (
-        not isinstance(epoch_context, RefreshFamilyContext)
-        or epoch_context != _conformance_refresh_context(epoch_command)
-        or password_state is None
-    ):
-        message = "RefreshTokenFamilyStore.rotate epoch setup invariant: prepared families require password state"
-        raise AssertionError(message)
-    changed = await store.replace_password_and_bump_epoch(
-        account.account_id,
-        "conformance-refresh-epoch-bump",
-        expected_epoch=epoch_context.security_epoch,
-        event=_conformance_event("bump-refresh-epoch"),
-    )
-    epoch_rotation = _conformance_rotate_command(epoch_context, epoch_command, marker=14)
-    epoch_result = await store.rotate(
-        epoch_rotation, now=_DEFAULT_NOW, event=_conformance_event("rotate-late-epoch-refresh")
-    )
-    epoch_successor = await store.prepare_rotation(
-        RefreshTokenProof(epoch_rotation.successor_id, epoch_rotation.successor_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-late-epoch-successor"),
-    )
-    if (
-        changed.status is not PasswordChangeStatus.CHANGED
-        or epoch_result.status is RefreshRotationStatus.ROTATED
-        or epoch_result.sealed_receipt is not None
-        or not isinstance(epoch_successor, RefreshPreflightOutcome)
-        or epoch_successor.status is not RefreshRotationStatus.INVALID
-    ):
-        message = (
-            "RefreshTokenFamilyStore.rotate epoch invariant: stale prepared context must leave no successor or receipt"
-        )
-        raise AssertionError(message)
+    prepared = await _assert_refresh_create_and_prepare(store, isolated, create, evidence=evidence, now=now)
+    await _assert_refresh_rotate_and_replay(store, create, prepared, now=now)
+    await _assert_refresh_ownership(store, create, account_id=account_id, other_account_id=other_account_id)
 
 
-async def _assert_refresh_replay_and_idempotency(
-    store: _ConformanceRefreshFamilyStore, account: LocalAccountState[object]
+async def _assert_refresh_create_and_prepare(
+    store: RefreshStore,
+    isolated: RefreshStore,
+    create: CreateRefreshFamilyCommand,
+    *,
+    evidence: AuthenticationEvidence,
+    now: datetime,
+) -> RefreshFamilyContext:
+    _check(
+        await store.create_family(create, event=_ev("create-refresh")),
+        "RefreshStore.create_family invariant: fresh family must commit",
+    )
+    _check(
+        not await store.create_family(create, event=_ev("duplicate-refresh")),
+        "RefreshStore.create_family uniqueness invariant: duplicate family must fail",
+    )
+    proof = RefreshTokenProof(create.token_id, create.token_digest)
+    prepared = await store.prepare_rotation(proof, None, now=now, event=_ev("prepare-refresh"))
+    if not isinstance(prepared, RefreshFamilyContext) or prepared.evidence != evidence:
+        _fail("RefreshStore.prepare_rotation invariant: active context must preserve scopes and evidence")
+    iso = await isolated.prepare_rotation(proof, None, now=now, event=_ev("prepare-isolated-refresh"))
+    _check(
+        iso.__class__ is RefreshPreflightOutcome,
+        "RefreshStore factory isolation invariant: created families must be factory-local",
+    )
+    return prepared
+
+
+async def _assert_refresh_rotate_and_replay(
+    store: RefreshStore, create: CreateRefreshFamilyCommand, prepared: RefreshFamilyContext, *, now: datetime
 ) -> None:
-    command = _conformance_refresh_family_command(account, marker=8)
-    if not await store.create_family(command, event=_conformance_event("create-replay-refresh")):
-        message = "RefreshTokenFamilyStore.prepare_rotation replay setup invariant: a fresh family must be created"
-        raise AssertionError(message)
-    context = _conformance_refresh_context(command)
-    rotation = _conformance_rotate_command(context, command, marker=9)
-    await store.rotate(rotation, now=_DEFAULT_NOW, event=_conformance_event("rotate-replay-refresh"))
+    rotations = tuple(_conformance_rotate_command(prepared, create, marker) for marker in (22, 23))
+
+    def contender(
+        candidate: RotateRefreshCommand,
+    ) -> Callable[[], Awaitable[tuple[RotateRefreshCommand, RefreshRotationOutcome]]]:
+        return lambda: _rotate_pair(store, candidate, now=now)
+
+    results = await _run_concurrent(tuple(contender(candidate) for candidate in rotations))
+    winners = [(cmd, out) for cmd, out in results if out.status is RefreshRotationStatus.ROTATED]
+    _check(
+        len(winners) == 1, "RefreshStore.rotate atomicity invariant: concurrent rotation must have exactly one winner"
+    )
+    winner_cmd, winner_outcome = winners[0]
+    proof = RefreshTokenProof(create.token_id, create.token_digest)
     receipt = await store.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        rotation.idempotency_digest,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-idempotent-refresh"),
+        proof, winner_cmd.idempotency_digest, now=now, event=_ev("prepare-idempotent")
     )
-    if not isinstance(receipt, RefreshReceiptReplay) or receipt.sealed_receipt != rotation.sealed_receipt:
-        message = (
-            "RefreshTokenFamilyStore.prepare_rotation idempotency invariant: matching retries must recover one receipt"
-        )
-        raise AssertionError(message)
-    replay = await store.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        bytes((10,)) * 32,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-replayed-refresh"),
-    )
+    ok = isinstance(receipt, RefreshReceiptReplay) and receipt.sealed_receipt == winner_outcome.sealed_receipt
+    _check(ok, "RefreshStore.prepare_rotation idempotency invariant: matching key must recover sealed receipt")
+    replay = await store.prepare_rotation(proof, None, now=now, event=_ev("prepare-replay"))
     successor = await store.prepare_rotation(
-        RefreshTokenProof(rotation.successor_id, rotation.successor_digest),
+        RefreshTokenProof(winner_cmd.successor_id, winner_cmd.successor_digest),
         None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-revoked-successor"),
+        now=now,
+        event=_ev("prepare-successor-after-replay"),
     )
-    if (
-        not isinstance(replay, RefreshPreflightOutcome)
-        or replay.status is not RefreshRotationStatus.REPLAY_DETECTED
-        or not replay.family_revoked
-        or not isinstance(successor, RefreshPreflightOutcome)
-        or successor.status is not RefreshRotationStatus.REVOKED
-        or not successor.family_revoked
-    ):
-        message = (
-            "RefreshTokenFamilyStore.prepare_rotation replay invariant: consumed-token reuse must revoke its family"
-        )
-        raise AssertionError(message)
-
-
-async def _assert_refresh_ownership(store: _ConformanceRefreshFamilyStore, account: LocalAccountState[object]) -> None:
-    command = _conformance_refresh_family_command(account, marker=11)
-    if not await store.create_family(command, event=_conformance_event("create-owned-refresh")):
-        message = (
-            "RefreshTokenFamilyStore.revoke_token_for_account ownership setup invariant: a fresh family must be created"
-        )
-        raise AssertionError(message)
-    other = await _conformance_register_account(store, "refresh-other@example.com")
-    if await store.revoke_token_for_account(
-        other.account_id,
-        command.token_id,
-        command.token_digest,
-        event=_conformance_event("cross-account-refresh-revoke"),
-    ):
-        message = (
-            "RefreshTokenFamilyStore.revoke_token_for_account ownership invariant: "
-            "another account must not revoke a family"
-        )
-        raise AssertionError(message)
-    result = await store.prepare_rotation(
-        RefreshTokenProof(command.token_id, command.token_digest),
-        None,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("prepare-owned-refresh"),
+    revoked = (
+        isinstance(replay, RefreshPreflightOutcome)
+        and replay.status is RefreshRotationStatus.REPLAY_DETECTED
+        and replay.family_revoked
+        and isinstance(successor, RefreshPreflightOutcome)
+        and successor.status is RefreshRotationStatus.REVOKED
+        and successor.family_revoked
     )
-    if not isinstance(result, RefreshFamilyContext):
-        message = (
-            "RefreshTokenFamilyStore.revoke_token_for_account ownership invariant: "
-            "rejected cross-account revocation must not mutate"
-        )
-        raise AssertionError(message)  # noqa: TRY004 - conformance failures are intentionally AssertionError
+    _check(revoked, "RefreshStore.prepare_rotation replay invariant: consumed reuse must revoke the family")
 
 
-async def assert_mfa_store_conformance(
-    factory: "Callable[[], MFAStore]", *, identifiers: "Callable[[str, int], str] | None" = None
+async def _rotate_pair(
+    store: RefreshStore, candidate: RotateRefreshCommand, *, now: datetime
+) -> tuple[RotateRefreshCommand, RefreshRotationOutcome]:
+    return (candidate, await store.rotate(candidate, now=now, event=_ev("rotate-race")))
+
+
+async def _assert_refresh_ownership(
+    store: RefreshStore, create: CreateRefreshFamilyCommand, *, account_id: str, other_account_id: str
 ) -> None:
-    """Assert atomic TOTP counter and recovery-code consumption.
-
-    Args:
-        factory: Isolated zero-argument MFA-store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every MFA-store invariant holds.
-
-    Raises:
-        AssertionError: If a counter update is non-atomic or a recovery code can be reused.
-    """
-    ids = _ConformanceAccountIds.resolve(identifiers)
-    store = factory()
-    enrollment = PendingTOTPEnrollment(
-        enrollment_id="conformance-enrollment",
-        method_id="conformance-totp",
-        account_id=ids.account,
-        protected_secret=ProtectedSecret(ciphertext=b"secret", key_version="v1"),
-        policy=TOTPPolicy(),
-        created_at=_DEFAULT_NOW,
-        expires_at=_DEFAULT_NOW + timedelta(minutes=5),
+    owned = replace(
+        create,
+        token_id=_conformance_identifier("rt_", 24),
+        token_digest=bytes((24,)) * 32,
+        family_id=_conformance_identifier("rf_", 24),
     )
-    await store.create_totp_enrollment(enrollment)
-    activated = await store.activate_totp(
-        enrollment.account_id,
-        enrollment.enrollment_id,
-        accepted_counter=1,
-        login_method=LoginMethod("conformance-totp", "totp", _DEFAULT_NOW),
-        event=_conformance_event("activate-totp"),
-        now=_DEFAULT_NOW,
+    await store.create_family(owned, event=_ev("create-owned"))
+    denied = not await store.revoke_token_for_account(
+        other_account_id, owned.token_id, owned.token_digest, event=_ev("revoke-cross-account")
     )
-    if activated is None:
-        raise AssertionError("MFAStore setup invariant: a fresh enrollment must activate")
-
-    async def advance() -> bool:
-        return await store.advance_totp_counter(activated.method_id, accepted_counter=2, now=_DEFAULT_NOW)
-
-    if await _single_winner((advance, advance)) != 1:
-        raise AssertionError("MFAStore.advance_totp_counter atomicity invariant: two contenders must have one winner")
-    if await store.advance_totp_counter(activated.method_id, accepted_counter=2, now=_DEFAULT_NOW):
-        raise AssertionError("MFAStore.advance_totp_counter monotonicity invariant: equal counters must be refused")
-    if await store.advance_totp_counter(activated.method_id, accepted_counter=1, now=_DEFAULT_NOW):
-        raise AssertionError("MFAStore.advance_totp_counter monotonicity invariant: lower counters must be refused")
-    digest = b"r" * 32
-    await store.replace_recovery_codes(
-        enrollment.account_id, (RecoveryCodeDigest(enrollment.account_id, "v1", digest),), now=_DEFAULT_NOW
+    _check(denied, "RefreshStore.revoke_token_for_account ownership invariant: non-owner must be rejected")
+    revoked = await store.revoke_token_for_account(
+        account_id, owned.token_id, owned.token_digest, event=_ev("revoke-owner")
     )
-
-    async def consume() -> bool:
-        return await store.consume_recovery_code(enrollment.account_id, digest, now=_DEFAULT_NOW)
-
-    if await _single_winner((consume, consume)) != 1:
-        raise AssertionError("MFAStore.consume_recovery_code atomicity invariant: two contenders must have one winner")
+    _check(revoked, "RefreshStore.revoke_token_for_account invariant: owner must revoke active family")
+    repeat = not await store.revoke_family(owned.family_id, event=_ev("revoke-already-revoked"))
+    _check(repeat, "RefreshStore.revoke_family invariant: already-revoked family must return False")
 
 
-async def assert_mfa_login_challenge_store_conformance(
-    factory: "Callable[[], MFALoginChallengeStore]", *, identifiers: "Callable[[str, int], str] | None" = None
+async def assert_invitation_store_conformance(
+    factory: Callable[[], InvitationStore],
+    *,
+    seed: Callable[[InvitationStore, bytes, datetime], Awaitable[None]],
+    now: datetime = _DEFAULT_NOW,
 ) -> None:
-    """Assert MFA-login challenges are bound, one-shot, and expiry-safe.
-
-    Args:
-        factory: Isolated zero-argument MFA login challenge-store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every MFA login challenge invariant holds.
-
-    Raises:
-        AssertionError: If a challenge can be replayed or survives a rejected binding or expiry.
-    """
-    store = factory()
-    ids = _ConformanceAccountIds.resolve(identifiers)
-    wrong_account = _conformance_mfa_login_challenge(b"m" * 32, account_id=ids.account)
-    await store.put(wrong_account)
-    if (
-        await store.consume(
-            wrong_account.challenge_digest,
-            account_id="other",
-            security_epoch=wrong_account.security_epoch,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("MFALoginChallengeStore binding invariant: wrong account must not consume successfully")
-    if (
-        await store.consume(
-            wrong_account.challenge_digest,
-            account_id=wrong_account.account_id,
-            security_epoch=wrong_account.security_epoch,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("MFALoginChallengeStore account-binding burn invariant: a rejected binding must burn")
-    wrong_epoch = _conformance_mfa_login_challenge(b"n" * 32, account_id=ids.account)
-    await store.put(wrong_epoch)
-    if (
-        await store.consume(
-            wrong_epoch.challenge_digest,
-            account_id=wrong_epoch.account_id,
-            security_epoch=wrong_epoch.security_epoch + 1,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("MFALoginChallengeStore epoch invariant: wrong epoch must not consume successfully")
-    if (
-        await store.consume(
-            wrong_epoch.challenge_digest,
-            account_id=wrong_epoch.account_id,
-            security_epoch=wrong_epoch.security_epoch,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("MFALoginChallengeStore epoch-binding burn invariant: a rejected binding must burn")
-    winner = _conformance_mfa_login_challenge(b"w" * 32, account_id=ids.account)
-    await store.put(winner)
-
-    async def consume() -> "MFALoginChallenge | None":
-        return await store.consume(
-            winner.challenge_digest,
-            account_id=winner.account_id,
-            security_epoch=winner.security_epoch,
-            now=_DEFAULT_NOW,
-        )
-
-    if await _single_winner((lambda: _presence(consume()), lambda: _presence(consume()))) != 1:
-        raise AssertionError("MFALoginChallengeStore atomicity invariant: two contenders must have one winner")
-    expired = _conformance_mfa_login_challenge(
-        b"x" * 32, expires_at=_DEFAULT_NOW + timedelta(seconds=1), account_id=ids.account
+    """Assert single-use invitation consumption, expiry, isolation, and rollback release invariants."""
+    store, isolated = _isolated_pair(factory, "InvitationStore")
+    valid_digest, expired_digest = bytes((31,)) * 32, bytes((32,)) * 32
+    await seed(store, valid_digest, now + timedelta(minutes=5))
+    await seed(store, expired_digest, now)
+    _check(
+        not await isolated.consume(valid_digest, now=now, event=_ev("consume-isolated")),
+        "InvitationStore factory isolation invariant: seeded invitations must be factory-local",
     )
-    await store.put(expired)
-    if (
-        await store.consume(
-            expired.challenge_digest, account_id=expired.account_id, security_epoch=0, now=expired.expires_at
-        )
-        is not None
-    ):
-        raise AssertionError("MFALoginChallengeStore expiry invariant: expired challenges must be rejected")
-    if (
-        await store.consume(expired.challenge_digest, account_id=expired.account_id, security_epoch=0, now=_DEFAULT_NOW)
-        is not None
-    ):
-        raise AssertionError("MFALoginChallengeStore expiry burn invariant: expired challenges must be removed")
-
-
-async def assert_webauthn_challenge_store_conformance(
-    factory: "Callable[[], WebAuthnChallengeStore]", *, identifiers: "Callable[[str, int], str] | None" = None
-) -> None:
-    """Assert WebAuthn challenges burn once and enforce every binding.
-
-    Args:
-        factory: Isolated zero-argument WebAuthn challenge-store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every WebAuthn challenge invariant holds.
-
-    Raises:
-        AssertionError: If consume-once, binding, purpose, or expiry behavior is violated.
-    """
-    store = factory()
-    ids = _ConformanceAccountIds.resolve(identifiers)
-    wrong_binding = _conformance_webauthn_challenge(b"b" * 32, account_id=ids.account)
-    await store.put(wrong_binding)
-    if (
-        await store.consume(
-            wrong_binding.challenge_digest, binding_digest=b"z" * 32, purpose=wrong_binding.purpose, now=_DEFAULT_NOW
-        )
-        is not None
-    ):
-        raise AssertionError("WebAuthnChallengeStore binding invariant: wrong binding must return None")
-    if (
-        await store.consume(
-            wrong_binding.challenge_digest,
-            binding_digest=wrong_binding.binding_digest,
-            purpose=wrong_binding.purpose,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("WebAuthnChallengeStore binding burn invariant: mismatched challenge must be removed")
-    wrong_purpose = _conformance_webauthn_challenge(b"p" * 32, account_id=ids.account)
-    await store.put(wrong_purpose)
-    if (
-        await store.consume(
-            wrong_purpose.challenge_digest,
-            binding_digest=wrong_purpose.binding_digest,
-            purpose="other",
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("WebAuthnChallengeStore purpose invariant: wrong purpose must return None")
-    if (
-        await store.consume(
-            wrong_purpose.challenge_digest,
-            binding_digest=wrong_purpose.binding_digest,
-            purpose=wrong_purpose.purpose,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("WebAuthnChallengeStore purpose burn invariant: mismatched challenge must be removed")
-    winner = _conformance_webauthn_challenge(b"w" * 32, account_id=ids.account)
-    await store.put(winner)
-
-    async def consume() -> "WebAuthnChallenge | None":
-        return await store.consume(
-            winner.challenge_digest, binding_digest=winner.binding_digest, purpose=winner.purpose, now=_DEFAULT_NOW
-        )
-
-    if await _single_winner((lambda: _presence(consume()), lambda: _presence(consume()))) != 1:
-        raise AssertionError("WebAuthnChallengeStore atomicity invariant: two contenders must have one winner")
-    expired = _conformance_webauthn_challenge(
-        b"x" * 32, expires_at=_DEFAULT_NOW + timedelta(seconds=1), account_id=ids.account
+    _check(
+        not await store.consume(expired_digest, now=now, event=_ev("consume-expired")),
+        "InvitationStore.consume expiry invariant: expired invitation must return False",
     )
-    await store.put(expired)
-    if (
-        await store.consume(
-            expired.challenge_digest,
-            binding_digest=expired.binding_digest,
-            purpose=expired.purpose,
-            now=expired.expires_at,
-        )
-        is not None
-    ):
-        raise AssertionError("WebAuthnChallengeStore expiry invariant: expired challenges must be rejected")
-    discoverable = _conformance_webauthn_challenge(b"d" * 32, account_id=None)
-    await store.put(discoverable)
-    consumed = await store.consume(
-        discoverable.challenge_digest,
-        binding_digest=discoverable.binding_digest,
-        purpose=discoverable.purpose,
-        now=_DEFAULT_NOW,
+    _check(
+        not await store.consume(bytes((33,)) * 32, now=now, event=_ev("consume-missing")),
+        "InvitationStore.consume invariant: unknown digest must return False",
     )
-    if consumed is None or consumed.account_id is not None:
-        raise AssertionError(
-            "WebAuthnChallengeStore discoverable invariant: "
-            "unbound authentication challenges must round-trip with account_id=None"
-        )
-
-
-async def assert_oauth_transaction_store_conformance(factory: Callable[[], OAuthTransactionStore]) -> None:
-    """Assert OAuth transactions preserve matching, expiry, and one-shot consumption.
-
-    Args:
-        factory: Isolated zero-argument OAuth transaction-store factory.
-
-    Returns:
-        None when every OAuth transaction invariant holds.
-
-    Raises:
-        AssertionError: If callback state can be replayed or a mismatched callback is accepted.
-    """
-    store = factory()
-    transaction = _conformance_oauth_transaction(b"s" * 32)
-    await store.create(transaction)
-    if (
-        await store.consume(
-            state_digest=transaction.state_digest,
-            binding_digest=b"z" * 32,
-            provider=transaction.provider,
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("OAuthTransactionStore binding invariant: wrong binding must return None")
-    if (
-        await store.consume(
-            state_digest=transaction.state_digest,
-            binding_digest=transaction.binding_digest,
-            provider="other-provider",
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError("OAuthTransactionStore provider invariant: wrong provider must return None")
-    winner = await store.consume(
-        state_digest=transaction.state_digest,
-        binding_digest=transaction.binding_digest,
-        provider=transaction.provider,
-        now=_DEFAULT_NOW,
+    winners = await _single_winner((
+        lambda: store.consume(valid_digest, now=now, event=_ev("consume-race-1")),
+        lambda: store.consume(valid_digest, now=now, event=_ev("consume-race-2")),
+    ))
+    _check(winners == 1, "InvitationStore.consume atomicity invariant: concurrent consume must have exactly one winner")
+    await store.release(valid_digest)
+    _check(
+        await store.consume(valid_digest, now=now, event=_ev("consume-after-release")),
+        "InvitationStore.release invariant: released invitation must be consumable again",
     )
-    if winner != transaction:
-        raise AssertionError("OAuthTransactionStore matching invariant: an exact callback must return its transaction")
-    replay = await store.consume(
-        state_digest=transaction.state_digest,
-        binding_digest=transaction.binding_digest,
-        provider=transaction.provider,
-        now=_DEFAULT_NOW,
-    )
-    if replay is not None:
-        raise AssertionError("OAuthTransactionStore consume-once invariant: a consumed transaction must not replay")
-    concurrent = _conformance_oauth_transaction(b"c" * 32)
-    await store.create(concurrent)
-
-    async def consume() -> OAuthTransaction | None:
-        return await store.consume(
-            state_digest=concurrent.state_digest,
-            binding_digest=concurrent.binding_digest,
-            provider=concurrent.provider,
-            now=_DEFAULT_NOW,
-        )
-
-    if await _single_winner((lambda: _presence(consume()), lambda: _presence(consume()))) != 1:
-        raise AssertionError("OAuthTransactionStore atomicity invariant: two contenders must have one winner")
-    expired = _conformance_oauth_transaction(b"e" * 32, expires_at=_DEFAULT_NOW + timedelta(seconds=1))
-    await store.create(expired)
-    if (
-        await store.consume(
-            state_digest=expired.state_digest,
-            binding_digest=expired.binding_digest,
-            provider=expired.provider,
-            now=expired.expires_at,
-        )
-        is not None
-    ):
-        raise AssertionError("OAuthTransactionStore expiry invariant: expired transactions must be rejected")
-
-
-async def assert_websocket_connect_token_store_conformance(
-    factory: Callable[[], WebSocketConnectTokenStore], *, identifiers: "Callable[[str, int], str] | None" = None
-) -> None:
-    """Assert WebSocket connect tokens are exact, one-shot, and expiry-safe.
-
-    Args:
-        factory: Isolated zero-argument WebSocket connect-token store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every WebSocket connect-token invariant holds.
-
-    Raises:
-        AssertionError: If a wrong digest burns a token, or a token can be reused or outlive expiry.
-    """
-    store = factory()
-    ids = _ConformanceAccountIds.resolve(identifiers)
-    record = _conformance_connect_token_record("aWlpaWlpaWlpaWlpaWlpaQ", b"d" * 32, subject_id=ids.subject)
-    await store.create(record)
-    if await store.consume(connect_token_id=record.connect_token_id, digest=b"z" * 32, now=_DEFAULT_NOW) is not None:
-        raise AssertionError("WebSocketConnectTokenStore digest invariant: wrong digest must return None")
-    if await store.consume(connect_token_id=record.connect_token_id, digest=record.digest, now=_DEFAULT_NOW) != record:
-        raise AssertionError(
-            "WebSocketConnectTokenStore digest preservation invariant: wrong digest must not consume the record"
-        )
-    winner = _conformance_connect_token_record("ampqampqampqampqampqag", b"w" * 32, subject_id=ids.subject)
-    await store.create(winner)
-
-    async def consume() -> WebSocketConnectAuthorization | None:
-        return await store.consume(connect_token_id=winner.connect_token_id, digest=winner.digest, now=_DEFAULT_NOW)
-
-    if await _single_winner((lambda: _presence(consume()), lambda: _presence(consume()))) != 1:
-        raise AssertionError("WebSocketConnectTokenStore atomicity invariant: two contenders must have one winner")
-    expired = _conformance_connect_token_record(
-        "eXh4eXh4eXh4eXh4eXh4eA", b"e" * 32, expires_at=_DEFAULT_NOW + timedelta(seconds=1), subject_id=ids.subject
-    )
-    await store.create(expired)
-    if (
-        await store.consume(connect_token_id=expired.connect_token_id, digest=expired.digest, now=expired.expires_at)
-        is not None
-    ):
-        raise AssertionError("WebSocketConnectTokenStore expiry invariant: expired records must be rejected")
-    if (
-        await store.consume(connect_token_id=expired.connect_token_id, digest=expired.digest, now=_DEFAULT_NOW)
-        is not None
-    ):
-        raise AssertionError("WebSocketConnectTokenStore expiry deletion invariant: expired records must be removed")
-    unbounded = _conformance_connect_token_record(
-        "dW5ib3VuZGVkX3Rva2VuMQ", b"u" * 32, subject_id=ids.subject, credential_expires_at=None
-    )
-    await store.create(unbounded)
-    consumed_unbounded = await store.consume(
-        connect_token_id=unbounded.connect_token_id, digest=unbounded.digest, now=_DEFAULT_NOW
-    )
-    if (
-        consumed_unbounded is None
-        or consumed_unbounded != unbounded
-        or consumed_unbounded.credential_expires_at is not None
-    ):
-        raise AssertionError(
-            "WebSocketConnectTokenStore credential expiry invariant: explicit None must round-trip without fallback"
-        )
-
-
-async def assert_passkey_store_conformance(
-    factory: "Callable[[], PasskeyStore]", *, identifiers: "Callable[[str, int], str] | None" = None
-) -> None:
-    """Assert optimistic assertion recording and clone-risk results.
-
-    Args:
-        factory: Isolated zero-argument passkey-store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every passkey-store invariant holds.
-
-    Raises:
-        AssertionError: If only one optimistic writer is not recorded or clone risk is lost.
-    """
-    store = factory()
-    ids = _ConformanceAccountIds.resolve(identifiers)
-    credential = _conformance_passkey_credential(b"credential", account_id=ids.account)
-    if not await store.add_credential(
-        credential,
-        login_method=LoginMethod("passkey-method", "passkey", _DEFAULT_NOW),
-        event=_conformance_event("add-passkey"),
-    ):
-        raise AssertionError("PasskeyStore setup invariant: a fresh credential must be added")
-
-    async def record() -> PasskeyAssertionStatus:
-        return await store.record_assertion(
-            credential.credential_id,
-            expected_version=0,
-            sign_count=2,
-            backup_eligible=False,
-            backup_state=False,
-            clone_risk=False,
-            now=_DEFAULT_NOW,
-        )
-
-    outcomes: list[PasskeyAssertionStatus] = []
-    async with create_task_group() as group:
-        group.start_soon(_append_result, record, outcomes)
-        group.start_soon(_append_result, record, outcomes)
-    if outcomes.count(PasskeyAssertionStatus.RECORDED) != 1 or outcomes.count(PasskeyAssertionStatus.CONFLICT) != 1:
-        raise AssertionError(
-            "PasskeyStore.record_assertion atomicity invariant: contenders must return RECORDED and CONFLICT"
-        )
-    recorded = await store.get_credential(credential.credential_id)
-    expected_sign_count = 2
-    if recorded is None or recorded.version != 1 or recorded.sign_count != expected_sign_count or recorded.suspect:
-        raise AssertionError(
-            "PasskeyStore.record_assertion state invariant: winning assertion must persist exact state"
-        )
-    clone = _conformance_passkey_credential(b"clone", account_id=ids.account)
-    await store.add_credential(
-        clone, login_method=LoginMethod("clone-method", "passkey", _DEFAULT_NOW), event=_conformance_event("add-clone")
-    )
-    if (
-        await store.record_assertion(
-            clone.credential_id,
-            expected_version=0,
-            sign_count=0,
-            backup_eligible=False,
-            backup_state=False,
-            clone_risk=True,
-            now=_DEFAULT_NOW,
-        )
-        is not PasskeyAssertionStatus.CLONE_RISK
-    ):
-        raise AssertionError(
-            "PasskeyStore.record_assertion clone-risk invariant: a clone-risk assertion must return CLONE_RISK"
-        )
-    cloned = await store.get_credential(clone.credential_id)
-    if cloned is None or cloned.version != 1 or not cloned.suspect:
-        raise AssertionError("PasskeyStore.record_assertion clone-state invariant: clone risk must persist suspicion")
-
-
-async def assert_oidc_session_logout_store_conformance(factory: Callable[[], OIDCSessionLogoutStore]) -> None:
-    """Assert atomic OIDC logout against a fixed seeded mapped-session scenario.
-
-    The factory must return a fresh store seeded with two active mappings for
-    ``("conformance-provider", "https://issuer.example", "conformance-subject",
-    "conformance-session")``, one unrelated mapping, and the exact
-    ``"conformance-browser-binding"`` front-channel binding for that tuple.
-
-    Args:
-        factory: Isolated zero-argument factory that returns the required seeded store.
-
-    Returns:
-        None when the store preserves exact OIDC ownership and one-shot semantics.
-
-    Raises:
-        AssertionError: If the seeded mappings can be incorrectly revoked or replayed.
-    """
-    identity = _conformance_oidc_logout_identity("backchannel")
-    expected_count = 2
-    store = factory()
-    if await store.consume_backchannel(identity, now=_DEFAULT_NOW) != expected_count:
-        raise AssertionError(
-            "OIDCSessionLogoutStore.consume_backchannel mapped-session invariant: "
-            "exact identity must revoke two mappings"
-        )
-    if await store.consume_backchannel(identity, now=_DEFAULT_NOW) is not None:
-        raise AssertionError(
-            "OIDCSessionLogoutStore.consume_backchannel replay invariant: a consumed token id must return None"
-        )
-    for name, mismatch in (
-        (
-            "provider",
-            replace(
-                identity, provider="other-provider", token_id=_conformance_oidc_logout_identity("provider").token_id
-            ),
-        ),
-        (
-            "issuer",
-            replace(
-                identity,
-                issuer="https://other-issuer.example",
-                token_id=_conformance_oidc_logout_identity("issuer").token_id,
-            ),
-        ),
-        (
-            "subject",
-            replace(identity, subject="other-subject", token_id=_conformance_oidc_logout_identity("subject").token_id),
-        ),
-        (
-            "session",
-            replace(
-                identity, session_id="other-session", token_id=_conformance_oidc_logout_identity("session").token_id
-            ),
-        ),
-    ):
-        if await factory().consume_backchannel(mismatch, now=_DEFAULT_NOW) != 0:
-            message = (
-                f"OIDCSessionLogoutStore.consume_backchannel {name} invariant: "
-                "non-matching identities must revoke nothing"
-            )
-            raise AssertionError(message)
-    frontchannel = factory()
-    if (
-        await frontchannel.revoke_frontchannel(
-            identity.provider,
-            identity.issuer,
-            cast("str", identity.session_id),
-            binding="other-browser-binding",
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError(
-            "OIDCSessionLogoutStore.revoke_frontchannel binding invariant: wrong browser binding must return None"
-        )
-    if (
-        await frontchannel.revoke_frontchannel(
-            identity.provider,
-            identity.issuer,
-            cast("str", identity.session_id),
-            binding="conformance-browser-binding",
-            now=_DEFAULT_NOW,
-        )
-        != expected_count
-    ):
-        raise AssertionError(
-            "OIDCSessionLogoutStore.revoke_frontchannel mapped-session invariant: "
-            "owned mapping must revoke two sessions"
-        )
-    if (
-        await frontchannel.revoke_frontchannel(
-            identity.provider,
-            identity.issuer,
-            cast("str", identity.session_id),
-            binding="conformance-browser-binding",
-            now=_DEFAULT_NOW,
-        )
-        is not None
-    ):
-        raise AssertionError(
-            "OIDCSessionLogoutStore.revoke_frontchannel replay invariant: consumed mapping must return None"
-        )
-
-
-async def assert_step_up_store_conformance(
-    factory: "Callable[[], StepUpStore]", *, identifiers: "Callable[[str, int], str] | None" = None
-) -> None:
-    """Assert one-time exact-binding step-up grant consumption.
-
-    Args:
-        factory: Isolated zero-argument step-up store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when the store has one winner and rejects every distinct binding mismatch.
-
-    Raises:
-        AssertionError: If a grant can be replayed, double-consumed, or accepted with an altered binding.
-    """
-    record = _conformance_step_up_record(principal_id=_ConformanceAccountIds.resolve(identifiers).principal)
-    store = factory()
-    await store.put(record)
-
-    async def consume() -> "StepUpGrantState | None":
-        return await store.consume(
-            record.grant_digest,
-            principal_id=record.principal_id,
-            security_epoch=record.security_epoch,
-            purpose=record.purpose,
-            transport_digest=record.transport_digest,
-            now=record.authenticated_at,
-        )
-
-    if await _single_winner((lambda: _presence(consume()), lambda: _presence(consume()))) != 1:
-        message = "StepUpStore.consume atomicity invariant: exactly one concurrent consume must return the grant"
-        raise AssertionError(message)
-    if await consume() is not None:
-        raise AssertionError("StepUpStore.consume replay invariant: a consumed grant must return None")
-    for name, values in (
-        ("principal", {"principal_id": "other-principal"}),
-        ("epoch", {"security_epoch": record.security_epoch + 1}),
-        ("purpose", {"purpose": "other-purpose"}),
-        ("transport", {"transport_digest": b"u" * 32}),
-        ("expiry", {"now": record.expires_at}),
-    ):
-        mismatched = factory()
-        await mismatched.put(record)
-        arguments: dict[str, object] = {
-            "principal_id": record.principal_id,
-            "security_epoch": record.security_epoch,
-            "purpose": record.purpose,
-            "transport_digest": record.transport_digest,
-            "now": record.authenticated_at,
-        }
-        arguments.update(values)
-        if await mismatched.consume(record.grant_digest, **arguments) is not None:  # type: ignore[arg-type]  # conformance matrix preserves named protocol arguments
-            message = f"StepUpStore.consume {name} invariant: altered {name} must return None"
-            raise AssertionError(message)
-
-
-async def assert_oauth_account_store_conformance(
-    factory: Callable[[], OAuthAccountStore], *, identifiers: "Callable[[str, int], str] | None" = None
-) -> None:
-    """Assert final-method protection, atomic unlinking, and retained-token persistence.
-
-    Retained-token invariants run when the store accepts a
-    ``retain_tokens=True`` link. A store without token retention skips them by
-    refusing that link with the ``oauth_vault_unavailable`` code or by returning
-    no tokens.
-
-    Args:
-        factory: Isolated zero-argument OAuth account-store factory.
-
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory for typed referential backends; ``None`` keeps
-            the fixed conformance constants.
-
-    Returns:
-        None when every OAuth account-store invariant holds.
-
-    Raises:
-        AssertionError: If a final method can be removed, concurrent unlinking has two winners, or retained
-            tokens do not round-trip and compare-and-swap by version.
-    """
-    ids = _ConformanceAccountIds.resolve(identifiers)
-    store = factory()
-    identity = _conformance_provider_identity("first")
-    first = await store.link(
-        ids.account,
-        identity,
-        _conformance_provider_grant(),
-        _conformance_provider_tokens("first"),
-        retain_tokens=False,
-        now=_DEFAULT_NOW,
-    )
-    wrong_owner = await store.unlink(
-        "other-account", first.provider, first.provider_account_id, require_remaining=True, now=_DEFAULT_NOW
-    )
-    if wrong_owner.status is not UnlinkStatus.NOT_FOUND:
-        raise AssertionError("OAuthAccountStore ownership invariant: another account must receive NOT_FOUND")
-    final = await store.unlink(
-        ids.account, first.provider, first.provider_account_id, require_remaining=True, now=_DEFAULT_NOW
-    )
-    if final.status is not UnlinkStatus.FINAL_METHOD:
-        raise AssertionError("OAuthAccountStore final-method invariant: the last identity must return FINAL_METHOD")
-    preserved = await store.resolve_provider_account(ids.account, first.provider)
-    if preserved != first:
-        raise AssertionError("OAuthAccountStore ownership preservation invariant: rejected unlink must not mutate")
-    second_identity = replace(_conformance_provider_identity("second"), provider="second-provider")
-    second = await store.link(
-        ids.account,
-        second_identity,
-        _conformance_provider_grant(),
-        _conformance_provider_tokens("second"),
-        retain_tokens=False,
-        now=_DEFAULT_NOW,
-    )
-
-    async def unlink() -> UnlinkStatus:
-        return (
-            await store.unlink(
-                ids.account, second.provider, second.provider_account_id, require_remaining=True, now=_DEFAULT_NOW
-            )
-        ).status
-
-    statuses: list[UnlinkStatus] = []
-    async with create_task_group() as group:
-        group.start_soon(_append_result, unlink, statuses)
-        group.start_soon(_append_result, unlink, statuses)
-    if statuses.count(UnlinkStatus.UNLINKED) != 1 or statuses.count(UnlinkStatus.NOT_FOUND) != 1:
-        raise AssertionError(
-            "OAuthAccountStore.unlink atomicity invariant: contenders must return UNLINKED and NOT_FOUND"
-        )
-    await _assert_retained_provider_tokens(store, ids.account)
-
-
-async def _assert_retained_provider_tokens(store: OAuthAccountStore, account_id: str) -> None:  # noqa: C901 - one branch per named invariant
-    """Assert retained tokens round-trip, then replace and discard only at the observed version."""
-    identity = replace(_conformance_provider_identity("retained"), provider="retained-provider")
-    retained = _conformance_provider_tokens("retained", expires_at=None)
-    try:
-        linked = await store.link(
-            account_id,
-            identity,
-            replace(_conformance_provider_grant(), expires_at=None),
-            retained,
-            retain_tokens=True,
-            now=_DEFAULT_NOW,
-        )
-    except OAuthAccountError as exc:
-        if exc.code == "oauth_vault_unavailable":
-            return
-        raise
-    provider_account_id = linked.provider_account_id
-    stored = await store.get_tokens(provider_account_id, now=_DEFAULT_NOW)
-    if stored is None:
-        return
-    if stored.tokens != retained or stored.reference.expires_at is not None:
-        raise AssertionError(
-            "OAuthAccountStore retained token round-trip invariant: get_tokens must return the linked tokens, "
-            "including an absent expiry"
-        )
-    observed = stored.reference.version
-    rotated = _conformance_provider_tokens("rotated")
-    if await store.replace_tokens(provider_account_id, expected_version=observed + 1, tokens=rotated, now=_DEFAULT_NOW):
-        raise AssertionError(
-            "OAuthAccountStore.replace_tokens compare-and-swap invariant: an unissued version must be refused"
-        )
-    if not await store.replace_tokens(provider_account_id, expected_version=observed, tokens=rotated, now=_DEFAULT_NOW):
-        raise AssertionError(
-            "OAuthAccountStore.replace_tokens compare-and-swap invariant: the observed version must be replaced"
-        )
-    current = await store.get_tokens(provider_account_id, now=_DEFAULT_NOW)
-    if current is None or current.tokens != rotated or current.reference.version == observed:
-        raise AssertionError(
-            "OAuthAccountStore retained token round-trip invariant: a replacement must be returned under a new version"
-        )
-    if await store.replace_tokens(provider_account_id, expected_version=observed, tokens=retained, now=_DEFAULT_NOW):
-        raise AssertionError(
-            "OAuthAccountStore.replace_tokens compare-and-swap invariant: a superseded version must be refused"
-        )
-    if await store.discard_tokens(provider_account_id, expected_version=observed):
-        raise AssertionError(
-            "OAuthAccountStore.discard_tokens version invariant: a superseded version must not discard"
-        )
-    if (
-        not await store.discard_tokens(provider_account_id, expected_version=current.reference.version)
-        or await store.get_tokens(provider_account_id, now=_DEFAULT_NOW) is not None
-    ):
-        raise AssertionError("OAuthAccountStore.discard_tokens version invariant: the current version must discard")
 
 
 async def assert_rate_limiter_conformance(
     factory: Callable[[int], RateLimiter], *, limit: int = 5, concurrency: int = 20
 ) -> None:
-    """Assert exact atomic admission for concurrent acquires against one bucket.
-
-    Args:
-        factory: Factory receiving the budget that the returned limiter must enforce.
-        limit: Positive number of attempts that the limiter must admit.
-        concurrency: Number of concurrent attempts; it must be at least ``limit``.
-
-    Returns:
-        None when the limiter admits exactly ``limit`` concurrent attempts.
-
-    Raises:
-        ValueError: If ``limit`` or ``concurrency`` is not a valid conformance scenario.
-        AssertionError: If concurrent acquires over-admit or under-admit the configured budget.
-    """
-    limit_value: object = limit
-    concurrency_value: object = concurrency
-    if limit_value.__class__ is not int or limit < 1:
-        message = "Rate limiter conformance limit must be a positive integer"
-        raise ValueError(message)
-    if concurrency_value.__class__ is not int or concurrency < limit:
-        message = "Rate limiter conformance concurrency must be an integer at least as large as limit"
-        raise ValueError(message)
+    """Assert exact atomic admission for concurrent acquires against one bucket."""
+    if cast("object", limit).__class__ is not int or limit < 1:
+        _value_error("Rate limiter conformance limit must be a positive integer")
+    if cast("object", concurrency).__class__ is not int or concurrency < limit:
+        _value_error("Rate limiter conformance concurrency must be an integer at least as large as limit")
     limiter = factory(limit)
     request = RateLimitAttempt(operation="conformance.rate_limit", client_key="conformance-bucket")
-    outcomes: list[bool] = []
-
-    async def attempt() -> None:
-        outcomes.append((await limiter.acquire(request)).allowed)
-
-    async with create_task_group() as task_group:
-        for _ in range(concurrency):
-            task_group.start_soon(attempt)
-
-    admitted = outcomes.count(True)
-    if admitted != limit:
-        message = (
-            "RateLimiter.acquire atomicity invariant: N concurrent acquires against limit k must admit exactly k "
-            f"(limit={limit}, concurrency={concurrency}, observed={admitted})"
-        )
-        raise AssertionError(message)
+    outcomes = await _run_concurrent(tuple(lambda: limiter.acquire(request) for _ in range(concurrency)))
+    admitted = sum(outcome.allowed for outcome in outcomes)
+    _check(
+        admitted == limit,
+        "RateLimiter.acquire atomicity invariant: N concurrent acquires against limit k must admit exactly k "
+        f"(limit={limit}, concurrency={concurrency}, observed={admitted})",
+    )
 
 
-async def assert_security_backend_conformance(  # noqa: C901, PLR0912 - explicit public capability dispatch preserves field order
+async def assert_security_backend_conformance(  # noqa: C901
     factories: StoreConformanceFactories,
     *,
     create_account: Callable[[str], Awaitable[None]] | None = None,
-    identifiers: Callable[[str, int], str] | None = None,
+    identifiers: _IdentifierFn | None = None,
+    seed_invitation: Callable[[InvitationStore, bytes, datetime], Awaitable[None]] | None = None,
 ) -> None:
-    """Run only the conformance scenarios whose factories were supplied.
-
-    Args:
-        factories: Explicit feature factories to exercise.
-        create_account: Optional async hook to seed prerequisite account rows. A
-            relational backend enforcing account foreign keys needs every
-            identifier the enabled scenarios reference to exist first.
-        identifiers: Optional deterministic ``(namespace, sequence)`` account
-            identifier factory. A backend persisting account references as
-            typed columns (for example UUID foreign keys) supplies one so
-            every account-scoped identifier the scenarios reference satisfies
-            its column type; the default keeps the fixed conformance
-            constants.
-
-    Returns:
-        None when every enabled feature passes.
-
-    Raises:
-        AssertionError: If any enabled feature violates its public protocol.
-    """
+    """Run only the unified conformance scenarios whose factories were supplied."""
+    ids = _ConformanceAccountIds.resolve(identifiers)
     if create_account is not None:
-        seed_ids = (
-            _CONFORMANCE_ACCOUNT_IDS if identifiers is None else _ConformanceAccountIds.resolve(identifiers).seeded()
-        )
-        for default_account_id in seed_ids:
+        for default_account_id in _CONFORMANCE_ACCOUNT_IDS if identifiers is None else ids.seeded():
             await create_account(default_account_id)
+    if factories.account_store is not None:
+        await assert_account_store_conformance(factories.account_store)
+    if factories.credential_store is not None:
+        await assert_credential_store_conformance(
+            factories.credential_store, account_id=ids.account, other_account_id=ids.session_other
+        )
+    if factories.session_store is not None:
+        await assert_session_store_conformance(factories.session_store, identifiers=identifiers)
+    if factories.refresh_store is not None:
+        await assert_refresh_store_conformance(
+            factories.refresh_store, account_id=ids.account, other_account_id=ids.session_other
+        )
+    if factories.invitation_store is not None:
+        if seed_invitation is None:
+            _value_error(
+                "assert_security_backend_conformance requires seed_invitation when invitation_store is enabled"
+            )
+        await assert_invitation_store_conformance(factories.invitation_store, seed=seed_invitation)
     if factories.api_key_store is not None:
         await assert_api_key_store_conformance(factories.api_key_store, identifiers=identifiers)
-    if factories.local_account_store is not None:
-        await assert_local_account_store_conformance(factories.local_account_store)
-    if factories.mfa_login_challenge_store is not None:
-        await assert_mfa_login_challenge_store_conformance(factories.mfa_login_challenge_store, identifiers=identifiers)
-    if factories.mfa_store is not None:
-        await assert_mfa_store_conformance(factories.mfa_store, identifiers=identifiers)
-    if factories.oidc_session_logout_store is not None:
-        await assert_oidc_session_logout_store_conformance(factories.oidc_session_logout_store)
-    if factories.oauth_account_store is not None:
-        await assert_oauth_account_store_conformance(factories.oauth_account_store, identifiers=identifiers)
-    if factories.oauth_transaction_protector is not None:
-        await assert_oauth_transaction_protector_conformance(factories.oauth_transaction_protector)
-    if factories.oauth_transaction_store is not None:
-        await assert_oauth_transaction_store_conformance(factories.oauth_transaction_store)
-    if factories.passkey_store is not None:
-        await assert_passkey_store_conformance(factories.passkey_store, identifiers=identifiers)
-    if factories.refresh_family_store is not None:
-        await assert_refresh_family_store_conformance(factories.refresh_family_store)
     if factories.secret_protector is not None:
         await assert_secret_protector_conformance(factories.secret_protector)
-    if factories.session_registry is not None:
-        await assert_session_registry_conformance(factories.session_registry, identifiers=identifiers)
-    if factories.step_up_store is not None:
-        await assert_step_up_store_conformance(factories.step_up_store, identifiers=identifiers)
-    if factories.webauthn_challenge_store is not None:
-        await assert_webauthn_challenge_store_conformance(factories.webauthn_challenge_store, identifiers=identifiers)
-    if factories.websocket_connect_token_store is not None:
-        await assert_websocket_connect_token_store_conformance(
-            factories.websocket_connect_token_store, identifiers=identifiers
-        )
+    if factories.store is not None:
+        await assert_security_store_conformance(factories.store)
 
 
 def _conformance_api_key_record(key_id: str, *, subject_id: str = "conformance-subject") -> APIKeyState:
@@ -3240,7 +2092,6 @@ def _conformance_session_command(
     created_at: datetime | None = None,
     expires_at: datetime | None = None,
 ) -> CreateSessionCommand:
-    """Build one deterministic session command with exact valid identifier material."""
     session_created_at = created_at if created_at is not None else now
     return CreateSessionCommand(
         session_id=_conformance_identifier(None, marker),
@@ -3256,7 +2107,6 @@ def _conformance_session_command(
 
 
 def _conformance_session_record(command: CreateSessionCommand) -> UserAuthSession:
-    """Return the exact stored projection required by one session creation command."""
     return UserAuthSession(
         session_id=command.session_id,
         binding_id=command.binding_id,
@@ -3268,62 +2118,16 @@ def _conformance_session_record(command: CreateSessionCommand) -> UserAuthSessio
         last_seen_at=command.created_at,
         expires_at=command.expires_at,
         display_metadata=command.display_metadata,
-    )
-
-
-def _conformance_refresh_family_command(
-    account: LocalAccountState[object],
-    *,
-    marker: int,
-    expires_at: datetime | None = None,
-    token_expires_at: datetime | None = None,
-    family_expires_at: datetime | None = None,
-) -> CreateRefreshFamilyCommand:
-    """Build one deterministic family command bound to a registered account epoch."""
-    expiration = token_expires_at if token_expires_at is not None else expires_at
-    token_expiry = expiration if expiration is not None else _DEFAULT_NOW + timedelta(minutes=5)
-    family_expiry = family_expires_at if family_expires_at is not None else _DEFAULT_NOW + timedelta(minutes=10)
-    return CreateRefreshFamilyCommand(
-        token_id=_conformance_identifier("rt_", marker),
-        token_digest=bytes((marker,)) * 32,
-        account_id=account.account_id,
-        family_id=_conformance_identifier("rf_", marker),
-        security_epoch=account.security_epoch,
-        created_at=_DEFAULT_NOW - timedelta(minutes=1) if expiration is not None else _DEFAULT_NOW,
-        token_expires_at=token_expiry,
-        family_expires_at=family_expiry,
-        scopes=frozenset({"conformance"}),
-    )
-
-
-def _conformance_refresh_context(command: CreateRefreshFamilyCommand) -> RefreshFamilyContext:
-    """Return the exact active context for a newly created refresh family."""
-    return RefreshFamilyContext(
-        account_id=command.account_id,
-        family_id=command.family_id,
-        security_epoch=command.security_epoch,
-        token_expires_at=command.token_expires_at,
-        family_expires_at=command.family_expires_at,
-        scopes=command.scopes,
-    )
-
-
-def _conformance_successor_context(command: RotateRefreshCommand) -> RefreshFamilyContext:
-    """Return the exact active context committed for a rotated successor token."""
-    return RefreshFamilyContext(
-        account_id=command.account_id,
-        family_id=command.family_id,
-        security_epoch=command.security_epoch,
-        token_expires_at=command.successor_expires_at,
-        family_expires_at=command.family_expires_at,
-        scopes=command.scopes,
+        external_provider=command.external_provider,
+        external_issuer=command.external_issuer,
+        external_subject=command.external_subject,
+        external_sid=command.external_sid,
     )
 
 
 def _conformance_rotate_command(
     context: RefreshFamilyContext, command: CreateRefreshFamilyCommand, marker: int
 ) -> RotateRefreshCommand:
-    """Build a deterministic one-time successor and receipt for one family context."""
     return RotateRefreshCommand(
         token_id=command.token_id,
         token_digest=command.token_digest,
@@ -3342,847 +2146,31 @@ def _conformance_rotate_command(
 
 
 def _conformance_identifier(prefix: str | None, marker: int) -> str:
-    """Build an exact base64url lookup identifier without randomness."""
-    length = 16 if prefix is not None else 32
-    value = urlsafe_b64encode(bytes((marker,)) * length).rstrip(b"=").decode("ascii")
+    value = encode_base64url(bytes((marker,)) * (16 if prefix is not None else 32))
     return f"{prefix or ''}{value}"
 
 
-async def _conformance_register_account(
-    store: RegistrationStore[object], normalized_identifier: str, *, verification: PurposeTokenDelivery | None = None
-) -> LocalAccountState[object]:
-    """Register one password account required by several local-account scenarios."""
-    result = await store.register(
-        _conformance_registration_command(normalized_identifier),
-        "conformance-password-hash",
-        invitation_digest=None,
-        verification=verification,
-        now=_DEFAULT_NOW,
-        event=_conformance_event("register-setup"),
-    )
-    if result.status is not RegistrationStatus.CREATED or result.account is None:  # pragma: no cover - result invariant
-        message = "RegistrationStore.register setup invariant: a fresh normalized identifier must create an account"
-        raise AssertionError(message)
-    return result.account
-
-
-def _conformance_event(operation: str) -> SecurityEvent:
+def _ev(operation: str) -> SecurityEvent:
     return SecurityEvent(
         event_id=f"conformance-{operation}", occurred_at=_DEFAULT_NOW, operation=operation, outcome="conformance"
     )
 
 
-def _conformance_registration_command(normalized_identifier: str) -> RegistrationCommand:
-    return RegistrationCommand(normalized_identifier=normalized_identifier, display_name="Conformance")
+async def _invoke_contender(operation: Callable[[], Awaitable[ResultT]]) -> ResultT:
+    return await operation()
 
 
-def _conformance_verification_delivery(
-    now: datetime, *, marker: int, maximum_attempts: int = 5
-) -> PurposeTokenDelivery:
-    return _conformance_token_delivery(
-        TokenPurpose.VERIFICATION, now=now, marker=marker, maximum_attempts=maximum_attempts
-    )
-
-
-def _conformance_token_delivery(
-    purpose: TokenPurpose, *, marker: int, now: datetime = _DEFAULT_NOW, maximum_attempts: int = 5
-) -> PurposeTokenDelivery:
-    marker_byte = bytes((marker,))
-    return PurposeTokenCodec(pepper=bytes(32), entropy=lambda length: marker_byte * length).issue(
-        purpose,
-        now=now,
-        lifetime=timedelta(minutes=5),
-        template=purpose.value,
-        destination=f"{purpose.value}@example.com",
-        maximum_attempts=maximum_attempts,
-    )
-
-
-def _different_digest(digest: bytes) -> bytes:
-    return bytes((digest[0] ^ 1,)) + digest[1:]
-
-
-def _conformance_mfa_login_challenge(
-    digest: bytes, *, expires_at: datetime | None = None, account_id: str = "conformance-account"
-) -> MFALoginChallenge:
-    """Build a fixed valid MFA-login challenge."""
-    return MFALoginChallenge(
-        challenge_digest=digest,
-        account_id=account_id,
-        security_epoch=0,
-        client_key="conformance-client",
-        issued_at=_DEFAULT_NOW,
-        expires_at=expires_at if expires_at is not None else _DEFAULT_NOW + timedelta(minutes=5),
-    )
-
-
-def _conformance_webauthn_challenge(
-    digest: bytes, *, expires_at: datetime | None = None, account_id: str | None = "conformance-account"
-) -> WebAuthnChallenge:
-    """Build a fixed valid WebAuthn challenge."""
-    return WebAuthnChallenge(
-        challenge_digest=digest,
-        binding_digest=b"b" * 32,
-        purpose="authentication",
-        account_id=account_id,
-        rp_id="example.test",
-        origins=("https://app.example",),
-        user_verification=UserVerification.REQUIRED,
-        algorithms=(-7,),
-        expires_at=expires_at if expires_at is not None else _DEFAULT_NOW + timedelta(minutes=5),
-    )
-
-
-def _conformance_oauth_transaction(digest: bytes, *, expires_at: datetime | None = None) -> OAuthTransaction:
-    """Build one fixed OAuth login transaction."""
-    return OAuthTransaction(
-        state_digest=digest,
-        binding_digest=b"b" * 32,
-        operation=OAuthOperation.LOGIN,
-        provider="conformance-provider",
-        expected_issuer="https://issuer.example",
-        redirect_uri="https://app.example/callback",
-        return_to="/",
-        requested_scopes=frozenset({"profile"}),
-        pkce_verifier=SecretStr("v" * 43),
-        expires_at=expires_at if expires_at is not None else _DEFAULT_NOW + timedelta(minutes=5),
-    )
-
-
-def _conformance_connect_token_record(
-    connect_token_id: str,
-    digest: bytes,
-    *,
-    expires_at: datetime | None = None,
-    subject_id: str = "conformance-subject",
-    credential_expires_at: datetime | None = _DEFAULT_NOW + timedelta(hours=1),
-) -> WebSocketConnectAuthorization:
-    """Build one fixed valid WebSocket connect-token record."""
-    return WebSocketConnectAuthorization(
-        connect_token_id=connect_token_id,
-        digest=digest,
-        subject_id=subject_id,
-        security_epoch=0,
-        route_name="conformance-route",
-        origin="https://app.example",
-        restrictions=CredentialRestrictions(),
-        policy_fingerprint="f" * 64,
-        issued_at=_DEFAULT_NOW,
-        expires_at=expires_at if expires_at is not None else _DEFAULT_NOW + timedelta(seconds=30),
-        credential_expires_at=credential_expires_at,
-    )
-
-
-def _conformance_passkey_credential(
-    credential_id: bytes, *, account_id: str = "conformance-account"
-) -> PasskeyCredential:
-    """Build one fixed verified passkey credential."""
-    return PasskeyCredential(
-        credential_id=credential_id,
-        account_id=account_id,
-        public_key=b"public-key",
-        sign_count=1,
-        backup_eligible=False,
-        backup_state=False,
-        user_verified=True,
-        aaguid="aaguid",
-        attestation_format="none",
-        created_at=_DEFAULT_NOW,
-    )
-
-
-def _conformance_provider_identity(subject: str) -> ProviderIdentity:
-    """Build one distinct OAuth provider identity."""
-    return ProviderIdentity(
-        provider="conformance-provider",
-        issuer="https://issuer.example",
-        subject=subject,
-        display_name="Conformance",
-        email=f"{subject}@example.com",
-        email_verified=True,
-        raw_claims={"sub": subject},
-    )
-
-
-def _conformance_provider_grant() -> ProviderGrant:
-    """Build one fixed OAuth provider grant."""
-    return ProviderGrant(scopes=frozenset({"profile"}), expires_at=_DEFAULT_NOW + timedelta(hours=1))
-
-
-def _conformance_provider_tokens(
-    marker: str, *, expires_at: datetime | None = _DEFAULT_NOW + timedelta(hours=1)
-) -> ProviderTokenSet:
-    """Build one exact OAuth token set without exposing it from a conformance helper."""
-    return ProviderTokenSet(
-        access_token=SecretStr(f"conformance-access-{marker}"),
-        token_type="Bearer",  # noqa: S106 - standardized OAuth token type, not a credential
-        scopes=frozenset({"profile"}),
-        expires_at=expires_at,
-        refresh_token=SecretStr(f"conformance-refresh-{marker}"),
-        id_token=SecretStr(f"conformance-id-{marker}"),
-    )
-
-
-def _conformance_oidc_logout_identity(token_id: str) -> OIDCLogoutIdentity:
-    """Build one fixed verified OIDC logout identity for a seeded store."""
-    return OIDCLogoutIdentity(
-        provider="conformance-provider",
-        issuer="https://issuer.example",
-        subject="conformance-subject",
-        session_id="conformance-session",
-        token_id=f"conformance-{token_id}",
-        expires_at=_DEFAULT_NOW + timedelta(minutes=5),
-    )
-
-
-def _conformance_step_up_record(*, principal_id: str = "conformance-principal") -> StepUpGrantState:
-    """Build one fixed exact-binding step-up grant."""
-    return StepUpGrantState(
-        grant_digest=b"g" * 32,
-        transport_digest=b"t" * 32,
-        principal_id=principal_id,
-        security_epoch=7,
-        purpose="conformance-purpose",
-        methods=frozenset({"passkey"}),
-        traits=frozenset({"verified"}),
-        authenticated_at=_DEFAULT_NOW,
-        expires_at=_DEFAULT_NOW + timedelta(minutes=5),
-    )
-
-
-class _ProtectedEnvelope(Protocol):
-    """Opaque encrypted secret envelope exposing ciphertext and key version."""
-
-    @property
-    def ciphertext(self) -> bytes:
-        """Return the raw opaque ciphertext bytes."""
-        ...  # pragma: no cover
-
-    @property
-    def key_version(self) -> str:
-        """Return the stable key version embedded in the envelope."""
-        ...  # pragma: no cover
-
-
-_EnvelopeT = TypeVar("_EnvelopeT", bound=_ProtectedEnvelope)
-
-
-class _AEADProtector(Protocol[_EnvelopeT]):
-    """AEAD protector protocol shared across OAuth and MFA conformance checks."""
-
-    @property
-    def active_key_version(self) -> str:
-        """Return the key version stamped onto newly protected secrets."""
-        ...  # pragma: no cover
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> _EnvelopeT:
-        """Encrypt a plaintext secret under exact associated data."""
-        ...  # pragma: no cover
-
-    async def unprotect(self, protected: _EnvelopeT, *, associated_data: bytes) -> bytes:
-        """Decrypt a secret envelope under exact associated data."""
-        ...  # pragma: no cover
-
-
-async def _assert_aead_protector_conformance(
-    factory: Callable[[], _AEADProtector[_EnvelopeT]],
-    *,
-    label: str,
-    associated_data: bytes,
-    other_associated_data: bytes,
-) -> None:
-    """Assert round-trip, key-version, associated-data, and non-determinism AEAD invariants."""
-    protector = factory()
-    secret = b"conformance-secret"
-    first = await protector.protect(secret, associated_data=associated_data)
-    second = await protector.protect(secret, associated_data=associated_data)
-    recovered = await protector.unprotect(first, associated_data=associated_data)
-    if recovered != secret:
-        message = f"{label} round-trip invariant: matching associated data must recover the original secret"
-        raise AssertionError(message)
-    active_version = protector.active_key_version
-    if not active_version or first.key_version != active_version or second.key_version != active_version:
-        message = f"{label} key-version invariant: envelope version must be the non-empty active key version"
-        raise AssertionError(message)
-    rejected_altered_aad = False
+async def _run_concurrent(contenders: Sequence[Callable[[], Awaitable[ResultT]]]) -> list[ResultT]:
+    tasks = [asyncio.create_task(_invoke_contender(attempt)) for attempt in contenders]
     try:
-        await protector.unprotect(first, associated_data=other_associated_data)
-    except Exception:  # noqa: BLE001 - protector backends raise implementation-specific decryption errors
-        rejected_altered_aad = True
-    if not rejected_altered_aad:
-        message = f"{label} associated data invariant: altered associated data must fail closed"
-        raise AssertionError(message)
-    if first.ciphertext == second.ciphertext:
-        message = f"{label} non-determinism invariant: equivalent protections require distinct ciphertext"
-        raise AssertionError(message)
-
-
-async def _presence(operation: Awaitable[object | None]) -> bool:
-    """Project an optional async result to the shared winner boolean shape."""
-    return (await operation) is not None
-
-
-async def _append_result(operation: Callable[[], Awaitable[ResultT]], results: list[ResultT]) -> None:
-    """Run one contender and retain its exact status result."""
-    results.append(await operation())
-
-
-async def _single_winner(contenders: tuple[Callable[[], Awaitable[bool]], ...]) -> int:
-    """Run every contender concurrently and count the ones that won."""
-    outcomes: list[bool] = []
-    async with create_task_group() as task_group:
-        for attempt in contenders:
-            task_group.start_soon(_append_result, attempt, outcomes)
-    return sum(outcome is True for outcome in outcomes)
-
-
-@dataclass(frozen=True, slots=True)
-class _DeterministicProtector:
-    active_key_version: str = "test-v1"
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedOAuthSecret:
-        prefix = sha256(associated_data).digest()
-        return ProtectedOAuthSecret(ciphertext=prefix + secret[::-1], key_version=self.active_key_version)
-
-    async def unprotect(self, protected: ProtectedOAuthSecret, *, associated_data: bytes) -> bytes:
-        prefix = sha256(associated_data).digest()
-        if not protected.ciphertext.startswith(prefix):  # pragma: no cover - only corrupted private store state
-            message = "Protected test secret has different associated data"
-            raise ValueError(message)
-        return protected.ciphertext[len(prefix) :][::-1]
-
-
-class InMemoryOIDCSessionLogoutStore:
-    """Lock-protected OIDC mapped-session logout reference for deterministic tests."""
-
-    _clock: Callable[[], datetime]
-
-    __slots__ = (
-        "_clock",
-        "_consumed_frontchannel_mappings",
-        "_consumed_token_ids",
-        "_frontchannel_bindings",
-        "_lock",
-        "_revoked_mappings",
-        "_session_mappings",
-    )
-
-    def __init__(
-        self,
-        *,
-        session_mappings: tuple[tuple[str, str, str | None, str | None], ...],
-        frontchannel_bindings: Mapping[tuple[str, str, str], str],
-        clock: Callable[[], datetime] | None = None,
-    ) -> None:
-        """Initialize fixed secret-free mappings and browser bindings.
-
-        Args:
-            session_mappings: ``(provider, issuer, subject, session_id)`` rows, one per local session.
-            frontchannel_bindings: Browser binding by exact provider, issuer, and provider-session tuple.
-            clock: Time source used to reject expired logout identities.
-        """
-        self._lock = Lock()
-        self._clock = (lambda: _DEFAULT_NOW) if clock is None else clock
-        self._session_mappings = session_mappings
-        self._frontchannel_bindings = dict(frontchannel_bindings)
-        self._consumed_token_ids: set[str] = set()
-        self._consumed_frontchannel_mappings: set[tuple[str, str, str]] = set()
-        self._revoked_mappings: set[int] = set()
-
-    async def consume_backchannel(self, identity: OIDCLogoutIdentity, *, now: datetime) -> int | None:
-        """Consume one token id and revoke every active exact identity mapping."""
-        if identity.expires_at <= max(now, self._clock()):
-            return None
-        async with self._lock:
-            if identity.token_id in self._consumed_token_ids:
-                return None
-            self._consumed_token_ids.add(identity.token_id)
-            revoked = 0
-            for index, (provider, issuer, subject, session_id) in enumerate(self._session_mappings):
-                if (
-                    index in self._revoked_mappings
-                    or provider != identity.provider
-                    or issuer != identity.issuer
-                    or (identity.subject is not None and subject != identity.subject)
-                    or (identity.session_id is not None and session_id != identity.session_id)
-                ):
-                    continue
-                self._revoked_mappings.add(index)
-                revoked += 1
-            return revoked
-
-    async def revoke_frontchannel(
-        self, provider: str, issuer: str, session_id: str, *, binding: str, now: datetime
-    ) -> int | None:
-        """Consume one exact browser-bound mapping and revoke its active local sessions."""
-        del now
-        key = (provider, issuer, session_id)
-        async with self._lock:
-            if key in self._consumed_frontchannel_mappings or self._frontchannel_bindings.get(key) != binding:
-                return None
-            matching_indexes = tuple(
-                index
-                for index, mapping in enumerate(self._session_mappings)
-                if mapping[0] == provider and mapping[1] == issuer and mapping[3] == session_id
-            )
-            if not matching_indexes:
-                return None
-            self._consumed_frontchannel_mappings.add(key)
-            revoked = 0
-            for index in matching_indexes:
-                if index not in self._revoked_mappings:
-                    self._revoked_mappings.add(index)
-                    revoked += 1
-            return revoked
-
-
-class InMemoryMFAStore:
-    """Atomic in-memory implementation of the MFA store contract."""
-
-    __slots__ = ("_lock", "enrollments", "events", "login_methods", "methods", "recovery_codes")
-
-    def __init__(self) -> None:
-        """Initialize isolated mutable state."""
-        self._lock = Lock()
-        self.enrollments: dict[str, PendingTOTPEnrollment] = {}
-        self.events: list[SecurityEvent] = []
-        self.login_methods: dict[str, LoginMethod] = {}
-        self.methods: dict[str, TOTPMethod] = {}
-        self.recovery_codes: dict[str, tuple[RecoveryCodeDigest, ...]] = {}
-
-    async def create_totp_enrollment(self, enrollment: "PendingTOTPEnrollment") -> None:
-        """Store one enrollment.
-
-        Args:
-            enrollment: Protected pending enrollment.
-        """
-        async with self._lock:
-            self.enrollments[enrollment.enrollment_id] = enrollment
-
-    async def get_totp_enrollment(self, enrollment_id: str) -> "PendingTOTPEnrollment | None":
-        """Load one enrollment.
-
-        Args:
-            enrollment_id: Enrollment identifier.
-
-        Returns:
-            The pending enrollment, if present.
-        """
-        return self.enrollments.get(enrollment_id)
-
-    async def activate_totp(  # noqa: PLR0913 - mirrors the atomic public protocol
-        self,
-        account_id: str,
-        enrollment_id: str,
-        *,
-        accepted_counter: int,
-        login_method: LoginMethod,
-        event: SecurityEvent,
-        now: datetime,
-    ) -> "TOTPMethod | None":
-        """Atomically consume and activate one enrollment.
-
-        Args:
-            account_id: Expected owner.
-            enrollment_id: Enrollment to consume.
-            accepted_counter: Verified initial counter.
-            login_method: Viable method committed with activation.
-            event: Durable creation event.
-            now: Commit timestamp.
-
-        Returns:
-            The active method only for the winning call.
-        """
-        async with self._lock:
-            return self._activate_totp_locked(
-                account_id,
-                enrollment_id,
-                accepted_counter=accepted_counter,
-                login_method=login_method,
-                event=event,
-                now=now,
-            )
-
-    async def activate_totp_with_recovery_codes(  # noqa: PLR0913 - mirrors the atomic public protocol
-        self,
-        account_id: str,
-        enrollment_id: str,
-        *,
-        accepted_counter: int,
-        codes: tuple[RecoveryCodeDigest, ...],
-        login_method: LoginMethod,
-        event: SecurityEvent,
-        now: datetime,
-    ) -> TOTPMethod | None:
-        """Atomically activate one enrollment and replace recovery codes."""
-        async with self._lock:
-            return self._activate_totp_locked(
-                account_id,
-                enrollment_id,
-                accepted_counter=accepted_counter,
-                login_method=login_method,
-                event=event,
-                now=now,
-                codes=codes,
-            )
-
-    async def get_totp_method(self, account_id: str, method_id: str) -> "TOTPMethod | None":
-        """Load an owner-checked active method.
-
-        Args:
-            account_id: Expected owner.
-            method_id: Method identifier.
-
-        Returns:
-            The active method only for its owner.
-        """
-        method = self.methods.get(method_id)
-        return method if method is not None and method.account_id == account_id else None
-
-    async def advance_totp_counter(self, method_id: str, *, accepted_counter: int, now: datetime) -> bool:
-        """Atomically advance a strictly monotonic TOTP counter.
-
-        Args:
-            method_id: Method identifier.
-            accepted_counter: Verified counter.
-            now: Commit timestamp.
-
-        Returns:
-            Whether this call won the monotonic update.
-        """
-        async with self._lock:
-            method = self.methods.get(method_id)
-            if method is None or accepted_counter <= method.last_accepted_counter:
-                return False
-            self.methods[method_id] = replace(method, last_accepted_counter=accepted_counter, last_used_at=now)
-            return True
-
-    async def replace_recovery_codes(
-        self, account_id: str, codes: "tuple[RecoveryCodeDigest, ...]", *, now: datetime
-    ) -> None:
-        """Atomically replace an account's complete digest set.
-
-        Args:
-            account_id: Owning account.
-            codes: Complete replacement set.
-            now: Commit timestamp, accepted for protocol parity.
-        """
-        del now
-        async with self._lock:
-            self.recovery_codes[account_id] = tuple(code for code in codes if code.account_id == account_id)
-
-    async def consume_recovery_code(self, account_id: str, digest: bytes, *, now: datetime) -> bool:
-        """Atomically compare and consume one recovery digest.
-
-        Args:
-            account_id: Expected owner.
-            digest: Presented HMAC digest.
-            now: Commit timestamp, accepted for protocol parity.
-
-        Returns:
-            Whether this call consumed one matching digest.
-        """
-        del now
-        async with self._lock:
-            codes = self.recovery_codes.get(account_id, ())
-            match = next((code for code in codes if compare_digest(code.digest, digest)), None)
-            if match is None:
-                return False
-            self.recovery_codes[account_id] = tuple(code for code in codes if code is not match)
-            return True
-
-    def _activate_totp_locked(  # noqa: PLR0913 - shares the atomic public protocol parameters
-        self,
-        account_id: str,
-        enrollment_id: str,
-        *,
-        accepted_counter: int,
-        login_method: LoginMethod,
-        event: SecurityEvent,
-        now: datetime,
-        codes: tuple[RecoveryCodeDigest, ...] | None = None,
-    ) -> TOTPMethod | None:
-        enrollment = self.enrollments.get(enrollment_id)
-        if enrollment is None or enrollment.account_id != account_id or enrollment.expires_at <= now:
-            return None
-        del self.enrollments[enrollment_id]
-        method = TOTPMethod(
-            method_id=enrollment.method_id,
-            account_id=account_id,
-            protected_secret=enrollment.protected_secret,
-            policy=enrollment.policy,
-            last_accepted_counter=accepted_counter,
-            created_at=now,
-        )
-        self.methods[method.method_id] = method
-        if codes is not None:
-            self.recovery_codes[account_id] = tuple(codes)
-        self.login_methods[login_method.method_id] = login_method
-        self.events.append(event)
-        return method
-
-
-class InMemoryWebAuthnChallengeStore:
-    """Atomic in-memory digest-only WebAuthn challenge store."""
-
-    __slots__ = ("_lock", "challenges")
-
-    def __init__(self) -> None:
-        """Initialize isolated mutable state."""
-        self._lock = Lock()
-        self.challenges: dict[bytes, WebAuthnChallenge] = {}
-
-    async def put(self, challenge: "WebAuthnChallenge") -> None:
-        """Store one digest-only challenge.
-
-        Args:
-            challenge: Bound challenge state.
-        """
-        async with self._lock:
-            self.challenges[challenge.challenge_digest] = challenge
-
-    async def consume(
-        self, challenge_digest: bytes, *, binding_digest: bytes, purpose: str, now: datetime
-    ) -> "WebAuthnChallenge | None":
-        """Atomically burn and return one exact challenge.
-
-        Args:
-            challenge_digest: Presented challenge digest.
-            binding_digest: Current transport binding digest.
-            purpose: Expected ceremony.
-            now: Consumption time.
-
-        Returns:
-            The record only for the winning exact match.
-        """
-        async with self._lock:
-            challenge = self.challenges.pop(challenge_digest, None)
-            if (
-                challenge is None
-                or not compare_digest(challenge.binding_digest, binding_digest)
-                or challenge.purpose != purpose
-                or challenge.expires_at <= now
-            ):
-                return None
-            return challenge
-
-
-class InMemoryPasskeyStore:
-    """Atomic in-memory passkey credential store."""
-
-    __slots__ = ("_lock", "credentials", "events", "login_methods")
-
-    def __init__(self) -> None:
-        """Initialize isolated mutable state."""
-        self._lock = Lock()
-        self.credentials: dict[bytes, PasskeyCredential] = {}
-        self.events: list[SecurityEvent] = []
-        self.login_methods: dict[str, LoginMethod] = {}
-
-    async def add_credential(
-        self, credential: "PasskeyCredential", *, login_method: LoginMethod, event: SecurityEvent
-    ) -> bool:
-        """Atomically register a credential, login method, and event.
-
-        Args:
-            credential: Verified credential.
-            login_method: Viable method committed with the credential.
-            event: Durable creation event.
-
-        Returns:
-            Whether it was absent and added.
-        """
-        async with self._lock:
-            if credential.credential_id in self.credentials:
-                return False
-            self.credentials[credential.credential_id] = credential
-            self.login_methods[login_method.method_id] = login_method
-            self.events.append(event)
-            return True
-
-    async def get_credential(self, credential_id: bytes) -> "PasskeyCredential | None":
-        """Load one credential.
-
-        Args:
-            credential_id: Binary credential identifier.
-
-        Returns:
-            The credential, if present.
-        """
-        return self.credentials.get(credential_id)
-
-    async def record_assertion(  # noqa: PLR0913 - mirrors the explicit atomic public protocol
-        self,
-        credential_id: bytes,
-        *,
-        expected_version: int,
-        sign_count: int,
-        backup_eligible: bool,
-        backup_state: bool,
-        clone_risk: bool,
-        now: datetime,
-    ) -> "PasskeyAssertionStatus":
-        """Atomically record one verified assertion.
-
-        Args:
-            credential_id: Credential to update.
-            expected_version: Optimistic version.
-            sign_count: Verified new signature counter.
-            backup_eligible: Immutable BE flag.
-            backup_state: Current BS flag.
-            clone_risk: Whether the counter signaled possible cloning.
-            now: Commit timestamp.
-
-        Returns:
-            Structured record, conflict, or clone-risk status.
-        """
-        async with self._lock:
-            credential = self.credentials.get(credential_id)
-            if (
-                credential is None
-                or credential.version != expected_version
-                or credential.backup_eligible != backup_eligible
-            ):
-                return PasskeyAssertionStatus.CONFLICT
-            self.credentials[credential_id] = replace(
-                credential,
-                sign_count=sign_count,
-                backup_state=backup_state,
-                suspect=credential.suspect or clone_risk,
-                last_used_at=now,
-                version=credential.version + 1,
-            )
-            return PasskeyAssertionStatus.CLONE_RISK if clone_risk else PasskeyAssertionStatus.RECORDED
-
-    async def list_credentials(self, account_id: str) -> "tuple[PasskeyCredential, ...]":
-        """List an account's credentials.
-
-        Args:
-            account_id: Owning account.
-
-        Returns:
-            Stable credential snapshot.
-        """
-        return tuple(value for value in self.credentials.values() if value.account_id == account_id)
-
-    async def rename_credential(
-        self, account_id: str, credential_id: bytes, display_name: str
-    ) -> "PasskeyCredential | None":
-        """Atomically rename one owner-checked credential.
-
-        Args:
-            account_id: Expected owner.
-            credential_id: Credential identifier.
-            display_name: Replacement metadata.
-
-        Returns:
-            Updated credential, or ``None``.
-        """
-        async with self._lock:
-            credential = self.credentials.get(credential_id)
-            if credential is None or credential.account_id != account_id:
-                return None
-            updated = replace(credential, display_name=display_name, version=credential.version + 1)
-            self.credentials[credential_id] = updated
-            return updated
-
-
-class InMemoryMFALoginChallengeStore:
-    """Atomic in-memory digest-only MFA login challenge store."""
-
-    __slots__ = ("_lock", "challenges")
-
-    def __init__(self) -> None:
-        """Initialize isolated mutable state."""
-        self._lock = Lock()
-        self.challenges: dict[bytes, MFALoginChallenge] = {}
-
-    async def put(self, challenge: "MFALoginChallenge") -> None:
-        """Store one pending digest-only challenge.
-
-        Args:
-            challenge: Pending second-factor state.
-        """
-        async with self._lock:
-            self.challenges[challenge.challenge_digest] = challenge
-
-    async def consume(
-        self, challenge_digest: bytes, *, account_id: str, security_epoch: int, now: datetime
-    ) -> "MFALoginChallenge | None":
-        """Atomically burn and return one exact, current challenge.
-
-        Args:
-            challenge_digest: Presented challenge digest.
-            account_id: Expected local account.
-            security_epoch: Expected current account epoch.
-            now: Consumption time.
-
-        Returns:
-            The record only for the winning exact, unexpired match.
-        """
-        async with self._lock:
-            challenge = self.challenges.pop(challenge_digest, None)
-            if (
-                challenge is None
-                or challenge.account_id != account_id
-                or challenge.security_epoch != security_epoch
-                or challenge.expires_at <= now
-            ):
-                return None
-            return challenge
-
-
-class InMemoryStepUpStore:
-    """Atomic in-memory digest-only step-up store."""
-
-    __slots__ = ("_lock", "grants")
-
-    def __init__(self) -> None:
-        """Initialize isolated mutable state."""
-        self._lock = Lock()
-        self.grants: dict[bytes, StepUpGrantState] = {}
-
-    async def put(self, record: "StepUpGrantState") -> None:
-        """Store one grant record.
-
-        Args:
-            record: Digest-only grant.
-        """
-        async with self._lock:
-            self.grants[record.grant_digest] = record
-
-    async def consume(  # noqa: PLR0913 - mirrors the exact atomic public protocol
-        self,
-        grant_digest: bytes,
-        *,
-        principal_id: str,
-        security_epoch: int,
-        purpose: str,
-        transport_digest: bytes,
-        now: datetime,
-    ) -> "StepUpGrantState | None":
-        """Atomically burn and return one exact current grant.
-
-        Args:
-            grant_digest: Presented grant digest.
-            principal_id: Expected principal.
-            security_epoch: Expected current epoch.
-            purpose: Expected protected action.
-            transport_digest: Expected transport binding digest.
-            now: Consumption time.
-
-        Returns:
-            The record only for the winning exact match.
-        """
-        async with self._lock:
-            record = self.grants.pop(grant_digest, None)
-            if (
-                record is None
-                or record.principal_id != principal_id
-                or record.security_epoch != security_epoch
-                or record.purpose != purpose
-                or not compare_digest(record.transport_digest, transport_digest)
-                or record.expires_at <= now
-            ):
-                return None
-            return record
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def _single_winner(contenders: Sequence[Callable[[], Awaitable[bool]]]) -> int:
+    return sum(outcome is True for outcome in await _run_concurrent(contenders))

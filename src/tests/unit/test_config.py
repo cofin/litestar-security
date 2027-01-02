@@ -6,14 +6,17 @@ from dataclasses import FrozenInstanceError, fields
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import msgspec
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.memory import MemoryStore
 
 import litestar_security
 from litestar_security.providers.iap import GoogleIAPConfig
+from litestar_security.providers.jwt import OpaqueTokenClaims, OpaqueTokenSlot
+from litestar_security.providers.oidc import ServiceTokenConfig
 from litestar_security.schema import WirePolicy
 
 _TESTS_ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +48,13 @@ def test_security_config_declares_its_fields_in_order() -> None:
         "exclude_opt_key",
         "exclude",
         "require_default",
+        "secret",
+        "store",
+        "accounts",
+        "credentials",
+        "sessions",
+        "refresh_tokens",
+        "invitations",
         "local_auth",
         "local_jwks",
         "oauth",
@@ -53,17 +63,25 @@ def test_security_config_declares_its_fields_in_order() -> None:
         "passkeys",
         "api_key",
         "iap",
-        "service_token",
+        "bearer",
+        "http_client",
         "headers",
         "websocket",
         "authorization_resolver",
         "jwks_providers",
         "jwks_warmup_failure",
-        "wire_rename",
-        "wire_forbid_unknown_fields",
+        "wire",
         "raised_error_schema",
+        "on_notify",
+        "on_login",
+        "on_register",
+        "on_oauth_link",
     )
-    assert tuple(field.name for field in fields(config)) == expected_fields
+    field_names = tuple(field.name for field in fields(config))
+    assert field_names == expected_fields
+    assert "service_token" not in field_names
+    assert "wire_rename" not in field_names
+    assert "wire_forbid_unknown_fields" not in field_names
 
 
 class _IAPJWKS:
@@ -102,8 +120,9 @@ def test_security_config_keeps_one_iap_config_and_freezes_a_sequence() -> None:
     many = litestar_security.SecurityConfig(iap=[single, second, third])
     custom_sequence = litestar_security.SecurityConfig(iap=UserList([single, second]))
 
+    assert litestar_security.SecurityConfig().iap == ()
     assert litestar_security.SecurityConfig().iap_configs == ()
-    assert one.iap is single
+    assert one.iap == (single,)
     assert one.iap_configs == (single,)
     assert one.jwks_providers == (shared,)
     assert many.iap == (single, second, third)
@@ -143,8 +162,7 @@ def test_security_config_reads_iap_configs_assigned_after_construction() -> None
 @pytest.mark.parametrize(
     "value",
     [
-        [],
-        (),
+        None,
         [object()],
         [SimpleNamespace(name="only-a-name", header_name=None)],
         [SimpleNamespace(name="first", header_name="X-First"), SimpleNamespace(name="second", header_name="X-Second")],
@@ -183,28 +201,153 @@ def test_raised_error_schema_rejects_invalid_fields(schema: object, media_type: 
 def test_security_config_wire_casing_defaults_to_snake_case_and_strict() -> None:
     config = litestar_security.SecurityConfig()
 
-    assert config.wire_rename is None
-    assert config.wire_forbid_unknown_fields is True
+    assert config.wire == WirePolicy()
     assert config.wire_policy() == WirePolicy()
 
 
 @pytest.mark.parametrize("rename", ["lower", "upper", "camel", "pascal", "kebab", str.upper])
 def test_security_config_accepts_every_supported_wire_rename_strategy(rename: object) -> None:
-    config = litestar_security.SecurityConfig(wire_rename=cast("Any", rename))
+    policy = WirePolicy(rename=cast("Any", rename))
+    config = litestar_security.SecurityConfig(wire=policy)
 
-    assert config.wire_policy() == WirePolicy(rename=cast("Any", rename))
-
-
-@pytest.mark.parametrize("rename", ["snake", "", object(), 5, True])
-def test_security_config_rejects_an_unsupported_wire_rename_strategy(rename: object) -> None:
-    with pytest.raises(ImproperlyConfiguredException, match="Wire rename strategy"):
-        litestar_security.SecurityConfig(wire_rename=cast("Any", rename))
+    assert config.wire_policy() == policy
 
 
-@pytest.mark.parametrize("forbid", [object(), 1, None])
-def test_security_config_rejects_a_non_boolean_wire_strictness(forbid: object) -> None:
-    with pytest.raises(ImproperlyConfiguredException, match="Wire unknown-field policy"):
-        litestar_security.SecurityConfig(wire_forbid_unknown_fields=cast("Any", forbid))
+@pytest.mark.parametrize("wire", [object(), "camel", None])
+def test_security_config_rejects_invalid_wire_policy(wire: object) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="Wire policy"):
+        litestar_security.SecurityConfig(wire=cast("Any", wire))
+
+
+@pytest.mark.parametrize("removed_kwarg", ["service_token", "wire_rename", "wire_forbid_unknown_fields"])
+def test_security_config_removes_legacy_fields(removed_kwarg: str) -> None:
+    with pytest.raises(TypeError):
+        litestar_security.SecurityConfig(**cast("Any", {removed_kwarg: None}))
+
+
+class _FakeHTTPTransport:
+    async def send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        data: dict[str, str] | None = None,
+        json_body: object | None = None,
+        sni_hostname: str | None = None,
+        maximum_bytes: int,
+    ) -> None:
+        del method, url, headers, data, json_body, sni_hostname, maximum_bytes
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FakeOpaqueVerifier:
+    async def verify(self, _token: str, *, now: object) -> OpaqueTokenClaims:
+        del now
+        return OpaqueTokenClaims(subject="user-1")
+
+
+class _FakeResolver:
+    async def resolve(self, _claims: object) -> None:
+        return None
+
+
+def test_security_config_accepts_unified_runtime_fields_and_collects_bearer_jwks() -> None:
+    jwks = _IAPJWKS()
+    service_cfg = ServiceTokenConfig(
+        issuer="https://id.example.com",
+        audiences=frozenset({"service-api"}),
+        allowed_algorithms=frozenset({"ES256"}),
+        jwks=cast("Any", jwks),
+        jwks_uri="https://id.example.com/jwks",
+    )
+    opaque_slot = OpaqueTokenSlot(name="opaque", verifier=cast("Any", _FakeOpaqueVerifier()))
+    transport = _FakeHTTPTransport()
+
+    config = litestar_security.SecurityConfig(
+        secret=b"x" * 32,
+        store="custom",
+        bearer=[service_cfg, opaque_slot],
+        wire=WirePolicy(rename="camel"),
+        http_client=cast("Any", transport),
+    )
+
+    assert isinstance(config.secret, litestar_security.SecretKeyRing)
+    assert config.store == "custom"
+    assert config.bearer == (service_cfg, opaque_slot)
+    assert config.bearer_sources == (service_cfg, opaque_slot)
+    assert config.jwks_providers == (jwks,)
+    assert config.wire_policy() == WirePolicy(rename="camel")
+    assert config.http_client is transport
+
+
+def test_security_config_normalizes_single_bearer_item_and_pair() -> None:
+    opaque_slot = OpaqueTokenSlot(name="opaque", verifier=cast("Any", _FakeOpaqueVerifier()))
+    resolver = _FakeResolver()
+
+    assert litestar_security.SecurityConfig(bearer=opaque_slot).bearer == (opaque_slot,)
+    assert litestar_security.SecurityConfig(bearer=(opaque_slot, cast("Any", resolver))).bearer == (
+        (opaque_slot, resolver),
+    )
+    assert litestar_security.SecurityConfig(store=MemoryStore()).store is not None
+
+
+@pytest.mark.parametrize("secret", [b"short", "x" * 32, bytearray(b"x" * 32), 123])
+def test_security_config_rejects_invalid_secret(secret: object) -> None:
+    with pytest.raises(ImproperlyConfiguredException):
+        litestar_security.SecurityConfig(secret=cast("Any", secret))
+
+
+@pytest.mark.parametrize("store", ["", "   ", 123, object()])
+def test_security_config_rejects_invalid_store(store: object) -> None:
+    with pytest.raises(ImproperlyConfiguredException):
+        litestar_security.SecurityConfig(store=cast("Any", store))
+
+
+def test_security_config_rejects_invalid_http_client() -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="HTTPTransport"):
+        litestar_security.SecurityConfig(http_client=cast("Any", object()))
+
+
+@pytest.mark.parametrize(
+    "bearer",
+    [
+        "bad",
+        b"bad",
+        123,
+        [object()],
+        (OpaqueTokenSlot(name="opaque", verifier=cast("Any", _FakeOpaqueVerifier())), "bad"),
+        (object(), _FakeResolver()),
+    ],
+)
+def test_security_config_rejects_invalid_bearer_sources(bearer: object) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="Bearer sources"):
+        litestar_security.SecurityConfig(bearer=cast("Any", bearer))
+
+
+@pytest.mark.parametrize("hook_name", ["on_notify", "on_login", "on_register", "on_oauth_link"])
+def test_security_config_rejects_sync_lifecycle_hooks(hook_name: str) -> None:
+    def sync_hook(*_args: object) -> None:
+        return None
+
+    with pytest.raises(ImproperlyConfiguredException, match="async callback"):
+        litestar_security.SecurityConfig(**cast("Any", {hook_name: sync_hook}))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"route_prefix": "relative"}, "MFA route prefix"),
+        ({"step_up_factors": {"custom": lambda *_args: None}}, "async callback"),
+        ({"step_up_purposes": {"delete": ["totp"]}}, "frozenset"),
+        ({"recovery_peppers": "not-a-sequence"}, "recovery_peppers"),
+    ],
+)
+def test_mfa_config_validates_deferred_fields(kwargs: dict[str, object], match: str) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match=match):
+        litestar_security.MFAConfig(**cast("Any", kwargs))
 
 
 def test_wire_policy_is_frozen_slotted_and_hashable() -> None:
@@ -272,6 +415,32 @@ def test_every_wire_schema_in_the_tree_shares_one_casing_and_strictness_policy()
         assert strict is (schema.__name__ not in tolerant), schema.__name__
 
 
+def test_wire_struct_redacts_declared_fields_without_exposing_classvar() -> None:
+    """Verify ``_redacted_fields`` redacts non-None values and stays off the wire."""
+
+    class _SecretProbe(litestar_security.WireStruct, frozen=True):
+        _redacted_fields: ClassVar[frozenset[str]] = frozenset({"secret", "opt"})
+
+        label: str
+        secret: str
+        opt: str | None = None
+
+    class _PlainProbe(litestar_security.WireStruct, frozen=True):
+        label: str
+
+    placeholder = "test-token-placeholder"
+    opt_value = "test-opt-placeholder"
+    redacted = _SecretProbe(label="visible", secret=placeholder)
+    both_set = _SecretProbe(label="visible", secret=placeholder, opt=opt_value)
+    plain = _PlainProbe(label="visible")
+
+    assert "_redacted_fields" not in _SecretProbe.__struct_fields__
+    assert msgspec.json.encode(redacted) == b'{"label":"visible","secret":"test-token-placeholder","opt":null}'
+    assert repr(redacted) == "_SecretProbe(label='visible', secret=<redacted>, opt=None)"
+    assert repr(both_set) == "_SecretProbe(label='visible', secret=<redacted>, opt=<redacted>)"
+    assert repr(plain) == "_PlainProbe(label='visible')"
+
+
 def test_wire_struct_is_frozen_strict_and_never_renamed() -> None:
     class _Probe(litestar_security.WireStruct, frozen=True):
         account_identifier: str
@@ -326,6 +495,21 @@ def test_pyproject_configures_pytest_anyio_auto_mode() -> None:
     assert anyio_modes == ['"auto"']
 
 
+def test_pyproject_omits_empty_oauth_extra() -> None:
+    """Verify ``pyproject.toml`` does not declare an empty ``oauth`` optional extra."""
+    pyproject = (_TESTS_ROOT.parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    in_optional_deps = False
+    extras: list[str] = []
+    for raw_line in pyproject.splitlines():
+        line = raw_line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_optional_deps = line == "[project.optional-dependencies]"
+        elif in_optional_deps and "=" in line:
+            extras.append(line.partition("=")[0].strip())
+    assert "oauth" not in extras
+    assert extras == ["argon2", "cli", "httpx", "httpx2", "mfa", "passkeys"]
+
+
 @pytest.mark.parametrize("suite", ["unit", "integration", "examples"])
 def test_active_test_suites_omit_explicit_anyio_markers(suite: str) -> None:
     """Verify ``anyio_mode = 'auto'`` avoids redundant ``@pytest.mark.anyio`` decorators."""
@@ -342,5 +526,5 @@ def test_anyio_marker_detector_flags_decorated_functions() -> None:
     downstream_test = _TESTS_ROOT / "fixtures" / "downstream_consumer" / "tests" / "test_backend.py"
     assert _anyio_marked_functions(downstream_test) == [
         "test_backend_passes_the_imported_conformance_scenario",
-        "test_non_api_key_conformance_scenario_is_importable",
+        "test_unified_conformance_scenarios_are_importable",
     ]

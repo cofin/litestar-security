@@ -45,6 +45,7 @@ from litestar_security.accounts._operations import (
     SESSION_REVOKE,
 )
 from litestar_security.accounts._records import SecurityEvent
+from litestar_security.accounts._stores import AccountStore
 from litestar_security.authentication import (
     Authenticated,
     InvalidCredentials,
@@ -63,20 +64,19 @@ if TYPE_CHECKING:
 __all__ = (
     "CreateSessionCommand",
     "NativeSessionAuth",
-    "NativeSessionStore",
     "ResolvedUserAuthSession",
     "SessionAuthentication",
     "SessionBindingConfig",
     "SessionBindingProof",
     "SessionRebindPlan",
-    "SessionRegistry",
+    "SessionStore",
     "SessionSummary",
     "UserAuthSession",
-    "UserAuthSessionResolver",
 )
 
 
 UserT = TypeVar("UserT")
+UserT_co = TypeVar("UserT_co", covariant=True)
 
 
 _EMPTY_DISPLAY_METADATA: "Mapping[str, str]" = FrozenDict({})
@@ -170,7 +170,8 @@ class SessionBindingConfig:
         if secure_value.__class__ is not bool:
             msg = "Session binding Secure setting must be boolean"
             raise ImproperlyConfiguredException(detail=msg)
-        if config.same_site not in {"lax", "strict", "none"}:
+        same_site_value: object = config.same_site
+        if same_site_value not in {"lax", "strict", "none"}:
             msg = "Session binding SameSite must be lax, strict, or none"
             raise ImproperlyConfiguredException(detail=msg)
         if allow_insecure_value.__class__ is not bool:
@@ -329,6 +330,10 @@ class UserAuthSession:
     last_seen_at: "datetime"
     expires_at: "datetime"
     display_metadata: "Mapping[str, str]" = field(default_factory=lambda: _EMPTY_DISPLAY_METADATA)
+    external_provider: str | None = None
+    external_issuer: str | None = None
+    external_subject: str | None = None
+    external_sid: str | None = None
 
     def __post_init__(self) -> None:
         """Validate authoritative record state and freeze safe display metadata."""
@@ -354,6 +359,9 @@ class UserAuthSession:
         ):
             msg = "Session record is invalid"
             raise ValueError(msg)
+        _validate_external_binding(
+            self.external_provider, self.external_issuer, self.external_subject, self.external_sid
+        )
         object.__setattr__(self, "created_at", created_at)
         object.__setattr__(self, "authenticated_at", authenticated_at)
         object.__setattr__(self, "last_seen_at", last_seen_at)
@@ -374,6 +382,10 @@ class CreateSessionCommand:
     authenticated_at: "datetime"
     expires_at: "datetime"
     display_metadata: "Mapping[str, str]" = field(default_factory=lambda: _EMPTY_DISPLAY_METADATA)
+    external_provider: str | None = None
+    external_issuer: str | None = None
+    external_subject: str | None = None
+    external_sid: str | None = None
 
     def __post_init__(self) -> None:
         """Validate atomic creation material and freeze safe display metadata."""
@@ -398,6 +410,9 @@ class CreateSessionCommand:
         ):
             msg = "Session creation command is invalid"
             raise ValueError(msg)
+        _validate_external_binding(
+            self.external_provider, self.external_issuer, self.external_subject, self.external_sid
+        )
         object.__setattr__(self, "created_at", created_at)
         object.__setattr__(self, "authenticated_at", authenticated_at)
         object.__setattr__(self, "expires_at", expires_at)
@@ -464,8 +479,8 @@ class SessionSummary:
 
 
 @runtime_checkable
-class SessionRegistry(Protocol):
-    """Atomic authenticated-session inventory and revocation boundary."""
+class SessionStore(Protocol[UserT_co]):
+    """Consolidated durable session store with OIDC external session revocation."""
 
     async def create(self, command: CreateSessionCommand, *, event: "SecurityEvent") -> UserAuthSession:
         """Create a registry record with its durable event.
@@ -588,6 +603,30 @@ class SessionRegistry(Protocol):
         """
         ...  # pragma: no cover
 
+    async def revoke_by_external_sid(
+        self,
+        *,
+        provider: str,
+        issuer: str,
+        subject: str | None = None,
+        external_sid: str | None = None,
+        event: "SecurityEvent",
+    ) -> int:
+        """Revoke active sessions matching the external OIDC identity or session ID.
+
+        Args:
+            provider: External provider key bound to the session.
+            issuer: External issuer identifier bound to the session.
+            subject: Optional external subject identifier to match.
+            external_sid: Optional external session identifier (``sid``) to match.
+            event: The audit event to commit with the revocations. Rejecting it
+                must fail them.
+
+        Returns:
+            The number of active sessions revoked.
+        """
+        ...  # pragma: no cover
+
 
 @dataclass(frozen=True, slots=True)
 class ResolvedUserAuthSession(Generic[UserT]):
@@ -597,79 +636,36 @@ class ResolvedUserAuthSession(Generic[UserT]):
     account: "LocalAccountState[UserT]"
 
 
-@runtime_checkable
-class UserAuthSessionResolver(Protocol[UserT]):
-    """Resolve the complete authoritative session state in one consistent read."""
-
-    async def resolve_user_auth_session(
-        self, session_id: str, account_id: str, *, now: datetime
-    ) -> "ResolvedUserAuthSession[UserT] | None":
-        """Load a session and its account from one consistent snapshot.
-
-        Implementations must bind both returned values to the requested identifiers
-        and must not return stale account epoch or activation state.
-
-        Args:
-            session_id: Session identifier presented by the client.
-            account_id: Account identifier embedded in the session payload.
-            now: Authoritative UTC time for expiry-aware storage queries.
-
-        Returns:
-            The consistent session and account state, or ``None`` for invalid credentials.
-
-        Raises:
-            Exception: When authoritative storage is unavailable.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class NativeSessionStore(SessionRegistry, Protocol[UserT]):
-    """Combined account, epoch, and session capabilities for native authentication."""
-
-    async def get_by_id(self, account_id: str) -> "LocalAccountState[UserT] | None":
-        """Load one local account projection.
-
-        Args:
-            account_id: The account named by the session.
-
-        Returns:
-            The account projection, or ``None`` when the account no longer exists.
-        """
-        ...  # pragma: no cover
-
-    async def current_epoch(self, account_id: str) -> int | None:
-        """Load the authoritative account security epoch.
-
-        Args:
-            account_id: The account whose epoch to read.
-
-        Returns:
-            The current epoch, or ``None`` when the account does not exist.
-        """
-        ...  # pragma: no cover
-
-
 @dataclass(slots=True)
 class NativeSessionAuth(Generic[UserT]):
     """Native Litestar session mechanism and fixation-resistant lifecycle service."""
 
-    accounts: NativeSessionStore[UserT] = field(repr=False)
+    accounts: AccountStore[UserT] = field(repr=False)
     binding: SessionBindingConfig = field(repr=False)
-    resolver: UserAuthSessionResolver[UserT] | None = field(default=None, repr=False)
     clock: "Callable[[], datetime]" = field(default=lambda: datetime.now(timezone.utc), repr=False, compare=False)
     entropy: "Callable[[int], bytes]" = field(default=token_bytes, repr=False, compare=False)
     event_ids: "Callable[[], str]" = field(default=lambda: encode_random(token_bytes(16)), repr=False, compare=False)
+    sessions: SessionStore[UserT] | None = field(default=None, repr=False)
     name: str = field(default="session", init=False)
     slot: str = field(default="session", init=False)
     participates_by_default: bool = field(default=True, init=False)
 
     def __post_init__(self) -> None:
-        """Validate the combined account, epoch, registry, and customization ports."""
-        self._validate_native_session_store(self.accounts)
-        if self.resolver is not None and not callable(getattr(self.resolver, "resolve_user_auth_session", None)):
-            msg = "Native session resolver must implement resolve_user_auth_session"
+        """Validate account store, session store, binding, and customization hooks."""
+        accounts_value: object = object.__getattribute__(self, "accounts")
+        sessions_value: object = object.__getattribute__(self, "sessions")
+        if not isinstance(accounts_value, AccountStore):
+            msg = "Native session accounts must implement AccountStore"
             raise ImproperlyConfiguredException(detail=msg)
+        resolved_sessions: object = cast("object", accounts_value) if sessions_value is None else sessions_value
+        if not isinstance(resolved_sessions, SessionStore):
+            msg = (
+                "Native session accounts must implement AccountStore and SessionStore when sessions is omitted"
+                if sessions_value is None
+                else "Native session store must implement SessionStore"
+            )
+            raise ImproperlyConfiguredException(detail=msg)
+        self.sessions = cast("SessionStore[UserT]", resolved_sessions)
         if self.binding.__class__ is not SessionBindingConfig:
             msg = "Native session binding must be SessionBindingConfig"
             raise ImproperlyConfiguredException(detail=msg)
@@ -722,20 +718,13 @@ class NativeSessionAuth(Generic[UserT]):
             self._clear_local_state(connection.scope)
             return InvalidCredentials()
         authentication = credential.authentication
+        active_sessions = cast("SessionStore[UserT]", self.sessions)
         try:
             now = aware_utc_time(self.clock())
-            if self.resolver is None:
-                record = await self.accounts.get(authentication.session_id)
-                account = await self.accounts.get_by_id(authentication.account_id)
-                current_epoch = await self.accounts.current_epoch(authentication.account_id)
-            else:
-                resolved = await self.resolver.resolve_user_auth_session(
-                    authentication.session_id, authentication.account_id, now=now
-                )
-                record = resolved.session if resolved is not None else None
-                account = resolved.account if resolved is not None else None
-                current_epoch = account.security_epoch if account is not None else None
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+            record = await active_sessions.get(authentication.session_id)
+            account = await self.accounts.get_by_id(authentication.account_id)
+            current_epoch = await self.accounts.current_epoch(authentication.account_id)
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if (
             record is None
@@ -748,9 +737,9 @@ class NativeSessionAuth(Generic[UserT]):
             return InvalidCredentials()
         if now - record.last_seen_at >= self.binding.touch_interval:
             try:
-                await self.accounts.touch(record.session_id, now=now)
-            except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
-                _LOGGER.error("Session last-seen update failed")  # noqa: TRY400 - omit untrusted exception details
+                await active_sessions.touch(record.session_id, now=now)
+            except Exception:  # noqa: BLE001
+                _LOGGER.error("Session last-seen update failed")  # noqa: TRY400
         return Authenticated(
             claims=account,
             evidence=AuthenticationEvidence(
@@ -787,6 +776,10 @@ class NativeSessionAuth(Generic[UserT]):
         evidence: AuthenticationEvidence | None = None,
         display_metadata: Mapping[str, str] = _EMPTY_DISPLAY_METADATA,
         now: datetime | None = None,
+        external_provider: str | None = None,
+        external_issuer: str | None = None,
+        external_subject: str | None = None,
+        external_sid: str | None = None,
     ) -> SessionAuthentication | VerificationUnavailable:
         """Create or atomically rebind authenticated state and reveal one binding cookie.
 
@@ -799,6 +792,10 @@ class NativeSessionAuth(Generic[UserT]):
             evidence: Verified method and trait evidence used to create the session.
             display_metadata: Application-supplied fields to show in the session list.
             now: Override the clock, for tests and replayable establishment.
+            external_provider: Optional external OIDC provider key to bind.
+            external_issuer: Optional external OIDC issuer identifier to bind.
+            external_subject: Optional external OIDC subject identifier to bind.
+            external_sid: Optional external OIDC session identifier to bind.
 
         Returns:
             The established session and its reveal-once binding token, or
@@ -807,6 +804,7 @@ class NativeSessionAuth(Generic[UserT]):
         session = self._writable_http_session(connection.scope)
         if session is None or not self._valid_login_account(account):
             return VerificationUnavailable()
+        active_sessions = cast("SessionStore[UserT]", self.sessions)
         try:
             occurred_at = aware_utc_time(self.clock() if now is None else now)
             expires_at = occurred_at + timedelta(seconds=self.binding.max_age)
@@ -821,6 +819,10 @@ class NativeSessionAuth(Generic[UserT]):
                 authenticated_at=evidence.authenticated_at if evidence is not None else occurred_at,
                 expires_at=expires_at,
                 display_metadata=display_metadata,
+                external_provider=external_provider,
+                external_issuer=external_issuer,
+                external_subject=external_subject,
+                external_sid=external_sid,
             )
             prior = _decode_session_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
             event = self._event(
@@ -830,9 +832,9 @@ class NativeSessionAuth(Generic[UserT]):
                 account_id=account.account_id,
             )
             record = (
-                await self.accounts.rebind(prior.session_id, command, event=event)
+                await active_sessions.rebind(prior.session_id, command, event=event)
                 if prior is not None
-                else await self.accounts.create(command, event=event)
+                else await active_sessions.create(command, event=event)
             )
             if record is None and prior is not None:
                 create_event = self._event(
@@ -841,8 +843,8 @@ class NativeSessionAuth(Generic[UserT]):
                     outcome=OUTCOME_CREATED,
                     account_id=account.account_id,
                 )
-                record = await self.accounts.create(command, event=create_event)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+                record = await active_sessions.create(command, event=create_event)
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if record is None or not self._record_matches_command(record, command):
             return VerificationUnavailable()
@@ -885,10 +887,11 @@ class NativeSessionAuth(Generic[UserT]):
         self._clear_local_state(connection.scope)
         if authentication is None:
             return False
+        active_sessions = cast("SessionStore[UserT]", self.sessions)
         try:
             occurred_at = aware_utc_time(self.clock() if now is None else now)
             return bool(
-                await self.accounts.revoke_session_for_account(
+                await active_sessions.revoke_session_for_account(
                     authentication.account_id,
                     authentication.session_id,
                     event=self._event(
@@ -899,7 +902,7 @@ class NativeSessionAuth(Generic[UserT]):
                     ),
                 )
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
 
     async def revoke_session(
@@ -928,16 +931,17 @@ class NativeSessionAuth(Generic[UserT]):
             return VerificationUnavailable()
         if not strict_text(account_id) or not valid_identifier(session_id):
             return False
+        active_sessions = cast("SessionStore[UserT]", self.sessions)
         try:
             occurred_at = aware_utc_time(self.clock() if now is None else now)
-            revoked = await self.accounts.revoke_session_for_account(
+            revoked = await active_sessions.revoke_session_for_account(
                 account_id,
                 session_id,
                 event=self._event(
                     occurred_at, operation=SESSION_REVOKE, outcome=OUTCOME_REVOKED, account_id=account_id
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         authentication = _decode_session_authentication(session.get(_SESSION_AUTHENTICATION_KEY))
         if authentication is not None and (authentication.account_id, authentication.session_id) == (
@@ -961,7 +965,7 @@ class NativeSessionAuth(Generic[UserT]):
         """
         if not strict_text(account_id):
             return ()
-        records = await self.accounts.list_for_account(account_id)
+        records = await cast("SessionStore[UserT]", self.sessions).list_for_account(account_id)
         return tuple(
             SessionSummary(
                 session_id=record.session_id,
@@ -1038,7 +1042,7 @@ class NativeSessionAuth(Generic[UserT]):
                 binding_token=binding_token,
                 authenticated_at=occurred_at,
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
 
     async def activate_password_rebind(
@@ -1059,9 +1063,10 @@ class NativeSessionAuth(Generic[UserT]):
             self._clear_local_state(connection.scope)
             return False
         command = replace(plan.command, security_epoch=security_epoch)
+        active_sessions = cast("SessionStore[UserT]", self.sessions)
         try:
-            record = await self.accounts.get(command.session_id)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+            record = await active_sessions.get(command.session_id)
+        except Exception:  # noqa: BLE001
             record = None
         if record is None or not self._record_matches_command(record, command):
             self._clear_local_state(connection.scope)
@@ -1074,6 +1079,9 @@ class NativeSessionAuth(Generic[UserT]):
             authenticated_at=command.authenticated_at,
             expires_at=command.expires_at,
         )
+        preserved = {key: session[key] for key in self.binding.preserve_session_keys if key in session}
+        session.clear()
+        session.update(preserved)
         session[_SESSION_AUTHENTICATION_KEY] = self._encode_authentication(authentication)
         self._queue_binding_cookie(connection.scope, plan.binding_token, max_age=self.binding.max_age)
         return True
@@ -1144,7 +1152,7 @@ class NativeSessionAuth(Generic[UserT]):
         )
 
     @classmethod
-    def _valid_current_state(  # noqa: PLR0913 - explicit configuration surface; every input is named
+    def _valid_current_state(
         cls,
         authentication: SessionAuthentication,
         binding: SessionBindingProof,
@@ -1183,6 +1191,10 @@ class NativeSessionAuth(Generic[UserT]):
             and record.created_at == command.created_at
             and record.authenticated_at == command.authenticated_at
             and record.expires_at == command.expires_at
+            and record.external_provider == command.external_provider
+            and record.external_issuer == command.external_issuer
+            and record.external_subject == command.external_subject
+            and record.external_sid == command.external_sid
         )
 
     def _clear_local_state(self, scope: "Scope") -> None:
@@ -1206,12 +1218,6 @@ class NativeSessionAuth(Generic[UserT]):
             samesite=self.binding.same_site,
         )
         queue_security_response_header(scope, cookie.to_encoded_header())
-
-    @staticmethod
-    def _validate_native_session_store(value: object) -> None:
-        if not isinstance(value, NativeSessionStore):
-            msg = "Native session accounts must implement account, epoch, and session registry capabilities"
-            raise ImproperlyConfiguredException(detail=msg)
 
     def _event(self, occurred_at: datetime, *, operation: str, outcome: str, account_id: str) -> "SecurityEvent":
         event_id = self.event_ids()
@@ -1321,6 +1327,20 @@ def _decode_session_authentication(value: object) -> SessionAuthentication | Non
         )
     except (TypeError, ValueError):
         return None
+
+
+def _validate_external_binding(
+    external_provider: object, external_issuer: object, external_subject: object, external_sid: object
+) -> None:
+    fields = (external_provider, external_issuer, external_subject, external_sid)
+    if any(value is not None and not strict_text(value) for value in fields):
+        msg = "Session external identity metadata must be non-blank text"
+        raise ValueError(msg)
+    if (external_subject is not None or external_sid is not None) and (
+        external_provider is None or external_issuer is None
+    ):
+        msg = "Session external subject and sid require external provider and issuer"
+        raise ValueError(msg)
 
 
 def _freeze_display_metadata(value: Mapping[str, str]) -> "Mapping[str, str]":

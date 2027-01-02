@@ -17,40 +17,90 @@ decides where it is accepted, and an application ``authorization_resolver``
 loads scopes, roles, capabilities, teams, and tenants for the verified
 principal.
 
-OAuth transaction and token protection
+Outbound HTTP backends and transports
 --------------------------------------
 
-The in-memory OAuth references require an ``OAuthTransactionProtector`` so
-that the PKCE verifier, nonce, and refreshable provider tokens are not kept as
-plaintext. The first-party AES-256-GCM protector supplies that port to the
-transaction store and aggregate account store:
+Providers that make outbound HTTP calls (JWKS fetchers, OIDC discovery, OAuth
+providers, Sign in with Apple, and opaque token verifiers) share one pinned
+client built on :class:`~litestar_security.providers.HTTPTransport` and
+:class:`~litestar_security.providers.HTTPPolicy`. Responses return
+:class:`~litestar_security.providers.HTTPOutcome`, and validation or network
+failures raise :class:`~litestar_security.providers.HTTPTransportError`.
+
+Install an optional HTTP extra for built-in outbound requests:
+
+* ``litestar-security[httpx]`` installs ``httpx`` as the default outbound HTTP
+  backend.
+* ``litestar-security[httpx2]`` installs ``httpx2`` for opt-in
+  ``http_backend="httpx2"`` selection.
+
+Runtime availability is exposed through ``HTTPX_INSTALLED`` and
+``HTTPX2_INSTALLED`` in :mod:`litestar_security.typing`.
+
+Pass a custom :class:`~litestar_security.providers.HTTPTransport` via
+``SecurityConfig(http_client=...)`` to apply it as the default transport across
+owned outbound provider clients (OAuth providers, JWKS providers and fetchers,
+and bearer token verifiers). Clients configured with an explicit ``transport=``
+or ``http_backend=`` keep their own setting:
 
 .. code-block:: python
 
+   from litestar_security import SecurityConfig
+
+
+   security = SecurityConfig(http_client=custom_transport)
+
+Individual providers and verifiers also accept ``transport=``, ``resolver=``,
+and ``http_backend=`` directly.
+
+OAuth transaction and token protection
+--------------------------------------
+
+OAuth transactions (PKCE verifier, nonce, and callback bindings) are stored in
+the application's Litestar ``Store`` or
+:class:`~litestar_security.BaseSecurityStore` (``SecurityConfig(store=...)``,
+defaulting to ``app.stores.get(DEFAULT_STORE_NAME)`` under namespace
+``"oauth_tx"``). Durable OAuth links, grants, retained tokens, and revocation
+retry state live in ``CredentialStore`` as ``CredentialState`` rows with
+``kind="oauth"``, paired with ``AccountStore``.
+
+Pass a :class:`~litestar_security.SecretKeyRing` to ``SecurityConfig(secret=...)``
+so the plugin derives domain-separated AES-256-GCM keys and peppers for
+transactions and retained tokens automatically. When wiring
+``OAuthTransactionService`` or ``OAuthAccountService`` directly, construct an
+:class:`~litestar_security.AESGCMSecretProtector` with versioned
+:class:`~litestar_security.SecretKey` values:
+
+.. code-block:: python
+
+   from litestar_security import AESGCMSecretProtector, SecretKey
    from litestar_security.providers.oauth import (
-       AESGCMOAuthTransactionProtector,
-       MemoryOAuthAccountStore,
-       MemoryOAuthTransactionStore,
-       OAuthTransactionProtectorKey,
+       OAuthAccountService,
+       OAuthTransactionService,
    )
 
 
-   protector = AESGCMOAuthTransactionProtector(
-       active_key=OAuthTransactionProtectorKey(
+   protector = AESGCMSecretProtector(
+       active_key=SecretKey(
            "v2",
-           application_secret_store.get_bytes("oauth-transaction-protector/v2"),
+           application_secret_store.get_bytes("oauth-secret-protector/v2"),
        ),
        retained_keys=(
-           OAuthTransactionProtectorKey(
+           SecretKey(
                "v1",
-               application_secret_store.get_bytes("oauth-transaction-protector/v1"),
+               application_secret_store.get_bytes("oauth-secret-protector/v1"),
            ),
        ),
    )
-   transactions = MemoryOAuthTransactionStore(protector=protector)
-   accounts = MemoryOAuthAccountStore(
-       provider="github",
-       client_id="github-client-id",
+   transactions = OAuthTransactionService(
+       store=security_store,
+       pepper=application_secret_store.get_bytes("oauth-tx-pepper/v2"),
+       redirects=redirect_policy,
+       protector=protector,
+   )
+   accounts = OAuthAccountService(
+       account_store,
+       credential_store,
        protector=protector,
    )
 
@@ -60,14 +110,19 @@ literals. During rotation, retain the previous key before making the new key
 active, then remove it only after envelopes under the earlier version have
 expired or been replaced.
 
-An application may instead supply its own protector. Run
-:func:`~litestar_security.testing.assert_oauth_transaction_protector_conformance`
-against a fresh instance factory to verify the public protection contract.
+Run :func:`~litestar_security.testing.assert_secret_protector_conformance`
+against a fresh protector factory,
+:func:`~litestar_security.testing.assert_credential_store_conformance` against
+your ``CredentialStore`` factory, and
+:func:`~litestar_security.testing.assert_security_store_conformance` against
+your Litestar ``Store`` factory to verify these contracts.
 
-``OAuthAccountStore`` is the durable application boundary for provisioning,
-exact identity linking, grants, retained tokens, refresh compare-and-swap, and
-revocation retry staging. Implement each operation as one database transaction;
-the library ships no ORM or database-specific adapter.
+``CredentialStore`` is the shared durable boundary across passwords, TOTP,
+recovery codes, passkeys, and OAuth links. ``OAuthAccountService`` persists
+each link as a ``CredentialState`` record keyed by ``lookup_key`` and handles
+provisioning, exact identity linking, scope upgrades, refresh
+compare-and-swap, and revocation retry staging; the library ships no ORM or
+database-specific adapter.
 
 Token responses that omit ``expires_in`` produce credentials that do not
 expire: ``ProviderTokenSet.expires_at``, ``ProviderGrant.expires_at``, and
@@ -88,21 +143,93 @@ an absent expiry, and rejects malformed plaintext with ``ValueError``:
    protected = await protector.protect(encode_provider_tokens(tokens), associated_data=aad)
    restored = decode_provider_tokens(await protector.unprotect(protected, associated_data=aad))
 
-Custom ``OAuthTransactionStore`` and ``OAuthAccountStore`` implementations can
-also use ``oauth_transaction_associated_data()`` to build the domain-separated
-AEAD associated data for PKCE verifiers and nonces, and ``aware_utc()`` to
-validate and normalize timezone-aware timestamps to UTC without private
-imports.
+Custom OAuth transaction helpers can also use
+``oauth_transaction_associated_data()`` to build the domain-separated AEAD
+associated data for PKCE verifiers and nonces, and ``aware_utc()`` to validate
+and normalize timezone-aware timestamps to UTC without private imports.
 
-:func:`~litestar_security.testing.assert_oauth_account_store_conformance`
-checks retained tokens whenever a store accepts ``retain_tokens=True``: they
-must round-trip with an absent expiry, and ``replace_tokens`` and
-``discard_tokens`` must act only at the observed version.
+:func:`~litestar_security.testing.assert_credential_store_conformance` checks
+atomic ``create``, version-checked ``compare_and_update``, and final-method
+``remove`` semantics across all ``CredentialState`` rows, including retained
+OAuth token updates and absent-expiry round-trips.
 
 ``OAuthEndpointConfig.response_scope_separator`` controls how the ``scope``
 member of a token response is split. It defaults to the RFC 6749 space;
 ``GitHubOAuthProvider`` sets it to a comma to match GitHub's responses.
 Authorization requests always send space-separated scopes.
+
+Declarative providers and custom OAuth subclasses
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``providers=(...)`` to :class:`~litestar_security.providers.oauth.OAuthConfig`
+alongside ``SecurityConfig(secret=..., store=..., accounts=..., credentials=..., sessions=...)``
+so ``SecurityPlugin`` binds ``OAuthTransactionService``, ``OAuthAccountService``,
+and ``OAuthLifecycleService`` at startup. ``OAuthConfig`` accepts either
+``providers=`` or a pre-built ``oauth_service=``, never both:
+
+.. code-block:: python
+
+   from litestar_security import SecretKeyRing, SecurityConfig
+   from litestar_security.providers.oauth import (
+       GitHubOAuthProvider,
+       OAuthConfig,
+       OAuthProviderRegistration,
+       SecretStr,
+   )
+
+
+   github = GitHubOAuthProvider(
+       client_id="github-client-id",
+       client_secret=SecretStr(application_secret_store.get_str("oauth/github-secret")),
+   )
+   security = SecurityConfig(
+       secret=SecretKeyRing.from_secret(master_secret),
+       store=security_store,
+       accounts=account_store,
+       credentials=credential_store,
+       sessions=session_store,
+       oauth=OAuthConfig(
+           providers=(
+               OAuthProviderRegistration(
+                   provider=github,
+                   redirect_uri="https://app.example.com/auth/oauth/github/callback",
+                   default_scopes=frozenset({"read:user", "user:email"}),
+               ),
+           ),
+           allowed_return_to=("/", "/dashboard"),
+           failure_redirect="/login",
+       ),
+   )
+
+To integrate a custom OAuth 2.0 provider, subclass ``OAuth2Provider`` (from
+``litestar_security.providers.oauth._provider``) and override
+``fetch_identity(http, tokens)``. The base class handles authorization URLs,
+PKCE, code exchange, refresh, and scope validation:
+
+.. code-block:: python
+
+   from litestar_security.providers.oauth import (
+       OAuthProviderClient,
+       ProviderIdentity,
+       ProviderTokenSet,
+   )
+   from litestar_security.providers.oauth._provider import OAuth2Provider
+
+
+   class ExampleOAuthProvider(OAuth2Provider):
+       async def fetch_identity(
+           self, http: OAuthProviderClient, tokens: ProviderTokenSet
+       ) -> ProviderIdentity:
+           outcome = await http.exchange_pinned(
+               "GET",
+               "https://api.example.com/userinfo",
+               headers={"Authorization": f"Bearer {tokens.access_token.get_secret_value()}"},
+           )
+           ...
+
+To customize generated OAuth routes, set ``register_routes=False`` on
+``OAuthConfig`` and subclass ``OAuthController`` (from
+``litestar_security.providers.oauth._routes``) in your application routes.
 
 Callback redirects
 ~~~~~~~~~~~~~~~~~~
@@ -204,7 +331,7 @@ OAuth step-up authorization
 Link, unlink, scope-upgrade, and provider-token-management routes require a
 purpose-bound step-up grant. Use
 ``StepUpOAuthAuthorizer.from_step_up_service()`` to connect the local
-``StepUpService`` and ``SecurityEpochStore`` to ``OAuthConfig`` without
+``StepUpService`` and ``AccountStore`` to ``OAuthConfig`` without
 re-implementing request transport-binding extraction:
 
 .. code-block:: python
@@ -214,7 +341,7 @@ re-implementing request transport-binding extraction:
 
    step_up_authorizer = StepUpOAuthAuthorizer.from_step_up_service(
        step_up_service,
-       epochs=security_epoch_store,
+       epochs=account_store,
    )
 
 By default, ``from_step_up_service()`` derives the transport binding from the
@@ -291,13 +418,13 @@ configure web sign-in alongside native or external CSRF:
        redirect_uri="https://app.example.com/auth/oauth/apple/callback",
    )
 
-When ``OAuthConfig`` receives an ``OAuthLifecycleService`` with any
-``response_mode="form_post"`` registration, it automatically mounts
-``POST /auth/oauth/{provider}/callback`` (``operationId="OAuthFormPostCallback"``)
-with ``auth=public()`` so cross-site ``form_post`` callbacks succeed alongside
-``CSRFConfig``. Mixed apps (for example GitHub on ``query`` and Apple on
-``form_post``) mount both ``GET`` and ``POST`` callback routes and enforce each
-provider's configured delivery mode.
+When ``OAuthConfig`` uses a ``response_mode="form_post"`` registration (either
+through ``providers=(registration,)`` or an ``OAuthLifecycleService``), it
+automatically mounts ``POST /auth/oauth/{provider}/callback``
+(``operationId="OAuthFormPostCallback"``) with ``auth=public()`` so cross-site
+``form_post`` callbacks succeed alongside ``CSRFConfig``. Mixed apps (for
+example GitHub on ``query`` and Apple on ``form_post``) mount both ``GET`` and
+``POST`` callback routes and enforce each provider's configured delivery mode.
 
 For ``form_post`` registrations, ``OAuthLifecycleService`` sets
 ``SameSite=None; Secure; HttpOnly`` on ``__Host-litestar-security-oauth`` so
@@ -527,7 +654,7 @@ enable ``accept_authorization_bearer=True``:
    )
 
 When ``accept_authorization_bearer=True`` is combined with
-``CompositeBearerConfig``, ``ServiceTokenConfig``, or ``LocalAuth`` Bearer
+``SecurityConfig(bearer=...)``, ``ServiceTokenConfig``, or ``LocalAuth`` Bearer
 tokens in the same ``SecurityConfig``, ``litestar-security`` automatically
 routes ``Authorization: Bearer <prefix>_...`` credentials to the API key slot
 while non-prefixed Bearer tokens continue through the JWT or opaque slot, and
@@ -539,10 +666,15 @@ Opaque OAuth 2.0 access tokens
 ------------------------------
 
 Some OAuth 2.0 providers, including Google and RFC 7662 authorization servers,
-issue opaque bearer access tokens instead of self-contained JWTs. Use
-:class:`~litestar_security.providers.jwt.OpaqueTokenSlot` inside
-:class:`~litestar_security.providers.jwt.CompositeBearerConfig` to accept
-opaque tokens on their own or alongside signed JWT slots and prefixed API keys.
+issue opaque bearer access tokens instead of self-contained JWTs. Pass one or
+more bearer sources to ``SecurityConfig(bearer=...)`` to accept opaque tokens
+on their own or alongside signed JWT slots, ``ServiceTokenConfig``, local
+access tokens, and prefixed API keys. ``SecurityConfig.bearer`` accepts
+``ServiceTokenConfig``, ``BearerTokenSlot``, ``OpaqueTokenSlot``,
+``JWTVerifier``, ``GoogleTokenInfoVerifier``, ``OAuthIntrospectionVerifier``,
+or ``(source, resolver)`` pairs, and auto-composes them with
+``LocalAuth.tokens`` or ``LocalAuth.hybrid`` under one
+``authorization.bearer`` slot.
 
 Google access tokens
 ~~~~~~~~~~~~~~~~~~~~
@@ -561,7 +693,6 @@ header (never in the URL query string):
    from litestar_security.providers.jwt import (
        BearerSlotSelector,
        BearerTokenSlot,
-       CompositeBearerConfig,
        OpaqueTokenClaims,
        OpaqueTokenSlot,
    )
@@ -592,9 +723,8 @@ header (never in the URL query string):
        policy=OpaqueTokenCachePolicy(ttl=timedelta(seconds=60), maximum_entries=1_024),
    )
 
-   slot, mechanism = CompositeBearerConfig(
-       mechanism_name="bearer",
-       slots=(
+   security = SecurityConfig(
+       bearer=(
            BearerTokenSlot(
                name="local-jwt",
                selector=BearerSlotSelector(
@@ -602,20 +732,23 @@ header (never in the URL query string):
                    audiences=jwt_validation.audiences,
                ),
                verifier=jwt_verifier,
+               resolver=jwt_resolver,
            ),
            OpaqueTokenSlot(
                name="google-oauth",
                verifier=google_verifier,
                prefixes=("ya29.",),
+               resolver=OpaqueUserResolver(),
            ),
        ),
-   ).build(jwt_resolver, opaque_resolver=OpaqueUserResolver())
+   )
 
-   security = SecurityConfig(slots=(slot,), mechanisms=(mechanism,))
-
-When a composite bearer mechanism contains any ``OpaqueTokenSlot``, OpenAPI
+When the composed bearer mechanism contains any ``OpaqueTokenSlot``, OpenAPI
 omits ``bearerFormat: "JWT"`` on the HTTP bearer scheme and ``SecurityPlugin``
-closes any verifier exposing ``aclose()`` during application shutdown.
+closes any verifier exposing ``aclose()`` during application shutdown. Both
+``GoogleTokenInfoVerifier`` and ``OAuthIntrospectionVerifier`` accept
+``http_policy=HTTPPolicy(...)``, ``transport=``, ``resolver=``, and
+``http_backend=`` (defaulting to ``SecurityConfig.http_client`` when unset).
 
 RFC 7662 token introspection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -1,15 +1,17 @@
 """Transport policy an application declares for its WebSocket routes."""
 
+from asyncio import sleep
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
-from anyio import sleep
+from litestar.stores.base import Store
 
 from litestar_security._internal import exact_str, exact_type
+from litestar_security._store import _SecurityStore
 from litestar_security.websocket._bindings import AuthorizationSnapshotRefresher, WebSocketRevocationSource
-from litestar_security.websocket._connect_tokens import MAXIMUM_CONNECT_TOKEN_TTL, WebSocketConnectTokenStore
+from litestar_security.websocket._connect_tokens import MAXIMUM_CONNECT_TOKEN_TTL
 from litestar_security.websocket._internal import (
     DEFAULT_UNAUTHENTICATED_CLOSE,
     DEFAULT_UNAUTHORIZED_CLOSE,
@@ -40,10 +42,10 @@ class WebSocketSecurityConfig:
     """Configure WebSocket transport validation and optional lifetime hooks."""
 
     allowed_origins: frozenset[str] = frozenset()
-    connect_token_store: "WebSocketConnectTokenStore | None" = field(default=None, repr=False)
+    connect_token_store: Store | _SecurityStore | None = field(default=None, repr=False)
     connect_token_ttl: timedelta = timedelta(seconds=30)
     maximum_connect_token_ttl: timedelta = MAXIMUM_CONNECT_TOKEN_TTL
-    connect_token_query_parameter: str = "connect_token"  # noqa: S105 - a query parameter name, not a secret
+    connect_token_query_parameter: str = "connect_token"  # noqa: S105
     current_security_epoch: "Callable[[str], Awaitable[int | None]] | None" = field(
         default=None, repr=False, compare=False
     )
@@ -69,8 +71,8 @@ class WebSocketSecurityConfig:
 
     def _validate_connect_token_settings(self) -> None:
         connect_token_store = cast("object | None", self.connect_token_store)
-        if connect_token_store is not None and not isinstance(connect_token_store, WebSocketConnectTokenStore):
-            configuration_error("WebSocket connect token store must implement atomic create and consume")
+        if connect_token_store is not None and not isinstance(connect_token_store, (Store, _SecurityStore)):
+            configuration_error("WebSocket connect token store must be a Litestar Store")
         if self.current_security_epoch is not None and not callable(self.current_security_epoch):
             configuration_error("WebSocket current security epoch must be an async callback")
         maximum_connect_token_ttl = duration(self.maximum_connect_token_ttl, "maximum connect token TTL")

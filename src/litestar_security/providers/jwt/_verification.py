@@ -9,12 +9,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
-from inspect import iscoroutinefunction
 from math import isfinite
 from typing import Generic, Protocol, TypeVar, cast, runtime_checkable
 
 import jwt
-from anyio import CapacityLimiter
 from jwt.exceptions import PyJWTError
 
 from litestar_security._internal import FrozenDict
@@ -25,7 +23,15 @@ from litestar_security.authentication import (
     VerificationUnavailable,
 )
 from litestar_security.context import AuthenticationEvidence
-from litestar_security.providers._internal import JSONValue, raise_config
+from litestar_security.providers._internal import (
+    JSONValue,
+    WorkerBridge,
+    prepare_sync_bridge,
+    raise_config,
+    run_worker_operation,
+    validate_metrics,
+    validate_worker_limiter,
+)
 from litestar_security.providers.jwt._claims import (
     JWTAlgorithm,
     JWTClaims,
@@ -40,8 +46,7 @@ from litestar_security.providers.jwt._internal import (
     strict_identifier,
 )
 from litestar_security.providers.jwt._keys import PreparedVerificationKey, VerificationKeyInput, prepare_key
-from litestar_security.providers.jwt._workers import metric_sink, run_worker, validate_limiter
-from litestar_security.workers import NoOpSecurityMetrics, SecurityMetrics, WorkerLimits
+from litestar_security.workers import NoOpSecurityMetrics, SecurityMetrics, WorkerLimiter, WorkerLimits
 
 __all__ = ("JWTVerifier", "SyncJWTVerifier", "normalize_verifier")
 
@@ -117,21 +122,29 @@ def normalize_verifier(
     Returns:
         An async verifier.
     """
-    verify_method = getattr(verifier, "verify", None)
     config = getattr(verifier, "config", None)
-    if not callable(verify_method) or not isinstance(config, JWTValidationConfig):
+    if not isinstance(config, JWTValidationConfig):
         raise_config("JWT verifier must define verify and JWTValidationConfig")
     workers = WorkerLimits() if worker_limits is None else worker_limits
-    if not isinstance(workers, WorkerLimits):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+    if not isinstance(workers, WorkerLimits):
         raise_config("JWT verifier worker limits must be WorkerLimits")
-    sink = metric_sink(metrics)
-    if iscoroutinefunction(verify_method):
+    prepared = prepare_sync_bridge(
+        verifier,
+        method_name="verify",
+        missing_method_message="JWT verifier must define verify and JWTValidationConfig",
+        limiter=workers.crypto_limiter,
+        timeout=workers.timeout,
+        timeout_message="JWT worker timeout must be finite and positive",
+        metrics=metrics,
+        metrics_message="JWT metrics must implement SecurityMetrics",
+        limiter_message="JWT worker limiter must have finite bounded capacity",
+        operation_metric="security.jwt.verify_duration",
+    )
+    if prepared is None:
         return cast("JWTVerifier[ClaimsT]", verifier)
+    verify_method, bridge = prepared
     return _WorkerJWTVerifier(
-        config=config,
-        verify_sync=cast("Callable[..., AuthenticationOutcome[ClaimsT]]", verify_method),
-        workers=workers,
-        metrics=sink,
+        config=config, verify_sync=cast("Callable[..., AuthenticationOutcome[ClaimsT]]", verify_method), bridge=bridge
     )
 
 
@@ -180,7 +193,7 @@ class PyJWTVerifier:
     mechanism_name: str = "jwt"
     slot_name: str = "authorization.bearer"
     maximum_token_bytes: int = 16_384
-    limiter: CapacityLimiter | None = field(default=None, repr=False, compare=False)
+    limiter: WorkerLimiter | None = field(default=None, repr=False, compare=False)
     worker_timeout: float = field(default=10.0, repr=False, compare=False)
     metrics: SecurityMetrics = field(default_factory=NoOpSecurityMetrics, repr=False, compare=False)
     _prepared_keys: Mapping[str, PreparedVerificationKey] = field(init=False, repr=False)
@@ -195,8 +208,12 @@ class PyJWTVerifier:
             or self.worker_timeout <= 0
         ):
             raise_config("JWT worker timeout must be finite and positive")
-        limiter = WorkerLimits().crypto_limiter if self.limiter is None else validate_limiter(self.limiter)
-        metrics = metric_sink(self.metrics)
+        limiter = (
+            WorkerLimits().crypto_limiter
+            if self.limiter is None
+            else validate_worker_limiter(self.limiter, message="JWT worker limiter must have finite bounded capacity")
+        )
+        metrics = validate_metrics(self.metrics, message="JWT metrics must implement SecurityMetrics")
         mechanism_name = strict_identifier(self.mechanism_name)
         slot_name = strict_identifier(self.slot_name)
         prepared: dict[str, PreparedVerificationKey] = {}
@@ -209,7 +226,7 @@ class PyJWTVerifier:
         object.__setattr__(self, "metrics", metrics)
         object.__setattr__(self, "_prepared_keys", FrozenDict(prepared))
 
-    async def verify(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+    async def verify(  # noqa: PLR0911
         self, token: str, *, now: datetime, audiences: frozenset[str] | None = None
     ) -> AuthenticationOutcome[JWTClaims]:
         """Verify signature and claims, returning only sanitized outcomes.
@@ -238,16 +255,16 @@ class PyJWTVerifier:
             return claims
         verify = partial(verify_signature, token, self._prepared_keys[algorithm], algorithm)
         try:
-            await run_worker(
+            await run_worker_operation(
                 verify,
-                limiter=cast("CapacityLimiter", self.limiter),
+                limiter=cast("WorkerLimiter", self.limiter),
                 worker_timeout=self.worker_timeout,
                 metrics=self.metrics,
                 operation_metric="security.jwt.verify_duration",
             )
         except (PyJWTError, TypeError, ValueError):
             return _INVALID
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return Authenticated(
             claims=claims,
@@ -261,7 +278,7 @@ def verify_signature(token: str, key: PreparedVerificationKey, algorithm: str) -
     """Verify a compact JWT cryptographic signature without evaluating claims."""
     jwt.decode_complete(
         token,
-        key=key,  # pyright: ignore[reportArgumentType] - third-party signature is wider than its runtime contract
+        key=key,
         algorithms=[algorithm],
         options={
             "require": [],
@@ -281,17 +298,10 @@ def verify_signature(token: str, key: PreparedVerificationKey, algorithm: str) -
 class _WorkerJWTVerifier(Generic[ClaimsT]):
     config: JWTValidationConfig
     verify_sync: Callable[..., AuthenticationOutcome[ClaimsT]] = field(repr=False)
-    workers: WorkerLimits = field(repr=False)
-    metrics: SecurityMetrics = field(repr=False)
+    bridge: WorkerBridge = field(repr=False)
 
     async def verify(self, token: str, *, now: datetime) -> AuthenticationOutcome[ClaimsT]:
         try:
-            return await run_worker(
-                partial(self.verify_sync, token, now=now),
-                limiter=self.workers.crypto_limiter,
-                worker_timeout=self.workers.timeout,
-                metrics=self.metrics,
-                operation_metric="security.jwt.verify_duration",
-            )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+            return await self.bridge.run(partial(self.verify_sync, token, now=now))
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()

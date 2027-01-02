@@ -1,25 +1,20 @@
 """Shared authentication test stubs and Litestar 2/3 test helpers."""
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from importlib import import_module
 from typing import Any, cast
 
-from litestar import Controller, Router
+from litestar import Router
 from litestar.handlers import BaseRouteHandler, HTTPRouteHandler
 from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.middleware.session.base import BaseSessionBackend, SessionMiddleware
 from litestar.routes import HTTPRoute
 
-from litestar_security._compat import HAS_OWNERSHIP_LAYERS, iter_http_handlers, layer_attr, make_provider
-from litestar_security.authentication import (
-    Authenticated,
-    AuthenticationEvidence,
-    InvalidCredentials,
-    NoCredentials,
-    PresentedCredential,
-)
-from litestar_security.context import Principal
+from litestar_security._compat import HAS_OWNERSHIP_LAYERS, iter_http_handlers, make_provider, prepare_route_entry
+from litestar_security.authentication import Authenticated, InvalidCredentials, NoCredentials, PresentedCredential
+from litestar_security.context import AuthenticationEvidence, Principal
 
 __all__ = (
     "HeaderAuthenticator",
@@ -90,11 +85,16 @@ class HeaderResolver:
 
 def generate_csrf_token(secret: str) -> str:
     """Generate a signed Litestar CSRF token on both Litestar 2 and 3."""
-    try:
-        from litestar.middleware.csrf import generate_csrf_token as _generate  # noqa: PLC0415
-    except ImportError:  # pragma: no cover - Litestar 3 path
-        from litestar.middleware._internal.csrf import generate_csrf_token as _generate  # noqa: PLC0415
-    return _generate(secret)
+    for module_name in ("litestar.middleware.csrf", "litestar.middleware._internal.csrf"):
+        try:
+            module = import_module(module_name)
+        except ImportError:
+            continue
+        generate = getattr(module, "generate_csrf_token", None)
+        if callable(generate):
+            return cast("str", generate(secret))
+    msg = "Litestar generate_csrf_token helper is unavailable"
+    raise RuntimeError(msg)
 
 
 def build_provider(
@@ -122,7 +122,7 @@ def http_handler(route: HTTPRoute, method: str) -> HTTPRouteHandler:
 def session_middleware(backend: BaseSessionBackend[Any]) -> ASGIMiddleware | DefineMiddleware:
     """Wrap ``backend`` in ``SessionMiddleware`` on both Litestar 2 and 3."""
     if issubclass(SessionMiddleware, ASGIMiddleware):
-        return cast("Any", SessionMiddleware)(backend=backend)
+        return cast("ASGIMiddleware", cast("Any", SessionMiddleware)(backend=backend))
     return DefineMiddleware(SessionMiddleware, backend=backend)
 
 
@@ -144,7 +144,11 @@ def unwrap_exception(exc: BaseException) -> BaseException:
     """Unwrap nested single-item exception groups down to the leaf exception."""
     leaf = exc
     while hasattr(leaf, "exceptions"):
-        leaf = cast("Any", leaf).exceptions[0]
+        exceptions = cast("tuple[BaseException, ...]", cast("Any", leaf).exceptions)
+        if len(exceptions) != 1:
+            msg = f"Expected single leaf exception in ExceptionGroup, got {len(exceptions)}: {exceptions!r}"
+            raise AssertionError(msg)
+        leaf = exceptions[0]
     return leaf
 
 
@@ -169,44 +173,18 @@ async def receive_ws_json(socket: Any) -> Any:
 
 def iter_router_handlers(router: Router) -> list[tuple[str, BaseRouteHandler]]:
     """Collect ``(full_path, handler)`` pairs from an unmounted ``Router`` on Litestar 2 and 3."""
-    routes = getattr(router, "routes", None)
-    if routes is not None:
-        return [
-            (route.path, handler)
-            for route in routes
-            for handler in cast("tuple[BaseRouteHandler, ...]", getattr(route, "route_handlers", ()))
-            if getattr(handler, "handler_name", None) != "options_handler"
-            and getattr(handler, "http_methods", None) != {"OPTIONS"}
-        ]
     results: list[tuple[str, BaseRouteHandler]] = []
-    _collect_handlers(router, "", results)
+
+    def _collect(
+        handler: BaseRouteHandler, full_path: str, _scope_type: str, _layers: tuple[object, ...]
+    ) -> Mapping[str, Any]:
+        if (
+            isinstance(handler, BaseRouteHandler)
+            and getattr(handler, "handler_name", None) != "options_handler"
+            and getattr(handler, "http_methods", None) != {"OPTIONS"}
+        ):
+            results.append((full_path, handler))
+        return {}
+
+    prepare_route_entry(router, prefix="", ancestor_layers=(), prepare_handler=_collect)
     return results
-
-
-def _join_path(prefix: str, suffix: str) -> str:
-    joined = f"{prefix.rstrip('/')}/{suffix.lstrip('/')}"
-    return "/" if joined == "/" else joined.rstrip("/") or "/"
-
-
-def _controller_handlers(controller: type[Controller]) -> tuple[BaseRouteHandler, ...]:
-    seen = {
-        attr_name: value
-        for base in reversed(controller.__mro__)
-        if base is not object
-        for attr_name, value in vars(base).items()
-        if isinstance(value, BaseRouteHandler)
-    }
-    return tuple(seen.values())
-
-
-def _collect_handlers(node: object, prefix: str, results: list[tuple[str, BaseRouteHandler]]) -> None:
-    if isinstance(node, Router):
-        nested_prefix = _join_path(prefix, node.path)
-        for child in cast("tuple[object, ...]", getattr(node, "route_handlers", ())):
-            _collect_handlers(child, nested_prefix, results)
-    elif isinstance(node, type) and issubclass(node, Controller):
-        controller_prefix = _join_path(prefix, cast("str", layer_attr(node, "path", "")))
-        for handler in _controller_handlers(node):
-            _collect_handlers(handler, controller_prefix, results)
-    elif isinstance(node, BaseRouteHandler):
-        results.extend((_join_path(prefix, path), node) for path in node.paths)

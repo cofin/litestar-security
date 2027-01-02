@@ -1,23 +1,19 @@
 """Persistence and capability protocols implemented by applications."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
+from inspect import iscoroutinefunction
+from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security.accounts._internal import strict_text, valid_security_epoch
-from litestar_security.accounts._purpose_tokens import (
-    NotificationCommand,
-    PurposeTokenDelivery,
-    RegistrationCommand,
-    TokenIssue,
-)
+from litestar_security.accounts._purpose_tokens import NotificationCommand, RegistrationCommand
 from litestar_security.accounts._records import (
+    CredentialKind,
+    CredentialState,
     LocalAccountState,
-    LoginMethod,
     PasswordChangeOutcome,
-    PasswordCredentialState,
-    PasswordResetOutcome,
     RegistrationMode,
     RegistrationOutcome,
     RevokeLoginMethodOutcome,
@@ -27,24 +23,35 @@ from litestar_security.accounts._records import (
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from datetime import datetime
 
     from litestar_security.accounts._passwords import PasswordPolicy
 
 __all__ = (
-    "AccountLookup",
-    "LocalAccountCapabilities",
-    "LoginMethodStore",
-    "PasswordCredentialStore",
-    "RecoveryTokenStore",
+    "AccountStore",
+    "CredentialStore",
+    "InvitationStore",
+    "NotifyCallback",
     "RegistrationPolicy",
-    "RegistrationStore",
-    "SecurityEpochStore",
     "SecurityEpochValidator",
-    "VerificationTokenStore",
+    "is_async_callback",
 )
 
 UserT = TypeVar("UserT")
+NotifyCallback: TypeAlias = Callable[[NotificationCommand], Awaitable[None]]
+
+
+def is_async_callback(value: object) -> bool:
+    """Return whether ``value`` is an async function or callable object with an async ``__call__``.
+
+    Intended for startup validation of callbacks such as ``on_notify``,
+    ``on_login``, ``on_register``, and ``on_oauth_link`` instead of per-call
+    ``inspect.isawaitable`` checks.
+    """
+    return iscoroutinefunction(value) or (
+        callable(value) and iscoroutinefunction(getattr(value, "__call__", None))  # noqa: B004
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,14 +111,11 @@ class RegistrationPolicy:
 
 
 @runtime_checkable
-class AccountLookup(Protocol[UserT]):
-    """Resolve the minimal application account projection."""
+class AccountStore(Protocol[UserT]):
+    """Consolidated durable persistence port for local account state and epochs."""
 
-    async def find_for_login(self, normalized_identifier: str) -> "LocalAccountState[UserT] | None":
+    async def find_for_login(self, normalized_identifier: str) -> LocalAccountState[UserT] | None:
         """Find an account through an already-normalized identifier.
-
-        The caller normalizes before calling, so match the stored value exactly
-        rather than normalizing again.
 
         Args:
             normalized_identifier: The identifier as normalized by the configured normalizer.
@@ -121,7 +125,7 @@ class AccountLookup(Protocol[UserT]):
         """
         ...  # pragma: no cover
 
-    async def get_by_id(self, account_id: str) -> "LocalAccountState[UserT] | None":
+    async def get_by_id(self, account_id: str) -> LocalAccountState[UserT] | None:
         """Resolve an account by its stable security identifier.
 
         Args:
@@ -132,264 +136,8 @@ class AccountLookup(Protocol[UserT]):
         """
         ...  # pragma: no cover
 
-
-@runtime_checkable
-class PasswordCredentialStore(Protocol):
-    """Store password credentials through atomic security operations."""
-
-    async def get_password_state(self, account_id: str) -> PasswordCredentialState | None:
-        """Load one atomic password hash, account-state, and security-epoch snapshot.
-
-        Read the hash, active/verified projection, and epoch in one operation.
-        Values read separately can describe a state that never existed during
-        a concurrent deactivation or verification-state change.
-
-        Args:
-            account_id: The account whose credential state to read.
-
-        Returns:
-            The paired hash, account-state projection, and epoch, or ``None``
-            when the account has no password.
-        """
-        ...  # pragma: no cover
-
-    async def compare_and_replace_password(
-        self, account_id: str, expected_hash: str, password_hash: str, *, event: SecurityEvent
-    ) -> bool:
-        """Atomically replace a hash only when its expected value is current.
-
-        The comparison is what makes concurrent changes safe, so it must happen
-        inside the same operation as the write.
-
-        Args:
-            account_id: The account whose password to replace.
-            expected_hash: The hash the caller read and expects to still be stored.
-            password_hash: The replacement hash.
-            event: The audit event to commit with the replacement. Rejecting it
-                must fail the replacement.
-
-        Returns:
-            ``True`` when the stored hash matched and was replaced, ``False`` when
-            it had already changed.
-        """
-        ...  # pragma: no cover
-
-    async def replace_password_and_bump_epoch(
-        self, account_id: str, password_hash: str, *, expected_epoch: int, event: SecurityEvent
-    ) -> PasswordChangeOutcome:
-        """Atomically replace a password and increment the security epoch.
-
-        Advancing the epoch is what invalidates credentials issued before the
-        change, so it must commit with the new hash or not at all.
-
-        Args:
-            account_id: The account whose password to replace.
-            password_hash: The replacement hash.
-            expected_epoch: The epoch the caller read; a different stored epoch is a conflict.
-            event: The audit event to commit with the replacement. Rejecting it
-                must fail the replacement.
-
-        Returns:
-            The outcome, carrying the new epoch only when the replacement committed.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class LoginMethodStore(Protocol):
-    """Maintain viable login methods through guarded atomic operations."""
-
-    async def list_methods(self, account_id: str) -> "tuple[LoginMethod, ...]":
-        """Return every login method currently viable for one account.
-
-        Implementers must return only methods that can still satisfy a login;
-        a revoked or pending-enrollment method must be omitted, because
-        conditional MFA reads this to decide whether to challenge.
-
-        Args:
-            account_id: The account whose methods to list.
-
-        Returns:
-            The viable methods, empty when the account has enrolled none.
-        """
-        ...  # pragma: no cover
-
-    async def register_login_method(self, account_id: str, method: LoginMethod, *, event: SecurityEvent) -> None:
-        """Register one login method and its durable event.
-
-        Args:
-            account_id: The account gaining the method.
-            method: The method to record.
-            event: The audit event to commit with the registration. Rejecting it
-                must fail the registration.
-        """
-        ...  # pragma: no cover
-
-    async def revoke_login_method(
-        self, account_id: str, method_id: str, *, require_remaining: bool = True, event: SecurityEvent
-    ) -> RevokeLoginMethodOutcome:
-        """Revoke a method without removing the final viable method by default.
-
-        Args:
-            account_id: The account owning the method.
-            method_id: The method to revoke.
-            require_remaining: Refuse the revocation when it would leave the
-                account with no way to sign in.
-            event: The audit event to commit with the revocation. Rejecting it
-                must fail the revocation.
-
-        Returns:
-            The outcome, distinguishing an absent method from a refused final one.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class RegistrationStore(Protocol[UserT]):
-    """Create an account and consume any invitation atomically."""
-
-    async def register(  # noqa: PLR0913 - explicit configuration surface; every input is named
-        self,
-        command: RegistrationCommand,
-        password_hash: str,
-        *,
-        invitation_digest: bytes | None,
-        verification: PurposeTokenDelivery | None,
-        now: "datetime",
-        event: SecurityEvent,
-    ) -> RegistrationOutcome[UserT]:
-        """Commit registration, invitation, verification, notification, and event.
-
-        Every part commits together. Creating the account but failing to consume
-        the invitation would let one invitation create unlimited accounts.
-
-        Args:
-            command: The normalized identifier and display name to register.
-            password_hash: The encoded hash for the new account.
-            invitation_digest: The digest of the presented invitation to consume,
-                or ``None`` under a policy that requires no invitation.
-            verification: The verification token and notification to store with the
-                account, or ``None`` when the policy requires no verification.
-            now: The commit timestamp.
-            event: The audit event to commit with the registration. Rejecting it
-                must fail the registration.
-
-        Returns:
-            The outcome, carrying the account projection only when it was created.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class VerificationTokenStore(Protocol):
-    """Issue and atomically consume account-verification tokens."""
-
-    async def issue(self, issue: TokenIssue, notification: NotificationCommand, *, event: SecurityEvent) -> None:
-        """Commit a verification issue, notification, and durable event.
-
-        Store the digest the issue carries, never the token itself: the token is
-        the secret sent to the account holder.
-
-        Args:
-            issue: The token digest, account binding, and expiry to store.
-            notification: The delivery the application should send.
-            event: The audit event to commit with the issue. Rejecting it must
-                fail the issue.
-        """
-        ...  # pragma: no cover
-
-    async def issue_absent(self) -> None:
-        """Perform one durable round trip that commits nothing.
-
-        Called instead of :meth:`issue` when the identifier resolves to no
-        eligible account. The durable step MUST cost the same whether or not the
-        identifier resolves: an implementation that answers quickly for unknown
-        accounts makes a present account measurably slower to probe, defeating
-        the shared-response guarantee. Commit, notify, and mutate nothing.
-        """
-        ...  # pragma: no cover
-
-    async def consume_and_verify(
-        self, token_id: str, digest: bytes, *, now: "datetime", event: SecurityEvent
-    ) -> VerificationOutcome:
-        """Consume a verification token and verify its account atomically.
-
-        Marking the token used and marking the account verified must commit
-        together, so one token can never verify twice.
-
-        Args:
-            token_id: The identifier carried by the presented token.
-            digest: The digest to compare against the stored one.
-            now: The timestamp to evaluate expiry against.
-            event: The audit event to commit with the consumption. Rejecting it
-                must fail the consumption.
-
-        Returns:
-            The outcome, carrying the account and its epoch only when consumed.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class RecoveryTokenStore(Protocol):
-    """Issue and atomically consume password-recovery tokens."""
-
-    async def issue(self, issue: TokenIssue, notification: NotificationCommand, *, event: SecurityEvent) -> None:
-        """Commit a recovery issue, notification, and durable event.
-
-        Store the digest the issue carries, never the token itself: the token is
-        the secret sent to the account holder.
-
-        Args:
-            issue: The token digest, account binding, and expiry to store.
-            notification: The delivery the application should send.
-            event: The audit event to commit with the issue. Rejecting it must
-                fail the issue.
-        """
-        ...  # pragma: no cover
-
-    async def issue_absent(self) -> None:
-        """Perform one durable round trip that commits nothing.
-
-        Called instead of :meth:`issue` when the identifier resolves to no
-        eligible account. The durable step MUST cost the same whether or not the
-        identifier resolves: an implementation that answers quickly for unknown
-        accounts makes a present account measurably slower to probe, defeating
-        the shared-response guarantee. Commit, notify, and mutate nothing.
-        """
-        ...  # pragma: no cover
-
-    async def consume_and_reset(
-        self, token_id: str, digest: bytes, new_password_hash: str, *, now: "datetime", event: SecurityEvent
-    ) -> PasswordResetOutcome:
-        """Consume only at its issued epoch, then reset password and advance epoch atomically.
-
-        The epoch check is what stops a stale recovery token from undoing a
-        password change made after the token was issued.
-
-        Args:
-            token_id: The identifier carried by the presented token.
-            digest: The digest to compare against the stored one.
-            new_password_hash: The encoded replacement hash.
-            now: The timestamp to evaluate expiry against.
-            event: The audit event to commit with the reset. Rejecting it must
-                fail the reset.
-
-        Returns:
-            The outcome, carrying the account and its new epoch only when reset.
-        """
-        ...  # pragma: no cover
-
-
-@runtime_checkable
-class SecurityEpochStore(Protocol):
-    """Resolve the exact current account security epoch."""
-
     async def current_epoch(self, account_id: str) -> int | None:
-        """Return the current epoch or ``None`` for an absent account.
-
-        Read authoritative state rather than a cache: a stale epoch keeps
-        revoked credentials working.
+        """Return the authoritative current security epoch or ``None`` if absent.
 
         Args:
             account_id: The account whose epoch to read.
@@ -399,30 +147,169 @@ class SecurityEpochStore(Protocol):
         """
         ...  # pragma: no cover
 
+    async def create_account(
+        self, command: RegistrationCommand, *, verified: bool, now: "datetime", event: SecurityEvent
+    ) -> RegistrationOutcome[UserT]:
+        """Atomically create an account and commit its audit event.
+
+        Args:
+            command: The normalized identifier and display name to register.
+            verified: Initial account verification status.
+            now: The commit timestamp.
+            event: The audit event to commit with account creation.
+
+        Returns:
+            The outcome carrying the created account projection on success.
+        """
+        ...  # pragma: no cover
+
+    async def mark_verified(self, account_id: str, *, now: "datetime", event: SecurityEvent) -> VerificationOutcome:
+        """Atomically mark an account verified and commit its audit event.
+
+        Args:
+            account_id: The account to mark verified.
+            now: The commit timestamp.
+            event: The audit event to commit with verification.
+
+        Returns:
+            The verification outcome carrying the account ID and epoch when consumed.
+        """
+        ...  # pragma: no cover
+
+    async def bump_epoch(self, account_id: str, *, expected_epoch: int, event: SecurityEvent) -> PasswordChangeOutcome:
+        """Atomically increment the security epoch when ``expected_epoch`` matches.
+
+        Args:
+            account_id: The account whose epoch to advance.
+            expected_epoch: The epoch expected to be stored before incrementing.
+            event: The audit event to commit with the epoch increment.
+
+        Returns:
+            The outcome carrying the new epoch only when the increment committed.
+        """
+        ...  # pragma: no cover
+
 
 @runtime_checkable
-class LocalAccountCapabilities(
-    AccountLookup[UserT],
-    PasswordCredentialStore,
-    LoginMethodStore,
-    VerificationTokenStore,
-    RecoveryTokenStore,
-    SecurityEpochStore,
-    Protocol[UserT],
-):
-    """Structural account capabilities required by every local-auth profile."""
+class CredentialStore(Protocol):
+    """Consolidated durable persistence port for account credentials."""
+
+    async def get(self, account_id: str, kind: CredentialKind, credential_id: str) -> CredentialState | None:
+        """Load one credential owned by ``account_id``."""
+        ...  # pragma: no cover
+
+    async def get_by_id(self, kind: CredentialKind, credential_id: str) -> CredentialState | None:
+        """Resolve one credential by ``(kind, credential_id)`` without an account ID.
+
+        Used when ``credential_id`` is unique within ``kind`` (such as OAuth
+        ``provider_account_id``, passkey IDs, or TOTP IDs).
+        """
+        ...  # pragma: no cover
+
+    async def get_by_lookup(self, kind: CredentialKind, lookup_key: str) -> CredentialState | None:
+        """Resolve one credential by its globally unique ``lookup_key`` within ``kind``."""
+        ...  # pragma: no cover
+
+    async def list_for_account(
+        self, account_id: str, *, kind: CredentialKind | None = None
+    ) -> "Sequence[CredentialState]":
+        """List credentials owned by ``account_id``, optionally filtered by ``kind``."""
+        ...  # pragma: no cover
+
+    async def create(
+        self,
+        record: CredentialState,
+        *,
+        event: SecurityEvent,
+        replace_existing: bool = False,
+        additional: "Sequence[CredentialState]" = (),
+        replace_additional: bool = False,
+    ) -> bool:
+        """Atomically create ``record`` alongside optional ``additional`` credentials.
+
+        Args:
+            record: Primary credential record to persist.
+            event: Audit event committed atomically with the write.
+            replace_existing: When ``False``, refuse duplicate
+                ``(record.account_id, record.kind, record.credential_id)``.
+            additional: Additional credential records written in the same
+                atomic operation (for example, a recovery-code set created with
+                TOTP activation).
+            replace_additional: When ``True``, atomically replace existing
+                records matching each additional entry's
+                ``(account_id, kind, credential_id)`` while preserving
+                ``replace_existing`` semantics on ``record``. When ``False``,
+                refuse duplicates for additional entries as well.
+
+        Returns:
+            ``True`` when all records committed, ``False`` on conflict.
+        """
+        ...  # pragma: no cover
+
+    async def compare_and_update(
+        self,
+        account_id: str,
+        kind: CredentialKind,
+        credential_id: str,
+        *,
+        expected_version: int,
+        updated: CredentialState,
+        event: SecurityEvent | None = None,
+    ) -> bool:
+        """Atomically replace a credential only when its version matches ``expected_version``."""
+        ...  # pragma: no cover
+
+    async def remove(
+        self,
+        account_id: str,
+        kind: CredentialKind,
+        credential_id: str,
+        *,
+        require_remaining: bool = True,
+        event: SecurityEvent,
+    ) -> RevokeLoginMethodOutcome:
+        """Atomically remove one credential while enforcing the final-method invariant.
+
+        When ``require_remaining=True``, implementers must refuse deletion with
+        ``RevokeLoginMethodOutcome(RevokeLoginMethodStatus.FINAL_METHOD)`` if
+        zero other credentials owned by ``account_id`` have
+        ``kind in VIABLE_LOGIN_KINDS``.
+        """
+        ...  # pragma: no cover
+
+
+@runtime_checkable
+class InvitationStore(Protocol):
+    """Durable single-use invitation digest consumption and rollback port."""
+
+    async def consume(self, invitation_digest: bytes, *, now: "datetime", event: SecurityEvent) -> bool:
+        """Atomically consume an unconsumed, unexpired invitation digest.
+
+        Args:
+            invitation_digest: Keyed digest of the presented invitation token.
+            now: Timestamp used to evaluate expiry.
+            event: Audit event committed with consumption.
+
+        Returns:
+            ``True`` when consumed, ``False`` when absent, expired, or already used.
+        """
+        ...  # pragma: no cover
+
+    async def release(self, invitation_digest: bytes) -> None:
+        """Release a previously consumed invitation digest during compensating rollback."""
+        ...  # pragma: no cover
 
 
 @dataclass(frozen=True, slots=True)
-class SecurityEpochValidator:
+class SecurityEpochValidator(Generic[UserT]):
     """Validate one presented epoch against authoritative application state."""
 
-    store: SecurityEpochStore = field(repr=False)
+    store: AccountStore[UserT] = field(repr=False)
 
     def __post_init__(self) -> None:
-        """Require the exact epoch lookup capability."""
-        if not isinstance(object.__getattribute__(self, "store"), SecurityEpochStore):
-            msg = "Security epoch validator store must implement SecurityEpochStore"
+        """Require the unified account store capability."""
+        if not isinstance(object.__getattribute__(self, "store"), AccountStore):
+            msg = "Security epoch validator store must implement AccountStore"
             raise ImproperlyConfiguredException(detail=msg)
 
     async def validate(
@@ -443,7 +330,7 @@ class SecurityEpochValidator:
             return InvalidCredentials()
         try:
             current_epoch = await self.store.current_epoch(account_id)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not valid_security_epoch(current_epoch) or current_epoch != presented_epoch:
             return InvalidCredentials()

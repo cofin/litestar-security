@@ -24,10 +24,12 @@ from litestar.routes import ASGIRoute, BaseRoute, HTTPRoute, WebSocketRoute
 
 from litestar_security._compat import (
     handler_ownership_layers,
+    iter_handler_layers,
     layer_attr,
     openapi_handler_modules,
     prepare_route_entry,
     replace_openapi_config,
+    reset_resolved_security,
     resolve_response_class,
     resolve_security,
     route_scope_type,
@@ -67,6 +69,7 @@ __all__ = ()
 
 UserT = TypeVar("UserT")
 OPENAPI_SECURITY_OPT_KEY = "litestar_security_openapi_security"
+OWNED_ROUTE_OPT_KEY = "litestar_security_owned_route"
 _CSRF_COVERAGE_OPT_KEY = "litestar_security_csrf"
 _PREPARED_OPT_KEY = "litestar_security_prepared"
 _OPENAPI_HANDLER_MODULES = openapi_handler_modules()
@@ -76,6 +79,7 @@ _RESERVED_OPT_KEYS = frozenset({
     CSRF_INTERNAL_EXCLUDE_KEY,
     _CSRF_COVERAGE_OPT_KEY,
     OPENAPI_SECURITY_OPT_KEY,
+    OWNED_ROUTE_OPT_KEY,
     _PREPARED_OPT_KEY,
     GENERATED_ROUTE_OPT_KEY,
     RUNTIME_PLAN_OPT_KEY,
@@ -387,19 +391,44 @@ class RouteCompiler(Generic[UserT]):
             return self._plans.get(route_handler)
         return None
 
-    def prepare_app_config(self, app_config: "AppConfig") -> dict[int, object]:
+    def has_compiled_rate_limits(self, app_config: "AppConfig | None" = None) -> bool:
+        """Return whether any compiled route plan carries non-empty rate limits."""
+        if any(isinstance(plan.rate_limits, tuple) and bool(plan.rate_limits) for plan in self._plans.values()):
+            return True
+        if app_config is None:
+            return False
+        roots: list[object] = list(app_config.route_handlers)
+        openapi_router = (
+            getattr(app_config.openapi_config, "openapi_router", None)
+            if app_config.openapi_config is not None
+            else None
+        )
+        if openapi_router is not None:
+            roots.append(openapi_router)
+        for root in roots:
+            for layer in iter_handler_layers(root):
+                layer_opt = layer_attr(layer, "opt")
+                if not isinstance(layer_opt, Mapping):
+                    continue
+                plan = cast("Mapping[str, object]", layer_opt).get(RUNTIME_PLAN_OPT_KEY)
+                if (
+                    isinstance(plan, SecurityRuntimePlan)
+                    and isinstance(plan.rate_limits, tuple)
+                    and bool(plan.rate_limits)
+                ):
+                    return True
+        return False
+
+    def prepare_app_config(self, app_config: "AppConfig") -> None:
         """Compile unmerged route trees before registration without mutating shared handlers.
 
         All handler-level metadata required before Litestar builds routes
         (restated generated error responses, native CSRF exclusions, projected
         OpenAPI security requirements, and layer-resolved runtime plans) is
         attached to cloned handlers here so ``receive_route`` never mutates
-        registered handlers.
-
-        Returns:
-            Mapping from original entry ``id`` to prepared entry whenever an
-            entry was cloned.
+        prepared handlers.
         """
+        app_prefix = getattr(app_config, "path", "") or ""
         openapi_config = app_config.openapi_config
         openapi_router = getattr(openapi_config, "openapi_router", None) if openapi_config is not None else None
         if openapi_router is not None:
@@ -409,26 +438,31 @@ class RouteCompiler(Generic[UserT]):
             )
             self._openapi_router_config = self._layer_route_config(openapi_router)
             prepared_router = prepare_route_entry(
-                openapi_router, prefix="", ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
+                openapi_router, prefix=app_prefix, ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
             )
             if prepared_router is not openapi_router and openapi_config is not None:
                 app_config.openapi_config = replace_openapi_config(openapi_config, openapi_router=prepared_router)
 
-        replaced: dict[int, object] = {}
+        replaced = False
         updated_entries: list[object] = []
         for entry in app_config.route_handlers:
             prepared_entry = prepare_route_entry(
-                entry, prefix="", ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
+                entry, prefix=app_prefix, ancestor_layers=(app_config,), prepare_handler=self._prepare_handler
             )
             if prepared_entry is not entry:
-                replaced[id(entry)] = prepared_entry
+                replaced = True
             updated_entries.append(prepared_entry)
         if replaced:
             app_config.route_handlers = cast("list[Any]", updated_entries)
-        return replaced
 
     def receive_route(self, route: BaseRoute) -> None:
-        """Record compiled runtime plans for one registered native route without mutating it.
+        """Record compiled runtime plans for one registered native route.
+
+        Handlers already prepared during :meth:`prepare_app_config` are left
+        untouched. Unprepared late HTTP routes (such as OpenAPI schema routes
+        or sibling-plugin routes registered after ``SecurityPlugin``) receive
+        compiled native CSRF opt keys and projected OpenAPI security
+        requirements while leaving ``responses`` untouched.
 
         Args:
             route: The route to compile or verify.
@@ -458,7 +492,7 @@ class RouteCompiler(Generic[UserT]):
         return tuple(source for source, _ in self._reported_exclusions if source not in self._matched_exclusions)
 
     def _prepare_handler(
-        self, route_handler: BaseRouteHandler, path: str, scope_type: str, layers: tuple[object, ...]
+        self, route_handler: Any, path: str, scope_type: str, layers: tuple[object, ...]
     ) -> dict[str, Any]:
         if isinstance(route_handler, HTTPRouteHandler):
             if is_generated_options_handler(route_handler.fn):
@@ -472,6 +506,8 @@ class RouteCompiler(Generic[UserT]):
                 path, scope_type, route_handler, "Public CSRF cookie issuance is supported only on safe HTTP routes"
             )
         plan = self._compile_policy(path, scope_type, route_handler, policy)
+        merged_cfg = self._resolve_merged_route_security(layers, route_handler)
+        plan = self._attach_route_security(plan, merged_cfg)
         if (
             is_websocket
             and not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins)
@@ -492,6 +528,8 @@ class RouteCompiler(Generic[UserT]):
         policy = self._resolve_route_policy(path, scope_type, route_handler, layers)
         csrf_override = self._http_csrf_override(path, scope_type, route_handler, layers)
         plan = self._compile_http_policy(path, scope_type, route_handler, policy, csrf_override=csrf_override)
+        merged_cfg = self._resolve_merged_route_security(layers, route_handler)
+        plan = self._attach_route_security(plan, merged_cfg)
         plan, csrf_opt_updates = self._compute_csrf_enforcement(path, scope_type, route_handler, policy, plan)
         opt_updates: dict[str, Any] = {**csrf_opt_updates}
         if self.schemes is not None:
@@ -507,9 +545,9 @@ class RouteCompiler(Generic[UserT]):
         return changes
 
     def _prepared_opt_changes(
-        self, route_handler: BaseRouteHandler, *, plan: SecurityRuntimePlan, extra_opt: Mapping[str, Any] | None = None
+        self, route_handler: Any, *, plan: SecurityRuntimePlan, extra_opt: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        current_opt = route_handler.opt
+        current_opt = self._layer_opt_map(route_handler)
         updates: dict[str, Any] = dict(extra_opt or ())
         updates[RUNTIME_PLAN_OPT_KEY] = plan
         updates[_PREPARED_OPT_KEY] = True
@@ -523,16 +561,23 @@ class RouteCompiler(Generic[UserT]):
             return
         scope_type = route_scope_type(route)
         layers = self._runtime_layers(route_handler)
-        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers)
+        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers, layers_merged=True)
         csrf_override = (
             False
             if not isinstance(policy, ExcludePolicy) and is_generated_options_handler(route_handler.fn)
             else self._http_csrf_override(route.path, scope_type, route_handler, layers)
         )
         plan = self._compile_http_policy(route.path, scope_type, route_handler, policy, csrf_override=csrf_override)
-        plan, _ = self._compute_csrf_enforcement(route.path, scope_type, route_handler, policy, plan)
+        merged_cfg = self._resolve_merged_route_security(layers, route_handler, layers_merged=True)
+        plan = self._attach_route_security(plan, merged_cfg)
+        plan, csrf_opt_updates = self._compute_csrf_enforcement(route.path, scope_type, route_handler, policy, plan)
+        if csrf_opt_updates:
+            route_handler.opt.update(csrf_opt_updates)
         if self.schemes is not None:
-            self._compute_openapi_security(route.path, scope_type, route_handler, layers, plan)
+            projection, canonical = self._compute_openapi_security(route.path, scope_type, route_handler, layers, plan)
+            route_handler.security = projection
+            reset_resolved_security(route_handler)
+            route_handler.opt[OPENAPI_SECURITY_OPT_KEY] = canonical
         self._record_plan(route, route_handler, plan)
 
     def _receive_non_http_handler(
@@ -543,7 +588,7 @@ class RouteCompiler(Generic[UserT]):
         scope_type = route_scope_type(route)
         layers = self._runtime_layers(route_handler)
         self._reject_csrf_metadata(route.path, scope_type, route_handler, layers)
-        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers)
+        policy = self._resolve_route_policy(route.path, scope_type, route_handler, layers, layers_merged=True)
         if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
             self._raise_handler_error(
                 route.path,
@@ -552,6 +597,8 @@ class RouteCompiler(Generic[UserT]):
                 "Public CSRF cookie issuance is supported only on safe HTTP routes",
             )
         plan = self._compile_policy(route.path, scope_type, route_handler, policy)
+        merged_cfg = self._resolve_merged_route_security(layers, route_handler, layers_merged=True)
+        plan = self._attach_route_security(plan, merged_cfg)
         if (
             is_websocket
             and not (self.websocket_config.allowed_origins or self.websocket_config.allowed_native_origins)
@@ -780,18 +827,31 @@ class RouteCompiler(Generic[UserT]):
                     f"External CSRF integration {external.name} rejected coverage for {method}",
                 )
 
+    @staticmethod
+    def _layer_opt_map(layer: object) -> Mapping[str, object]:
+        raw = layer_attr(layer, "opt")
+        return cast("Mapping[str, object]", raw) if isinstance(raw, Mapping) else {}
+
     def _resolve_route_policy(
-        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...] | None
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: Any,
+        layers: tuple[object, ...] | None,
+        *,
+        layers_merged: bool = False,
     ) -> AuthenticationPolicy:
         """Resolve the effective route policy across path exclusions, framework routes, and defaults."""
-        resolved_policy = self._resolve_effective_policy(path, scope_type, route_handler, layers)
+        resolved_policy = self._resolve_effective_policy(
+            path, scope_type, route_handler, layers, layers_merged=layers_merged
+        )
         if self._is_excluded(path):
             if resolved_policy is not None and not isinstance(resolved_policy, ExcludePolicy):
                 self._raise_handler_error(
                     path, scope_type, route_handler, "Route declares auth but matches a security exclusion pattern"
                 )
             return exclude()
-        if is_generated_options_handler(route_handler.fn):
+        if isinstance(route_handler, HTTPRouteHandler) and is_generated_options_handler(route_handler.fn):
             return public()
         if isinstance(route_handler, HTTPRouteHandler) and self._is_openapi_handler(route_handler):
             return self._nearest_non_application_policy(path, scope_type, route_handler, layers) or public()
@@ -820,7 +880,13 @@ class RouteCompiler(Generic[UserT]):
             self._raise_handler_error(path, scope_type, route_handler, exc.detail)
 
     def _resolve_effective_policy(
-        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...] | None
+        self,
+        path: str,
+        scope_type: str,
+        route_handler: BaseRouteHandler,
+        layers: tuple[object, ...] | None,
+        *,
+        layers_merged: bool = False,
     ) -> AuthenticationPolicy | None:
         """Resolve effective auth policy or exclusion innermost-first across layers.
 
@@ -830,9 +896,9 @@ class RouteCompiler(Generic[UserT]):
         """
         if layers is None:
             return self._resolve_flat_opt_policy(path, scope_type, route_handler)
-        return self._resolve_layered_opt_policy(path, scope_type, route_handler, layers)
+        return self._resolve_layered_opt_policy(path, scope_type, route_handler, layers, layers_merged=layers_merged)
 
-    def _layer_route_config(self, layer: object) -> Any:  # noqa: ANN401 - dynamic SecurityRouteConfig instance
+    def _layer_route_config(self, layer: object) -> Any:
         if self.route_config_type is None:
             return None
         configs = layer_attr(layer, "plugin_configs")
@@ -849,6 +915,73 @@ class RouteCompiler(Generic[UserT]):
         return merged
 
     @staticmethod
+    def _opt_drops_outer_require(
+        layer_opt: Mapping[str, object],
+        exclude_opt_key: str,
+        *,
+        is_merged_inner: bool,
+        owner_policies: Sequence[object],
+        owner_excludes: Sequence[object],
+    ) -> bool:
+        opt_policy = layer_opt.get(AUTH_POLICY_OPT_KEY)
+        opt_excluded = layer_opt.get(exclude_opt_key, _MISSING)
+        if is_merged_inner:
+            if any(existing is opt_policy for existing in owner_policies):
+                opt_policy = None
+            if opt_excluded is not _MISSING and owner_excludes and owner_excludes[-1] == opt_excluded:
+                opt_excluded = _MISSING
+        return isinstance(opt_policy, (PublicPolicy, ExcludePolicy)) or bool(
+            opt_excluded is not _MISSING and opt_excluded
+        )
+
+    def _resolve_merged_route_security(
+        self, layers: tuple[object, ...] | None, route_handler: BaseRouteHandler, *, layers_merged: bool = False
+    ) -> Any:
+        if layers is None:
+            return self._layer_route_config(route_handler)
+        merged: Any = None
+        owner_policies: list[object] = []
+        owner_excludes: list[object] = []
+        last_index = len(layers) - 1
+        for index, layer in enumerate(layers):
+            is_inner_handler = index == last_index
+            layer_cfg = self._layer_route_config(layer)
+            layer_opt = self._layer_opt_map(layer)
+            if layer_cfg is not None:
+                merged = layer_cfg if merged is None else layer_cfg.merge(merged)
+            if merged is not None:
+                drops_via_opt = self._opt_drops_outer_require(
+                    layer_opt,
+                    self.exclude_opt_key,
+                    is_merged_inner=is_inner_handler and layers_merged,
+                    owner_policies=owner_policies,
+                    owner_excludes=owner_excludes,
+                )
+                cfg_has_require = layer_cfg is not None and bool(getattr(layer_cfg, "require", ()))
+                if drops_via_opt and not cfg_has_require:
+                    had_outer_csrf = bool(getattr(merged, "has_outer_csrf", False))
+                    merged = replace(merged, require=())
+                    if had_outer_csrf:
+                        object.__setattr__(merged, "_csrf_from_outer", True)
+            if not is_inner_handler:
+                if AUTH_POLICY_OPT_KEY in layer_opt:
+                    owner_policies.append(layer_opt[AUTH_POLICY_OPT_KEY])
+                if self.exclude_opt_key in layer_opt:
+                    owner_excludes.append(layer_opt[self.exclude_opt_key])
+        return merged
+
+    @staticmethod
+    def _attach_route_security(plan: SecurityRuntimePlan, cfg: object) -> SecurityRuntimePlan:
+        if cfg is None:
+            return plan
+        return replace(
+            plan,
+            require=cast("tuple[Any, ...]", getattr(cfg, "require", ())),
+            headers=cast("Any", getattr(cfg, "headers", None)),
+            rate_limits=cast("Any", getattr(cfg, "rate_limits", None)),
+        )
+
+    @staticmethod
     def _policy_from_route_config(cfg: object) -> AuthenticationPolicy | None:
         if cfg is None:
             return None
@@ -862,37 +995,32 @@ class RouteCompiler(Generic[UserT]):
         path: str,
         scope_type: str,
         route_handler: BaseRouteHandler,
-        opt_state: tuple[AuthenticationPolicy | None, bool | None],
+        opt_state: tuple[AuthenticationPolicy | None, bool | None, bool],
         cfg: object,
     ) -> tuple[AuthenticationPolicy | None, bool | None]:
-        opt_policy, opt_excluded = opt_state
+        opt_policy, opt_excluded, has_opt_policy_key = opt_state
         cfg_policy = cast("AuthenticationPolicy | None", getattr(cfg, "auth", None)) if cfg is not None else None
         cfg_excluded = cast("bool | None", getattr(cfg, "exclude_from_auth", None)) if cfg is not None else None
-        if opt_policy is not None and cfg_policy is not None:
+        cfg_csrf = cast("bool | None", getattr(cfg, "csrf_required", None)) if cfg is not None else None
+        has_cfg_policy_key = cfg_policy is not None or cfg_excluded is not None or cfg_csrf is not None
+        if (has_opt_policy_key or opt_policy is not None or opt_excluded is not None) and has_cfg_policy_key:
             self._raise_handler_error(
-                path, scope_type, route_handler, "Route declares auth in both opt and SecurityRouteConfig"
+                path, scope_type, route_handler, "Route mixes opt and RouteSecurity policy keys on the same layer"
             )
         if (opt_excluded is True or cfg_excluded is True) and (opt_policy is not None or cfg_policy is not None):
             self._raise_handler_error(path, scope_type, route_handler, "Route declares both auth and exclude_from_auth")
-        if opt_excluded is not None and cfg_excluded is not None and opt_excluded != cfg_excluded:
-            self._raise_handler_error(
-                path,
-                scope_type,
-                route_handler,
-                "Route declares conflicting exclude_from_auth in opt and SecurityRouteConfig",
-            )
         return (cfg_policy if cfg_policy is not None else opt_policy, cfg_excluded)
 
-    def _resolve_flat_opt_policy(
-        self, path: str, scope_type: str, route_handler: BaseRouteHandler
-    ) -> AuthenticationPolicy | None:
+    def _opt_has_policy_key(self, opt_map: Mapping[str, object]) -> bool:
+        return AUTH_POLICY_OPT_KEY in opt_map or self.exclude_opt_key in opt_map or CSRF_REQUIRED_OPT_KEY in opt_map
+
+    def _resolve_flat_opt_policy(self, path: str, scope_type: str, route_handler: Any) -> AuthenticationPolicy | None:
+        opt_map = self._layer_opt_map(route_handler)
         cfg = self._layer_route_config(route_handler)
-        opt_excluded = (
-            bool(route_handler.opt[self.exclude_opt_key]) if self.exclude_opt_key in route_handler.opt else None
-        )
-        handler_policy = self._policy_from_opt(path, scope_type, route_handler, route_handler.opt)
+        opt_excluded = bool(opt_map[self.exclude_opt_key]) if self.exclude_opt_key in opt_map else None
+        handler_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
         effective_policy, cfg_excluded = self._validate_layer_sources(
-            path, scope_type, route_handler, (handler_policy, opt_excluded), cfg
+            path, scope_type, route_handler, (handler_policy, opt_excluded, self._opt_has_policy_key(opt_map)), cfg
         )
         if cfg_excluded is True:
             return exclude()
@@ -904,25 +1032,26 @@ class RouteCompiler(Generic[UserT]):
 
     def _collect_owner_policies(
         self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...]
-    ) -> tuple[dict[str, object], list[tuple[AuthenticationPolicy | None, bool | None, bool]]]:
+    ) -> tuple[
+        dict[str, object], list[tuple[AuthenticationPolicy | None, bool | None, bool]], list[Mapping[str, object]]
+    ]:
         merged_opt: dict[str, object] = {}
         owners: list[tuple[AuthenticationPolicy | None, bool | None, bool]] = []
+        owner_opt_maps: list[Mapping[str, object]] = []
         for layer in layers[:-1]:
-            layer_opt = layer_attr(layer, "opt")
-            opt_map: Mapping[str, object] = (
-                cast("Mapping[str, object]", layer_opt) if isinstance(layer_opt, Mapping) else {}
-            )
+            opt_map = self._layer_opt_map(layer)
+            owner_opt_maps.append(opt_map)
             if opt_map:
                 merged_opt.update(opt_map)
             opt_excluded = bool(opt_map[self.exclude_opt_key]) if self.exclude_opt_key in opt_map else None
             opt_policy = self._policy_from_opt(path, scope_type, route_handler, opt_map)
             cfg = self._layer_route_config(layer)
             layer_policy, cfg_excluded = self._validate_layer_sources(
-                path, scope_type, route_handler, (opt_policy, opt_excluded), cfg
+                path, scope_type, route_handler, (opt_policy, opt_excluded, self._opt_has_policy_key(opt_map)), cfg
             )
             layer_excluded = cfg_excluded if cfg_excluded is not None else opt_excluded
             owners.append((layer_policy, layer_excluded, cfg_excluded is not None))
-        return merged_opt, owners
+        return merged_opt, owners, owner_opt_maps
 
     @staticmethod
     def _resolve_owner_fallback(
@@ -941,24 +1070,52 @@ class RouteCompiler(Generic[UserT]):
         return exclude() if excluded else handler_policy
 
     def _resolve_layered_opt_policy(
-        self, path: str, scope_type: str, route_handler: BaseRouteHandler, layers: tuple[object, ...]
+        self, path: str, scope_type: str, route_handler: Any, layers: tuple[object, ...], *, layers_merged: bool = False
     ) -> AuthenticationPolicy | None:
-        merged_opt, owners = self._collect_owner_policies(path, scope_type, route_handler, layers)
-        merged_opt.update(route_handler.opt)
+        merged_opt, owners, owner_opt_maps = self._collect_owner_policies(path, scope_type, route_handler, layers)
+        handler_opt = self._layer_opt_map(route_handler)
+        merged_opt.update(handler_opt)
         excluded = bool(merged_opt.get(self.exclude_opt_key))
         handler_cfg = self._layer_route_config(route_handler)
-        handler_policy = self._policy_from_opt(path, scope_type, route_handler, route_handler.opt)
-        handler_declared_exclude = bool(route_handler.opt.get(self.exclude_opt_key)) and not any(
+        handler_policy = self._policy_from_opt(path, scope_type, route_handler, handler_opt)
+        handler_declared_exclude = bool(handler_opt.get(self.exclude_opt_key)) and not any(
             owner_excluded is True for _, owner_excluded, _ in owners
         )
         handler_declared_policy = handler_policy is not None and all(
             owner_policy is not handler_policy for owner_policy, _, _ in owners
         )
+        if layers_merged:
+            owner_exclude_values = [
+                owner_opt[self.exclude_opt_key] for owner_opt in owner_opt_maps if self.exclude_opt_key in owner_opt
+            ]
+            handler_has_opt_policy_key = (
+                (
+                    AUTH_POLICY_OPT_KEY in handler_opt
+                    and all(
+                        owner_opt.get(AUTH_POLICY_OPT_KEY, _MISSING) is not handler_opt[AUTH_POLICY_OPT_KEY]
+                        for owner_opt in owner_opt_maps
+                    )
+                )
+                or (
+                    self.exclude_opt_key in handler_opt
+                    and (not owner_exclude_values or owner_exclude_values[-1] != handler_opt[self.exclude_opt_key])
+                )
+                or (
+                    CSRF_REQUIRED_OPT_KEY in handler_opt
+                    and not any(CSRF_REQUIRED_OPT_KEY in owner_opt for owner_opt in owner_opt_maps)
+                )
+            )
+        else:
+            handler_has_opt_policy_key = self._opt_has_policy_key(handler_opt)
         effective_handler_policy, cfg_excluded = self._validate_layer_sources(
             path,
             scope_type,
             route_handler,
-            (handler_policy if handler_declared_policy else None, True if handler_declared_exclude else None),
+            (
+                handler_policy if handler_declared_policy else None,
+                True if handler_declared_exclude else None,
+                handler_has_opt_policy_key,
+            ),
             handler_cfg,
         )
         if handler_declared_exclude or cfg_excluded is True:

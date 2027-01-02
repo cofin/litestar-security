@@ -105,7 +105,7 @@ class BufferedAPIKeyUsage:
                 continue
             try:
                 await cast("Any", self.sink).record(key_id=key_id, used_at=used_at)
-            except Exception:  # noqa: BLE001 - observational sink failures cannot alter authentication
+            except Exception:  # noqa: BLE001
                 safe_increment(self.metrics, "security.api_key.usage_failure")
             else:
                 self._last_written[key_id] = used_at
@@ -237,7 +237,7 @@ class _APIKeyCredentialSlot:
             return InvalidCredentials()
         return PresentedCredential(value)
 
-    def _extract_authorization_bearer(  # noqa: PLR0911 - explicit boundary returns keep failure modes distinct
+    def _extract_authorization_bearer(  # noqa: PLR0911
         self, connection: ASGIConnection[Any, Any, Any, Any], *, header_credential: str | None
     ) -> CredentialExtraction[str]:
         auth_values = tuple(value for name, value in connection.scope["headers"] if name.lower() == b"authorization")
@@ -291,7 +291,7 @@ class _APIKeyAuthenticator:
             return InvalidCredentials()
         try:
             record = await _runtime_store(self.config).get(proof.key_id)
-        except Exception:  # noqa: BLE001 - application stores may raise anything; fail closed
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if record is None or not self.codec.matches(proof, record):
             return InvalidCredentials()
@@ -314,7 +314,7 @@ class _APIKeyAuthenticator:
         )
 
 
-def build_api_key_runtime(  # noqa: PLR0913 - explicit runtime dependencies are independently injectable
+def build_api_key_runtime(
     config: APIKeyConfig,
     resolver: IdentityResolver[APIKeyClaims, UserT],
     *,

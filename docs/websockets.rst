@@ -24,8 +24,16 @@ because the library already issues access and refresh tokens to users and
 complementary browser hardening, not server-side authentication or Origin
 validation.
 
-Configure ``SecurityConfig.websocket.connect_token_store`` to let the plugin
-inject a ``WebSocketConnectTokenIssuer`` into an authenticated mint endpoint.
+Configure ``SecurityConfig(store=...)`` (defaulting to
+``app.stores.get(DEFAULT_STORE_NAME)`` where
+:data:`~litestar_security.DEFAULT_STORE_NAME` is ``"litestar_security"``) so
+the plugin injects a :class:`~litestar_security.WebSocketConnectTokenIssuer`
+into authenticated mint endpoints. Tokens are stored under the ``"ws_connect"``
+namespace keyed by secret digest: presenting a wrong secret misses without
+burning the live token, while presenting the right secret pops the entry once
+before route, Origin, policy, and epoch checks run. Pass a dedicated Litestar
+``Store`` to :class:`~litestar_security.WebSocketSecurityConfig` via
+``connect_token_store`` only when connect tokens must use a separate backend.
 Use the registered WebSocket handler name and the exact browser Origin that
 will open the connection:
 
@@ -76,10 +84,11 @@ credential's expiry and the earliest deadline of any other authenticated
 credential on the connection. Non-expiring credentials can open sockets with
 no scheduled expiry. A revocation source closes active sockets on application
 events, and a snapshot refresher rechecks authorization during the connection.
-Custom stores persist ``WebSocketConnectAuthorization.credential_expires_at``
-as an optional UTC timestamp. Explicit ``None`` represents a non-expiring
-credential. If a legacy record omits the field, the socket retains the
-record's redemption deadline.
+The underlying Litestar ``Store`` / :class:`~litestar_security.BaseSecurityStore`
+persists serialized ``WebSocketConnectAuthorization`` entries (including
+optional UTC ``credential_expires_at``) under ``"ws_connect"``. Explicit
+``None`` represents a non-expiring credential. If a legacy entry omits the
+field, the socket retains the entry's redemption deadline.
 
 Native webview origins
 ----------------------

@@ -1,29 +1,32 @@
 """Atomic OAuth transaction and dedicated browser-binding contracts."""
 
+import json
+from base64 import urlsafe_b64decode
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
 from secrets import token_bytes
-from typing import Literal, NoReturn, Protocol, cast, runtime_checkable
+from typing import Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
-from anyio import Lock
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar.datastructures import Cookie
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
+from litestar_security._crypto import AESGCMSecretProtector, ProtectedSecret, SecretKey, SecretProtector
 from litestar_security._internal import FrozenDict, encode_base64url, is_aware_datetime, strict_text
 from litestar_security._internal import aware_utc as _aware_utc
+from litestar_security._store import _SecurityStore, coerce_store
+from litestar_security.providers._internal import reject_non_finite, unique_object
 
 __all__ = (
     "OAUTH_BINDING_COOKIE_NAME",
     "AESGCMOAuthTransactionProtector",
     "InvalidOAuthCallback",
-    "MemoryOAuthTransactionStore",
     "OAuthOperation",
     "OAuthRedirectPolicy",
     "OAuthTransaction",
@@ -31,11 +34,11 @@ __all__ = (
     "OAuthTransactionProtectorKey",
     "OAuthTransactionService",
     "OAuthTransactionStart",
-    "OAuthTransactionStore",
     "OAuthTransactionUnavailable",
     "ProtectedOAuthSecret",
     "SecretStr",
     "aware_utc",
+    "frontchannel_marker_key",
     "oauth_binding_cookie",
     "oauth_transaction_associated_data",
     "pkce_s256",
@@ -55,9 +58,9 @@ _MAXIMUM_COOKIE_AGE = 600
 _STATE_DIGEST_DOMAIN = b"litestar-security:oauth:state:v1\x00"
 _BINDING_DIGEST_DOMAIN = b"litestar-security:oauth:binding:v1\x00"
 _PROTECTED_SECRET_DOMAIN = b"litestar-security:oauth:transaction:v1\x00"
+_OAUTH_TX_NAMESPACE = "oauth_tx"
+_ENVELOPE_VERSION = 1
 _PKCE_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-_AES_256_KEY_BYTES = 32
-_AES_GCM_NONCE_BYTES = 12
 _BINDING_COOKIE_SAMESITE = frozenset({"lax", "strict", "none"})
 
 
@@ -100,139 +103,10 @@ class SecretStr:
         return self._value
 
 
-@dataclass(frozen=True, slots=True)
-class ProtectedOAuthSecret:
-    """Opaque application-protected OAuth transaction secret."""
-
-    ciphertext: bytes = field(repr=False)
-    key_version: str
-
-    def __post_init__(self) -> None:
-        """Require non-empty ciphertext and a stable key version."""
-        if (
-            self.ciphertext.__class__ is not bytes
-            or not self.ciphertext
-            or self.key_version.__class__ is not str
-            or not self.key_version.strip()
-        ):
-            message = "Protected OAuth secret requires ciphertext and a key version"
-            raise ValueError(message)
-
-
-@runtime_checkable
-class OAuthTransactionProtector(Protocol):
-    """Protect recoverable transaction secrets with application-owned keys."""
-
-    @property
-    def active_key_version(self) -> str:
-        """Return the stable version used by the next protection operation."""
-        ...  # pragma: no cover
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedOAuthSecret:
-        """Protect one secret under exact transaction-associated data.
-
-        Args:
-            secret: The plaintext secret to protect.
-            associated_data: The transaction identity and secret purpose.
-
-        Returns:
-            An opaque ciphertext envelope.
-        """
-        ...  # pragma: no cover
-
-    async def unprotect(self, protected: ProtectedOAuthSecret, *, associated_data: bytes) -> bytes:
-        """Recover one secret under its original transaction-associated data.
-
-        Args:
-            protected: The stored opaque envelope.
-            associated_data: The transaction identity and secret purpose.
-
-        Returns:
-            The recovered plaintext for immediate protocol use.
-        """
-        ...  # pragma: no cover
-
-
-@dataclass(frozen=True, slots=True)
-class OAuthTransactionProtectorKey:
-    """One AES-256-GCM OAuth transaction key selected by a non-secret version."""
-
-    key_version: str
-    key: bytes = field(repr=False)
-
-    def __post_init__(self) -> None:
-        """Require a stable version and exact AES-256 key material."""
-        if not strict_text(self.key_version) or self.key.__class__ is not bytes or len(self.key) != _AES_256_KEY_BYTES:
-            message = "OAuth transaction protector key requires a version and 32-byte key"
-            raise ImproperlyConfiguredException(detail=message)
-
-
-@dataclass(frozen=True, slots=True)
-class AESGCMOAuthTransactionProtector:
-    """Protect OAuth transaction secrets with AES-256-GCM application-owned keys."""
-
-    active_key: OAuthTransactionProtectorKey = field(repr=False)
-    retained_keys: tuple[OAuthTransactionProtectorKey, ...] = field(default=(), repr=False)
-    entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
-    _keys: Mapping[str, OAuthTransactionProtectorKey] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        """Compile a unique versioned key ring and validate the entropy source."""
-        keys = (self.active_key, *self.retained_keys)
-        if (
-            any(key.__class__ is not OAuthTransactionProtectorKey for key in keys)
-            or len({key.key_version for key in keys}) != len(keys)
-            or not callable(self.entropy)
-        ):
-            message = "OAuth transaction protector requires unique keys and callable entropy"
-            raise ImproperlyConfiguredException(detail=message)
-        object.__setattr__(self, "_keys", {key.key_version: key for key in keys})
-
-    @property
-    def active_key_version(self) -> str:
-        """Return the version used by the next protection operation."""
-        return self.active_key.key_version
-
-    async def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedOAuthSecret:
-        """Encrypt one transaction secret under exact associated data.
-
-        Args:
-            secret: Plaintext transaction secret bytes.
-            associated_data: Unencrypted transaction and purpose binding.
-
-        Returns:
-            A versioned, nonce-prefixed ciphertext envelope.
-
-        Raises:
-            ValueError: If the entropy source does not return a 12-byte nonce.
-        """
-        nonce = self.entropy(_AES_GCM_NONCE_BYTES)
-        if nonce.__class__ is not bytes or len(nonce) != _AES_GCM_NONCE_BYTES:
-            message = "OAuth transaction protector entropy must return a 12-byte nonce"
-            raise ValueError(message)
-        ciphertext = nonce + AESGCM(self.active_key.key).encrypt(nonce, secret, associated_data)
-        return ProtectedOAuthSecret(ciphertext=ciphertext, key_version=self.active_key.key_version)
-
-    async def unprotect(self, protected: ProtectedOAuthSecret, *, associated_data: bytes) -> bytes:
-        """Decrypt one envelope only under its original associated data.
-
-        Args:
-            protected: Versioned ciphertext envelope.
-            associated_data: Exact unencrypted transaction and purpose binding.
-
-        Returns:
-            The authenticated plaintext bytes.
-
-        Raises:
-            ValueError: If the key version or ciphertext envelope is invalid.
-            cryptography.exceptions.InvalidTag: If authentication fails.
-        """
-        key = self._keys.get(protected.key_version)
-        if key is None or len(protected.ciphertext) <= _AES_GCM_NONCE_BYTES:
-            message = "OAuth transaction protector envelope is invalid"
-            raise ValueError(message)
-        nonce, ciphertext = protected.ciphertext[:_AES_GCM_NONCE_BYTES], protected.ciphertext[_AES_GCM_NONCE_BYTES:]
-        return AESGCM(key.key).decrypt(nonce, ciphertext, associated_data)
+ProtectedOAuthSecret = ProtectedSecret
+OAuthTransactionProtector = SecretProtector
+OAuthTransactionProtectorKey = SecretKey
+AESGCMOAuthTransactionProtector = AESGCMSecretProtector
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,180 +167,7 @@ class OAuthTransaction:
             raise ValueError(message)
 
 
-@runtime_checkable
-class OAuthTransactionStore(Protocol):
-    """Persist transactions and consume a matching transaction atomically.
-
-    Implementations must protect the recoverable PKCE verifier and nonce at
-    rest. ``consume()`` must perform matching and deletion as one atomic
-    operation so no two callbacks can receive the same transaction.
-    """
-
-    async def create(self, transaction: OAuthTransaction) -> None:
-        """Persist one new transaction.
-
-        Args:
-            transaction: The validated server-side transaction.
-        """
-        ...  # pragma: no cover
-
-    async def consume(
-        self, *, state_digest: bytes, binding_digest: bytes, provider: str, now: datetime
-    ) -> OAuthTransaction | None:
-        """Atomically return and remove one exact, unexpired match.
-
-        Args:
-            state_digest: The state lookup digest.
-            binding_digest: The dedicated browser-cookie digest.
-            provider: The provider route receiving the callback.
-            now: The authoritative callback time.
-
-        Returns:
-            The one consumed transaction, or ``None`` for every lookup miss.
-        """
-        ...  # pragma: no cover
-
-
-@dataclass(frozen=True, slots=True)
-class _StoredOAuthTransaction:
-    transaction: OAuthTransaction
-    pkce_verifier: ProtectedOAuthSecret
-    nonce: ProtectedOAuthSecret | None
-
-
-class MemoryOAuthTransactionStore:
-    """Atomic in-memory reference store with protected recoverable secrets."""
-
-    __slots__ = ("_capacity", "_clock", "_lock", "_protector", "_records")
-
-    def __init__(
-        self,
-        *,
-        protector: OAuthTransactionProtector,
-        capacity: int = 1_024,
-        clock: Callable[[], datetime] | None = None,
-    ) -> None:
-        """Initialize the reference store.
-
-        Args:
-            protector: Application-owned transaction secret protection.
-            capacity: Maximum number of live transactions retained.
-            clock: Aware time source used for bounded expiry cleanup.
-
-        Raises:
-            ImproperlyConfiguredException: If the protector contract is absent.
-        """
-        protector_value = cast("object", protector)
-        if (
-            not isinstance(protector_value, OAuthTransactionProtector)
-            or capacity.__class__ is not int
-            or capacity < 1
-            or (clock is not None and not callable(clock))
-        ):
-            message = "OAuth transaction protector must implement OAuthTransactionProtector"
-            raise ImproperlyConfiguredException(detail=message)
-        self._protector = protector
-        self._capacity = capacity
-        self._clock = clock
-        self._records: dict[tuple[bytes, bytes, str], _StoredOAuthTransaction] = {}
-        self._lock = Lock()
-
-    async def create(self, transaction: OAuthTransaction) -> None:
-        """Protect and persist one new transaction.
-
-        Args:
-            transaction: The validated server-side transaction.
-
-        Raises:
-            ValueError: If an identical transaction lookup already exists.
-        """
-        pkce_verifier = await self._protector.protect(
-            transaction.pkce_verifier.get_secret_value().encode("ascii"),
-            associated_data=oauth_transaction_associated_data(
-                transaction.state_digest, transaction.binding_digest, transaction.provider, purpose="pkce"
-            ),
-        )
-        nonce = (
-            await self._protector.protect(
-                transaction.nonce.get_secret_value().encode("ascii"),
-                associated_data=oauth_transaction_associated_data(
-                    transaction.state_digest, transaction.binding_digest, transaction.provider, purpose="nonce"
-                ),
-            )
-            if transaction.nonce is not None
-            else None
-        )
-        redacted = replace(transaction, pkce_verifier=SecretStr("*"), nonce=None)
-        key = (transaction.state_digest, transaction.binding_digest, transaction.provider)
-        async with self._lock:
-            if self._clock is not None:
-                now = self._clock()
-                if not is_aware_datetime(now):
-                    message = "OAuth transaction store clock must return aware time"
-                    raise ValueError(message)
-                expired = tuple(key for key, stored in self._records.items() if now >= stored.transaction.expires_at)
-                for expired_key in expired:
-                    del self._records[expired_key]
-            if key in self._records:
-                message = "OAuth transaction already exists"
-                raise ValueError(message)
-            if len(self._records) >= self._capacity:
-                message = "OAuth transaction store capacity reached"
-                raise OverflowError(message)
-            self._records[key] = _StoredOAuthTransaction(transaction=redacted, pkce_verifier=pkce_verifier, nonce=nonce)
-
-    async def consume(
-        self, *, state_digest: bytes, binding_digest: bytes, provider: str, now: datetime
-    ) -> OAuthTransaction | None:
-        """Atomically return and remove one exact, unexpired match.
-
-        Args:
-            state_digest: The state lookup digest.
-            binding_digest: The dedicated browser-cookie digest.
-            provider: The provider route receiving the callback.
-            now: The authoritative callback time.
-
-        Returns:
-            The one consumed transaction, or ``None`` for every lookup miss.
-        """
-        key = (state_digest, binding_digest, provider)
-        async with self._lock:
-            expired = tuple(key for key, value in self._records.items() if now >= value.transaction.expires_at)
-            for expired_key in expired:
-                del self._records[expired_key]
-            stored = self._records.pop(key, None)
-        if stored is None or now >= stored.transaction.expires_at:
-            return None
-        pkce_verifier = await self._protector.unprotect(
-            stored.pkce_verifier,
-            associated_data=oauth_transaction_associated_data(
-                stored.transaction.state_digest,
-                stored.transaction.binding_digest,
-                stored.transaction.provider,
-                purpose="pkce",
-            ),
-        )
-        nonce = (
-            await self._protector.unprotect(
-                stored.nonce,
-                associated_data=oauth_transaction_associated_data(
-                    stored.transaction.state_digest,
-                    stored.transaction.binding_digest,
-                    stored.transaction.provider,
-                    purpose="nonce",
-                ),
-            )
-            if stored.nonce is not None
-            else None
-        )
-        return replace(
-            stored.transaction,
-            pkce_verifier=SecretStr(pkce_verifier.decode("ascii")),
-            nonce=SecretStr(nonce.decode("ascii")) if nonce is not None else None,
-        )
-
-
-class InvalidOAuthCallback(RuntimeError):  # noqa: N818 - public domain outcome is intentionally adjective-first
+class InvalidOAuthCallback(RuntimeError):  # noqa: N818
     """Reject every invalid OAuth callback with one stable public outcome."""
 
     def __init__(self) -> None:
@@ -474,7 +175,7 @@ class InvalidOAuthCallback(RuntimeError):  # noqa: N818 - public domain outcome 
         super().__init__("OAuth callback is invalid")
 
 
-class OAuthTransactionUnavailable(RuntimeError):  # noqa: N818 - matches the established VerificationUnavailable outcome
+class OAuthTransactionUnavailable(RuntimeError):  # noqa: N818
     """Indicate that transaction persistence or protection is unavailable."""
 
     def __init__(self) -> None:
@@ -589,23 +290,26 @@ class OAuthTransactionStart:
 class OAuthTransactionService:
     """Generate, persist, and atomically consume OAuth transactions."""
 
-    store: OAuthTransactionStore
+    store: Store | _SecurityStore
     pepper: bytes = field(repr=False)
     redirects: OAuthRedirectPolicy
+    protector: SecretProtector = field(repr=False)
     lifetime: timedelta = _DEFAULT_TRANSACTION_LIFETIME
     entropy: Callable[[int], bytes] | None = field(default=None, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate strong explicit configuration."""
-        store_value = cast("object", self.store)
-        if not isinstance(store_value, OAuthTransactionStore):
-            message = "OAuth transaction store must implement OAuthTransactionStore"
-            raise ImproperlyConfiguredException(detail=message)
+        coerced_store = coerce_store(self.store, label="OAuth transaction store")
         if self.pepper.__class__ is not bytes or len(self.pepper) < _MINIMUM_PEPPER_BYTES:
             message = "OAuth transaction pepper must contain at least 32 bytes"
             raise ImproperlyConfiguredException(detail=message)
         if self.redirects.__class__ is not OAuthRedirectPolicy:
             message = "OAuth redirect policy is invalid"
+            raise ImproperlyConfiguredException(detail=message)
+        protector_value = cast("object", self.protector)
+        if not isinstance(protector_value, SecretProtector):
+            message = "OAuth transaction protector must implement SecretProtector"
             raise ImproperlyConfiguredException(detail=message)
         if not timedelta() < self.lifetime <= _DEFAULT_TRANSACTION_LIFETIME:
             message = "OAuth transaction lifetime must be positive and at most ten minutes"
@@ -614,10 +318,11 @@ class OAuthTransactionService:
         if entropy_value is not None and not callable(entropy_value):
             message = "OAuth transaction entropy must be callable"
             raise ImproperlyConfiguredException(detail=message)
+        object.__setattr__(self, "_store", coerced_store)
         if self.entropy is None:
             object.__setattr__(self, "entropy", token_bytes)
 
-    async def start(  # noqa: PLR0913 - every security binding is explicit
+    async def start(
         self,
         *,
         operation: OAuthOperation,
@@ -677,7 +382,7 @@ class OAuthTransactionService:
             if browser_binding is None:
                 browser_binding = SecretStr(encode_base64url(self._entropy(entropy, _BINDING_BYTES)))
             elif self._callback_secret(browser_binding) is None:
-                raise ValueError  # noqa: TRY301 - normalize invalid caller-supplied binding through one failure path
+                raise ValueError  # noqa: TRY301
             verifier = SecretStr(encode_base64url(self._entropy(entropy, _PKCE_BYTES)))
             nonce = SecretStr(encode_base64url(self._entropy(entropy, _NONCE_BYTES))) if include_nonce else None
             transaction = OAuthTransaction(
@@ -699,8 +404,28 @@ class OAuthTransactionService:
                 maximum_authentication_age=maximum_authentication_age,
                 expires_at=now + self.lifetime,
             )
-            await self.store.create(transaction)
-        except Exception:  # noqa: BLE001 - sanitize entropy, protector, and application-store failures
+            protected_pkce = await self.protector.protect(
+                verifier.get_secret_value().encode("ascii"),
+                associated_data=oauth_transaction_associated_data(
+                    transaction.state_digest, transaction.binding_digest, transaction.provider, purpose="pkce"
+                ),
+            )
+            protected_nonce = (
+                await self.protector.protect(
+                    nonce.get_secret_value().encode("ascii"),
+                    associated_data=oauth_transaction_associated_data(
+                        transaction.state_digest, transaction.binding_digest, transaction.provider, purpose="nonce"
+                    ),
+                )
+                if nonce is not None
+                else None
+            )
+            payload = _encode_envelope(transaction, protected_pkce=protected_pkce, protected_nonce=protected_nonce)
+            tx_key = _transaction_store_key(transaction.provider, transaction.state_digest, transaction.binding_digest)
+            written = await self._store.put(_OAUTH_TX_NAMESPACE, tx_key, payload, ttl=self.lifetime, overwrite=False)
+            if not written:
+                raise ValueError  # noqa: TRY301
+        except Exception:  # noqa: BLE001
             raise OAuthTransactionUnavailable from None
         return OAuthTransactionStart(
             state=state,
@@ -710,7 +435,7 @@ class OAuthTransactionService:
             transaction=transaction,
         )
 
-    async def consume(  # noqa: PLR0913 - every callback binding is explicit
+    async def consume(
         self,
         *,
         state: SecretStr | str,
@@ -748,19 +473,53 @@ class OAuthTransactionService:
             or not is_aware_datetime(now)
         ):
             raise InvalidOAuthCallback
+        state_digest = self._digest(_STATE_DIGEST_DOMAIN, state_value)
+        binding_digest = self._digest(_BINDING_DIGEST_DOMAIN, binding_value)
+        tx_key = _transaction_store_key(provider, state_digest, binding_digest)
         try:
-            transaction = await self.store.consume(
-                state_digest=self._digest(_STATE_DIGEST_DOMAIN, state_value),
-                binding_digest=self._digest(_BINDING_DIGEST_DOMAIN, binding_value),
-                provider=provider,
-                now=now,
-            )
-        except Exception:  # noqa: BLE001 - sanitize protector and application-store failures
+            raw = await self._store.pop(_OAUTH_TX_NAMESPACE, tx_key)
+        except Exception:  # noqa: BLE001
             raise OAuthTransactionUnavailable from None
-        if (
-            transaction is None
-            or (operation is not None and transaction.operation is not operation)
-            or not self._session_matches(transaction.session_binding, session_binding)
+        if raw is None:
+            raise InvalidOAuthCallback
+        try:
+            document, pkce_secret, nonce_secret, expires_at = _decode_envelope(
+                raw, state_digest=state_digest, binding_digest=binding_digest, provider=provider
+            )
+        except Exception:  # noqa: BLE001
+            raise OAuthTransactionUnavailable from None
+        if now >= expires_at:
+            raise InvalidOAuthCallback
+        try:
+            pkce_verifier = await self.protector.unprotect(
+                pkce_secret,
+                associated_data=oauth_transaction_associated_data(
+                    state_digest, binding_digest, provider, purpose="pkce"
+                ),
+            )
+            nonce = (
+                await self.protector.unprotect(
+                    nonce_secret,
+                    associated_data=oauth_transaction_associated_data(
+                        state_digest, binding_digest, provider, purpose="nonce"
+                    ),
+                )
+                if nonce_secret is not None
+                else None
+            )
+            transaction = _build_transaction(
+                document,
+                state_digest=state_digest,
+                binding_digest=binding_digest,
+                provider=provider,
+                pkce_verifier=pkce_verifier,
+                nonce=nonce,
+                expires_at=expires_at,
+            )
+        except Exception:  # noqa: BLE001
+            raise OAuthTransactionUnavailable from None
+        if (operation is not None and transaction.operation is not operation) or not self._session_matches(
+            transaction.session_binding, session_binding
         ):
             raise InvalidOAuthCallback
         return transaction
@@ -876,8 +635,8 @@ def oauth_transaction_associated_data(
 ) -> bytes:
     """Build domain-separated AEAD associated data for one OAuth transaction.
 
-    Custom :class:`OAuthTransactionStore` implementations should pass this
-    value to :meth:`OAuthTransactionProtector.protect` and
+    Callers sealing OAuth transaction secrets should pass this value to
+    :meth:`OAuthTransactionProtector.protect` and
     :meth:`OAuthTransactionProtector.unprotect` so ciphertexts stay bound to
     the transaction's state digest, browser binding digest, provider, and
     secret purpose.
@@ -907,7 +666,133 @@ def oauth_transaction_associated_data(
     prefix = _PROTECTED_SECRET_DOMAIN + state_digest + binding_digest + provider.encode("utf-8") + b"\x00"
     if purpose is None:
         return prefix
-    if purpose not in {"pkce", "nonce"}:
+    purpose_value: object = purpose
+    if purpose_value not in {"pkce", "nonce"}:
         message = "OAuth transaction secret purpose must be 'pkce' or 'nonce'"
         raise ValueError(message)
     return prefix + purpose.encode("ascii")
+
+
+def frontchannel_marker_key(provider: str, issuer: str, session_id: str, binding: str) -> str:
+    """Build a domain-separated ephemeral lookup key for a front-channel logout marker.
+
+    Args:
+        provider: Configured OAuth provider name.
+        issuer: Verified issuer identifier for the logout notification.
+        session_id: Provider session identifier.
+        binding: Local browser or session binding value.
+
+    Returns:
+        A prefixed SHA-256 hex digest key for ephemeral storage.
+    """
+    raw = f"{provider}\x00{issuer}\x00{session_id}\x00{binding}".encode()
+    return f"fc:{sha256(raw).hexdigest()}"
+
+
+def _transaction_store_key(provider: str, state_digest: bytes, binding_digest: bytes) -> str:
+    return sha256(provider.encode("utf-8") + b"\x00" + state_digest + binding_digest).hexdigest()
+
+
+def _encode_protected_secret(protected: ProtectedSecret) -> dict[str, str]:
+    return {"ciphertext": encode_base64url(protected.ciphertext), "key_version": protected.key_version}
+
+
+def _decode_protected_secret(value: object) -> ProtectedSecret:
+    if not isinstance(value, Mapping):
+        raise TypeError
+    record = cast("Mapping[str, object]", value)
+    encoded = record.get("ciphertext")
+    key_version = record.get("key_version")
+    if not isinstance(encoded, str) or not isinstance(key_version, str):
+        raise TypeError
+    padded = f"{encoded}{'=' * (-len(encoded) % 4)}"
+    return ProtectedSecret(ciphertext=urlsafe_b64decode(padded.encode("ascii")), key_version=key_version)
+
+
+def _encode_envelope(
+    transaction: OAuthTransaction, *, protected_pkce: ProtectedSecret, protected_nonce: ProtectedSecret | None
+) -> bytes:
+    document: dict[str, object] = {
+        "version": _ENVELOPE_VERSION,
+        "state_digest": encode_base64url(transaction.state_digest),
+        "binding_digest": encode_base64url(transaction.binding_digest),
+        "operation": transaction.operation.value,
+        "provider": transaction.provider,
+        "expected_issuer": transaction.expected_issuer,
+        "redirect_uri": transaction.redirect_uri,
+        "return_to": transaction.return_to,
+        "requested_scopes": sorted(transaction.requested_scopes),
+        "pkce_verifier": _encode_protected_secret(protected_pkce),
+        "nonce": _encode_protected_secret(protected_nonce) if protected_nonce is not None else None,
+        "account_id": transaction.account_id,
+        "session_binding": transaction.session_binding,
+        "security_epoch": transaction.security_epoch,
+        "provider_account_id": transaction.provider_account_id,
+        "step_up_purpose": transaction.step_up_purpose,
+        "maximum_authentication_age": transaction.maximum_authentication_age,
+        "expires_at": transaction.expires_at.isoformat(),
+    }
+    return json.dumps(document, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _decode_envelope(
+    raw: bytes, *, state_digest: bytes, binding_digest: bytes, provider: str
+) -> tuple[dict[str, object], ProtectedSecret, ProtectedSecret | None, datetime]:
+    loaded = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_non_finite)
+    if not isinstance(loaded, dict):
+        raise TypeError
+    document = cast("dict[str, object]", loaded)
+    version = document.get("version")
+    scopes = document.get("requested_scopes")
+    expires_raw = document.get("expires_at")
+    operation_raw = document.get("operation")
+    if (
+        version.__class__ is not int
+        or version != _ENVELOPE_VERSION
+        or document.get("provider") != provider
+        or document.get("state_digest") != encode_base64url(state_digest)
+        or document.get("binding_digest") != encode_base64url(binding_digest)
+        or not isinstance(document.get("redirect_uri"), str)
+        or not isinstance(document.get("return_to"), str)
+        or not isinstance(scopes, list)
+        or not isinstance(expires_raw, str)
+        or not isinstance(operation_raw, str)
+    ):
+        raise ValueError
+    expires_at = aware_utc(datetime.fromisoformat(expires_raw))
+    pkce_secret = _decode_protected_secret(document.get("pkce_verifier"))
+    nonce_raw = document.get("nonce")
+    nonce_secret = _decode_protected_secret(nonce_raw) if nonce_raw is not None else None
+    return document, pkce_secret, nonce_secret, expires_at
+
+
+def _build_transaction(
+    document: Mapping[str, object],
+    *,
+    state_digest: bytes,
+    binding_digest: bytes,
+    provider: str,
+    pkce_verifier: bytes,
+    nonce: bytes | None,
+    expires_at: datetime,
+) -> OAuthTransaction:
+    scopes = cast("list[object]", document["requested_scopes"])
+    return OAuthTransaction(
+        state_digest=state_digest,
+        binding_digest=binding_digest,
+        operation=OAuthOperation(cast("str", document["operation"])),
+        provider=provider,
+        expected_issuer=cast("str | None", document.get("expected_issuer")),
+        redirect_uri=cast("str", document["redirect_uri"]),
+        return_to=cast("str", document["return_to"]),
+        requested_scopes=frozenset(cast("list[str]", scopes)),
+        pkce_verifier=SecretStr(pkce_verifier.decode("ascii")),
+        nonce=SecretStr(nonce.decode("ascii")) if nonce is not None else None,
+        account_id=cast("str | None", document.get("account_id")),
+        session_binding=cast("str | None", document.get("session_binding")),
+        security_epoch=cast("int | None", document.get("security_epoch")),
+        provider_account_id=cast("str | None", document.get("provider_account_id")),
+        step_up_purpose=cast("str | None", document.get("step_up_purpose")),
+        maximum_authentication_age=cast("int | None", document.get("maximum_authentication_age")),
+        expires_at=expires_at,
+    )

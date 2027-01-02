@@ -1,15 +1,16 @@
 """JWKS fetching tests, including the fetcher's bounded worker normalization."""
 
-import json
 from collections.abc import Callable, Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from math import inf, nan
 from threading import Event as ThreadEvent
 from threading import Lock as ThreadLock
+from threading import get_ident
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from anyio import CapacityLimiter, Event, create_task_group, fail_after
+from anyio import Event, create_task_group, fail_after
 from anyio.lowlevel import checkpoint
 from litestar.exceptions import ImproperlyConfiguredException
 
@@ -19,7 +20,6 @@ from litestar_security.providers.jwks import (
     CachedJWKSProvider,
     JWKSFetchOutcome,
     JWKSFetchTarget,
-    JWKSSource,
     NoOpSecurityMetrics,
     SecurityMetrics,
     SyncJWKSFetcher,
@@ -27,7 +27,6 @@ from litestar_security.providers.jwks import (
     normalize_fetcher,
 )
 from litestar_security.providers.jwt import (
-    JWTValidationConfig,
     LocalKeyRing,
     PyJWTVerifier,
     SigningKey,
@@ -39,13 +38,12 @@ from litestar_security.providers.jwt import (
     normalize_verifier,
 )
 from litestar_security.providers.jwt import _keyring as jwt_keyring
-from tests.fixtures.collaborators import RecordingJWKSFetcher
+from litestar_security.workers import WorkerLimiter
+from tests.fixtures.collaborators import RecordingJWKSFetcher, build_jwks_response, build_jwks_source, build_jwt_config
 
 _JWT_NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
 
 _JWT_ISSUER = "https://issuer.example"
-
-_JWT_AUDIENCE = "litestar-security"
 
 _JWKS_URI = f"{_JWT_ISSUER}/.well-known/jwks.json"
 
@@ -95,8 +93,8 @@ async def test_jwks_fetcher_normalization_selects_async_or_bounded_sync_once() -
 
     request = JWKSFetchTarget(issuer=_JWT_ISSUER, jwks_uri=_JWKS_URI)
     async_fetcher = AsyncFetcher()
-    normalized_async = normalize_fetcher(async_fetcher, limiter=CapacityLimiter(1))
-    normalized_sync = normalize_fetcher(SyncFetcher(), limiter=CapacityLimiter(2), metrics=Metrics())
+    normalized_async = normalize_fetcher(async_fetcher, limiter=WorkerLimiter(1))
+    normalized_sync = normalize_fetcher(SyncFetcher(), limiter=WorkerLimiter(2), metrics=Metrics())
 
     assert isinstance(normalized_sync, AsyncJWKSFetcher)
     assert isinstance(normalized_async, AsyncJWKSFetcher)
@@ -125,8 +123,11 @@ async def test_jwks_async_fetcher_normalization_exposes_async_close(close_mode: 
             closes.append("async")
 
     fetchers = {"absent": Fetcher, "sync": SyncCloseFetcher, "async": AsyncCloseFetcher}
-    normalized = normalize_fetcher(fetchers[close_mode](), limiter=CapacityLimiter(1))
+    fetcher = fetchers[close_mode]()
+    normalized = normalize_fetcher(fetcher, limiter=WorkerLimiter(1))
 
+    assert (normalized is fetcher) == (close_mode == "async")
+    assert isinstance(normalized, AsyncJWKSFetcher)
     await normalized.aclose()
 
     assert closes == ([] if close_mode == "absent" else [close_mode])
@@ -137,18 +138,24 @@ async def test_jwks_async_fetcher_normalization_exposes_async_close(close_mode: 
     [
         (object(), 1, 1.0, None, "must define fetch"),
         (RecordingJWKSFetcher(), 1, 0.0, None, "timeout must be finite and positive"),
+        (RecordingJWKSFetcher(), 1, nan, None, "timeout must be finite and positive"),
         (RecordingJWKSFetcher(), 1, 1.0, object(), "must implement SecurityMetrics"),
         (RecordingJWKSFetcher(), inf, 1.0, None, "limiter must have finite bounded capacity"),
     ],
-    ids=["missing-fetch", "zero-timeout", "invalid-metrics", "unbounded-limiter"],
+    ids=["missing-fetch", "zero-timeout", "nan-timeout", "invalid-metrics", "unbounded-limiter"],
 )
 def test_jwks_fetcher_normalization_rejects_invalid_configuration(
     fetcher: object, limiter_tokens: float, timeout: float, metrics: object, match: str
 ) -> None:
+    limiter: object = (
+        WorkerLimiter(limiter_tokens)
+        if isinstance(limiter_tokens, int)
+        else SimpleNamespace(total_tokens=limiter_tokens)
+    )
     with pytest.raises(ImproperlyConfiguredException, match=match):
         normalize_fetcher(  # type: ignore[arg-type]
             fetcher,
-            limiter=CapacityLimiter(limiter_tokens),
+            limiter=limiter,  # type: ignore[arg-type]
             timeout=timeout,
             metrics=metrics,  # type: ignore[arg-type]
         )
@@ -158,14 +165,20 @@ async def test_jwks_sync_fetcher_is_bounded_without_blocking_the_event_loop() ->
     started = ThreadEvent()
     release = ThreadEvent()
     calls: list[JWKSFetchOutcome] = []
+    event_loop_thread = get_ident()
+    worker_threads: dict[str, int] = {}
 
     class SyncFetcher:
         def fetch(self, _request: JWKSFetchTarget) -> JWKSFetchOutcome:
+            worker_threads["fetch"] = get_ident()
             started.set()
             release.wait(timeout=1)
             return JWKSFetchOutcome(status_code=200, body=b'{"keys":[]}')
 
-    normalized = normalize_fetcher(SyncFetcher(), limiter=CapacityLimiter(1))
+        def close(self) -> None:
+            worker_threads["close"] = get_ident()
+
+    normalized = normalize_fetcher(SyncFetcher(), limiter=WorkerLimiter(1))
     request = JWKSFetchTarget(issuer=_JWT_ISSUER, jwks_uri=_JWKS_URI)
 
     async def fetch() -> None:
@@ -181,7 +194,12 @@ async def test_jwks_sync_fetcher_is_bounded_without_blocking_the_event_loop() ->
         assert calls == []
         release.set()
 
+    await normalized.aclose()
+
     assert len(calls) == 2
+    assert worker_threads.keys() == {"fetch", "close"}
+    assert worker_threads["fetch"] != event_loop_thread
+    assert worker_threads["close"] != event_loop_thread
 
 
 async def test_sync_crypto_normalization_is_bounded_and_keeps_the_event_loop_live() -> None:  # noqa: C901, PLR0915
@@ -205,7 +223,7 @@ async def test_sync_crypto_normalization_is_bounded_and_keeps_the_event_loop_liv
             records.append((name, value))
 
     class SyncVerifier:
-        config = _jwt_config("EdDSA")
+        config = build_jwt_config("EdDSA")
 
         def verify(self, _token: str, *, now: datetime) -> InvalidCredentials:
             nonlocal active, maximum_active
@@ -221,7 +239,7 @@ async def test_sync_crypto_normalization_is_bounded_and_keeps_the_event_loop_liv
             return InvalidCredentials()
 
     class AsyncVerifier:
-        config = _jwt_config("EdDSA")
+        config = build_jwt_config("EdDSA")
 
         async def verify(self, _token: str, *, now: datetime) -> InvalidCredentials:
             assert now is _JWT_NOW
@@ -296,7 +314,7 @@ async def test_sync_crypto_timeout_is_sanitized() -> None:
     release = ThreadEvent()
 
     class SyncVerifier:
-        config = _jwt_config("EdDSA")
+        config = build_jwt_config("EdDSA")
 
         def verify(self, _token: str, *, now: datetime) -> InvalidCredentials:
             del now
@@ -329,7 +347,7 @@ class _TestSyncSigner:
 
 class _TestSyncVerifier:
     def __init__(self) -> None:
-        self.config = _jwt_config("EdDSA")
+        self.config = build_jwt_config("EdDSA")
 
     def verify(self, _token: str, *, now: datetime) -> InvalidCredentials:
         del now
@@ -355,7 +373,7 @@ class _TestSyncVerifier:
         ),
         (
             lambda _sk, vk: VerificationKeySet(issuer=_JWT_ISSUER, keys=(vk,)).build_verifier(
-                _jwt_config("EdDSA"),
+                build_jwt_config("EdDSA"),
                 worker_limits=object(),  # type: ignore[arg-type]
             ),
             "worker limits must be WorkerLimits",
@@ -369,15 +387,19 @@ class _TestSyncVerifier:
             "worker limits must be WorkerLimits",
         ),
         (
-            lambda _sk, vk: PyJWTVerifier(config=_jwt_config("EdDSA"), key=vk, limiter=CapacityLimiter(inf)),
+            lambda _sk, vk: PyJWTVerifier(
+                config=build_jwt_config("EdDSA"),
+                key=vk,
+                limiter=SimpleNamespace(total_tokens=inf),  # type: ignore[arg-type]
+            ),
             "limiter must have finite bounded capacity",
         ),
         (
-            lambda _sk, vk: PyJWTVerifier(config=_jwt_config("EdDSA"), key=vk, worker_timeout=inf),
+            lambda _sk, vk: PyJWTVerifier(config=build_jwt_config("EdDSA"), key=vk, worker_timeout=inf),
             "timeout must be finite and positive",
         ),
         (
-            lambda sk, _vk: jwt_keyring._LocalJWTSigner(  # noqa: SLF001 - worker timeout validation boundary
+            lambda sk, _vk: jwt_keyring._LocalJWTSigner(  # noqa: SLF001
                 issuer=_JWT_ISSUER, signing_key=sk, worker_timeout=inf
             ),
             "timeout must be finite and positive",
@@ -415,10 +437,10 @@ async def test_jwks_sync_fetcher_timeout_maps_to_unavailable(
     class SyncFetcher:
         def fetch(self, _request: JWKSFetchTarget) -> JWKSFetchOutcome:
             release.wait(timeout=1)
-            return _jwks_response(_verification_jwk(jwt_key_material))
+            return build_jwks_response(_verification_jwk(jwt_key_material))
 
-    normalized = normalize_fetcher(SyncFetcher(), limiter=CapacityLimiter(1), timeout=0.01)
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=normalized)
+    normalized = normalize_fetcher(SyncFetcher(), limiter=WorkerLimiter(1), timeout=0.01)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=normalized)
 
     outcome = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
     release.set()
@@ -426,52 +448,8 @@ async def test_jwks_sync_fetcher_timeout_maps_to_unavailable(
     assert isinstance(outcome, VerificationUnavailable)
 
 
-def _jwt_config(
-    algorithm: str,
-    *,
-    access_token_profile: bool = True,
-    subject_required: bool = True,
-    required_claims: frozenset[str] = frozenset({"iss", "sub", "aud", "exp", "iat"}),
-    maximum_lifetime: timedelta | None = timedelta(hours=1),
-) -> JWTValidationConfig:
-    return JWTValidationConfig(
-        issuer=_JWT_ISSUER,
-        audiences=frozenset({_JWT_AUDIENCE}),
-        algorithms=frozenset({algorithm}),
-        required_claims=required_claims,
-        access_token_profile=access_token_profile,
-        subject_required=subject_required,
-        maximum_lifetime=maximum_lifetime,
-    )
-
-
 def _verification_jwk(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]], algorithm: str = "EdDSA", key_id: str = "key-1"
 ) -> dict[str, object]:
     key = VerificationKey(key_id=key_id, algorithm=algorithm, key=jwt_key_material[algorithm][1])  # type: ignore[arg-type]
     return dict(cast("Mapping[str, object]", key.public_jwk))
-
-
-def _jwks_body(*keys: Mapping[str, object]) -> bytes:
-    return json.dumps({"keys": [dict(key) for key in keys]}, separators=(",", ":")).encode()
-
-
-def _jwks_response(
-    *keys: Mapping[str, object],
-    status_code: int = 200,
-    body: bytes | None = None,
-    cache_control: str | None = None,
-    etag: str | None = None,
-) -> JWKSFetchOutcome:
-    headers: dict[str, str] = {"content-type": "application/json"}
-    if cache_control is not None:
-        headers["cache-control"] = cache_control
-    if etag is not None:
-        headers["etag"] = etag
-    return JWKSFetchOutcome(status_code=status_code, body=_jwks_body(*keys) if body is None else body, headers=headers)
-
-
-def _jwks_entry(
-    issuer: str = _JWT_ISSUER, jwks_uri: str = _JWKS_URI, algorithms: frozenset[str] = frozenset({"EdDSA"})
-) -> JWKSSource:
-    return JWKSSource(issuer=issuer, jwks_uri=jwks_uri, algorithms=algorithms)

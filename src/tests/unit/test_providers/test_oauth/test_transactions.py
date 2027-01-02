@@ -1,23 +1,29 @@
 """OAuth transaction behavior."""
 
 import asyncio
-from base64 import urlsafe_b64decode
+import json
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from hashlib import sha256
 from typing import Any, cast
 
 import pytest
 from cryptography.exceptions import InvalidTag
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
+from litestar.stores.memory import MemoryStore
 
-from litestar_security import AESGCMOAuthTransactionProtector, OAuthTransactionProtectorKey
+from litestar_security._crypto import SecretKeyRing, SecretProtector
+from litestar_security._store import BaseSecurityStore, resolve_security_store
 from litestar_security.providers.oauth import (
+    AESGCMOAuthTransactionProtector,
     InvalidOAuthCallback,
-    MemoryOAuthTransactionStore,
     OAuthOperation,
     OAuthRedirectPolicy,
     OAuthTransaction,
+    OAuthTransactionProtectorKey,
     OAuthTransactionService,
     OAuthTransactionUnavailable,
     ProtectedOAuthSecret,
@@ -27,6 +33,8 @@ from litestar_security.providers.oauth import (
     oauth_transaction_associated_data,
     pkce_s256,
 )
+from litestar_security.providers.oauth._transactions import frontchannel_marker_key
+from litestar_security.testing import InMemorySecurityBackend
 from tests.fixtures.collaborators import RecordingOAuthProtector as _Protector
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
@@ -37,17 +45,19 @@ _CALLBACK = "https://app.example/auth/google/callback"
 
 
 def _service(
-    *, protector: _Protector | None = None, entropy: Callable[[int], bytes] | None = None
+    *,
+    store: Store | None = None,
+    protector: SecretProtector | None = None,
+    entropy: Callable[[int], bytes] | None = None,
 ) -> OAuthTransactionService:
-    protector = protector or _Protector()
-    store = MemoryOAuthTransactionStore(protector=protector)
     return OAuthTransactionService(
-        store=store,
+        store=store if store is not None else InMemorySecurityBackend(clock=lambda: _NOW).store,
         pepper=_PEPPER,
         redirects=OAuthRedirectPolicy(
             callback_uris={"google": frozenset({_CALLBACK})},
             return_to=frozenset({"/", "/settings/security", "https://app.example/account"}),
         ),
+        protector=protector if protector is not None else _Protector(),
         entropy=entropy,
     )
 
@@ -153,7 +163,7 @@ def test_secret_string_string_forms_are_redacted() -> None:
     [(b"", "key"), (cast("Any", "bytes"), "key"), (b"value", ""), (b"value", cast("Any", None))],
 )
 def test_protected_secret_rejects_incomplete_envelopes(ciphertext: Any, key_version: Any) -> None:
-    with pytest.raises(ValueError, match="Protected OAuth secret"):
+    with pytest.raises(ValueError, match="Protected secret"):
         ProtectedOAuthSecret(ciphertext=ciphertext, key_version=key_version)
 
 
@@ -383,38 +393,44 @@ async def test_multi_tab_transactions_do_not_overwrite_each_other() -> None:
     assert (first_transaction.return_to, second_transaction.return_to) == ("/", "/settings/security")
 
 
-async def test_reference_store_rejects_duplicate_lookup() -> None:
-    store = MemoryOAuthTransactionStore(protector=_Protector())
-    transaction = _transaction()
-    await store.create(transaction)
-
-    with pytest.raises(ValueError, match="already exists"):
-        await store.create(transaction)
+async def test_security_store_rejects_duplicate_put_when_overwrite_false() -> None:
+    store = resolve_security_store(MemoryStore(), clock=lambda: _NOW)
+    assert await store.put("oauth_tx", "dup", b"first", ttl=timedelta(minutes=1), overwrite=False) is True
+    assert await store.put("oauth_tx", "dup", b"second", ttl=timedelta(minutes=1), overwrite=False) is False
+    assert await store.get("oauth_tx", "dup") == b"first"
 
 
-def test_reference_store_requires_protector_contract() -> None:
-    with pytest.raises(ImproperlyConfiguredException, match="protector"):
-        MemoryOAuthTransactionStore(protector=cast("Any", object()))
+def test_security_store_rejects_non_store_object() -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="Litestar Store"):
+        resolve_security_store(cast("Any", object()))
 
 
-async def test_reference_store_cleans_expired_entries_and_rejects_capacity_growth() -> None:
+async def test_security_store_expires_entries_at_exact_ttl_boundary() -> None:
     current = [_NOW]
-    store = MemoryOAuthTransactionStore(protector=_Protector(), capacity=1, clock=lambda: current[0])
-    first = _transaction()
-    await store.create(first)
-
-    with pytest.raises(OverflowError, match="capacity"):
-        await store.create(replace(first, state_digest=b"x" * 32))
-
-    current[0] = first.expires_at
-    await store.create(replace(first, state_digest=b"y" * 32))
+    store = resolve_security_store(MemoryStore(), clock=lambda: current[0])
+    assert await store.put("oauth_tx", "expiring", b"value", ttl=timedelta(seconds=30), overwrite=False) is True
+    current[0] = _NOW + timedelta(seconds=29, microseconds=999_999)
+    assert await store.get("oauth_tx", "expiring") == b"value"
+    current[0] = _NOW + timedelta(seconds=30)
+    assert await store.get("oauth_tx", "expiring") is None
+    assert await store.put("oauth_tx", "expiring", b"reborn", ttl=timedelta(seconds=30), overwrite=False) is True
 
 
-async def test_reference_store_rejects_a_naive_cleanup_clock() -> None:
-    store = MemoryOAuthTransactionStore(protector=_Protector(), capacity=1, clock=lambda: _NOW.replace(tzinfo=None))
+async def test_security_store_rejects_a_naive_clock() -> None:
+    store = resolve_security_store(MemoryStore(), clock=lambda: _NOW.replace(tzinfo=None))
 
-    with pytest.raises(ValueError, match="clock must return aware time"):
-        await store.create(_transaction())
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await store.put("oauth_tx", "key", b"value", ttl=timedelta(seconds=30), overwrite=False)
+
+
+async def test_security_store_pop_purges_expired_and_returns_none_on_miss() -> None:
+    current = [_NOW]
+    store = resolve_security_store(MemoryStore(), clock=lambda: current[0])
+    assert await store.put("oauth_tx", "key", b"value", ttl=timedelta(seconds=30), overwrite=False) is True
+
+    assert await store.pop("oauth_tx", "missing") is None
+    current[0] = _NOW + timedelta(seconds=30)
+    assert await store.pop("oauth_tx", "key") is None
 
 
 def test_oauth_cookie_uses_dedicated_host_only_policy() -> None:
@@ -550,6 +566,7 @@ def test_redirect_policy_allows_explicit_local_development_and_exact_ports(callb
         ({"pepper": b"short"}, "pepper"),
         ({"pepper": cast("Any", "p" * 32)}, "pepper"),
         ({"redirects": cast("Any", object())}, "redirect policy"),
+        ({"protector": cast("Any", object())}, "protector"),
         ({"lifetime": timedelta()}, "lifetime"),
         ({"lifetime": timedelta(minutes=11)}, "lifetime"),
         ({"entropy": cast("Any", 1)}, "entropy"),
@@ -557,9 +574,10 @@ def test_redirect_policy_allows_explicit_local_development_and_exact_ports(callb
 )
 def test_service_rejects_invalid_configuration(overrides: dict[str, Any], match: str) -> None:
     arguments: dict[str, Any] = {
-        "store": MemoryOAuthTransactionStore(protector=_Protector()),
+        "store": MemoryStore(),
         "pepper": _PEPPER,
         "redirects": OAuthRedirectPolicy(callback_uris={"google": frozenset({_CALLBACK})}),
+        "protector": _Protector(),
     }
     arguments.update(overrides)
 
@@ -723,40 +741,41 @@ async def test_aesgcm_oauth_transaction_protector_round_trips_bound_transaction_
     with pytest.raises(InvalidTag):
         await protector.unprotect(first, associated_data=b"transaction=2|purpose=pkce")
 
-    transaction = OAuthTransaction(
-        state_digest=b"s" * 32,
-        binding_digest=b"b" * 32,
+    service = _service(protector=protector)
+    start = await service.start(
         operation=OAuthOperation.LOGIN,
         provider="google",
-        expected_issuer="https://accounts.google.com",
-        redirect_uri="https://app.example/auth/google/callback",
+        redirect_uri=_CALLBACK,
         return_to="/",
         requested_scopes=frozenset({"openid"}),
-        pkce_verifier=SecretStr("v" * 43),
-        nonce=SecretStr("n" * 43),
-        expires_at=_JWT_NOW + timedelta(minutes=10),
+        expected_issuer="https://accounts.google.com",
+        now=_JWT_NOW,
+        include_nonce=True,
     )
-    store = MemoryOAuthTransactionStore(protector=protector)
-    await store.create(transaction)
 
     assert (
-        await store.consume(
-            state_digest=transaction.state_digest,
-            binding_digest=transaction.binding_digest,
-            provider=transaction.provider,
+        await service.consume(
+            state=start.state,
+            browser_binding=start.browser_binding,
+            provider=start.transaction.provider,
+            operation=OAuthOperation.LOGIN,
+            session_binding=None,
             now=_JWT_NOW,
         )
-        == transaction
+        == start.transaction
     )
 
 
 async def test_aesgcm_oauth_protector_rejects_invalid_configuration_entropy_and_envelopes() -> None:
     """OAuth AES-GCM protection rejects malformed configuration and entropy."""
     oauth_key = OAuthTransactionProtectorKey("v1", b"o" * 32)
-    with pytest.raises(ImproperlyConfiguredException, match="unique keys"):
+    with pytest.raises(ImproperlyConfiguredException, match="unique SecretKey instances"):
         AESGCMOAuthTransactionProtector(active_key=oauth_key, retained_keys=(oauth_key,))
 
-    protector = AESGCMOAuthTransactionProtector(active_key=oauth_key, entropy=lambda _size: bytearray(12))
+    def _bad_entropy(_size: int) -> bytes:
+        return cast("bytes", bytearray(12))
+
+    protector = AESGCMOAuthTransactionProtector(active_key=oauth_key, entropy=_bad_entropy)
     with pytest.raises(ValueError, match="entropy"):
         await protector.protect(b"secret", associated_data=b"bound")
 
@@ -809,7 +828,7 @@ def test_aware_utc_normalizes_aware_timestamps_to_utc() -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        datetime(2026, 7, 28, 10, 30),  # noqa: DTZ001 - deliberately testing naive datetime rejection
+        datetime(2026, 7, 28, 10, 30),  # noqa: DTZ001
         datetime(2026, 7, 28, 10, 30, tzinfo=_NullOffsetTimezone()),
         cast("Any", "2026-07-28T10:30:00Z"),
         cast("Any", None),
@@ -879,16 +898,30 @@ async def test_oauth_transaction_associated_data_matches_memory_store_envelopes(
             return protected.ciphertext
 
     protector = _AssociatedDataProtector()
-    store = MemoryOAuthTransactionStore(protector=protector)
-    tx = _transaction()
+    service = _service(protector=protector)
+    start = await service.start(
+        operation=OAuthOperation.LOGIN,
+        provider="google",
+        redirect_uri=_CALLBACK,
+        return_to="/",
+        requested_scopes=frozenset({"openid"}),
+        expected_issuer="https://accounts.google.com",
+        now=_NOW,
+        include_nonce=True,
+    )
+    tx = start.transaction
     expected = [
         oauth_transaction_associated_data(tx.state_digest, tx.binding_digest, tx.provider, purpose="pkce"),
         oauth_transaction_associated_data(tx.state_digest, tx.binding_digest, tx.provider, purpose="nonce"),
     ]
 
-    await store.create(tx)
-    consumed = await store.consume(
-        state_digest=tx.state_digest, binding_digest=tx.binding_digest, provider=tx.provider, now=_NOW
+    consumed = await service.consume(
+        state=start.state,
+        browser_binding=start.browser_binding,
+        provider=tx.provider,
+        operation=OAuthOperation.LOGIN,
+        session_binding=None,
+        now=_NOW,
     )
 
     assert consumed == tx
@@ -911,3 +944,193 @@ def test_oauth_binding_cookie_supports_valid_samesite_policies(samesite: Any) ->
 def test_oauth_binding_cookie_rejects_invalid_samesite(samesite: Any) -> None:
     with pytest.raises(ValueError, match="SameSite"):
         oauth_binding_cookie(SecretStr("b" * 43), samesite=samesite)
+
+
+def test_frontchannel_marker_key_prefixes_and_separates_inputs() -> None:
+    base = frontchannel_marker_key("google", "https://accounts.google.com", "sid-1", "bind-1")
+    expected_digest = sha256(b"google\x00https://accounts.google.com\x00sid-1\x00bind-1").hexdigest()
+
+    assert base == f"fc:{expected_digest}"
+    assert (
+        len({
+            base,
+            frontchannel_marker_key("github", "https://accounts.google.com", "sid-1", "bind-1"),
+            frontchannel_marker_key("google", "https://other.example", "sid-1", "bind-1"),
+            frontchannel_marker_key("google", "https://accounts.google.com", "sid-2", "bind-1"),
+            frontchannel_marker_key("google", "https://accounts.google.com", "sid-1", "bind-2"),
+        })
+        == 5
+    )
+
+
+async def test_service_persists_aead_encrypted_envelope_under_composite_key() -> None:
+    raw_store = InMemorySecurityBackend(clock=lambda: _NOW).store
+    store_view = resolve_security_store(raw_store, clock=lambda: _NOW)
+    ring = SecretKeyRing.from_secret(b"m" * 32)
+    service = _service(store=raw_store, protector=ring.aead("oauth-tx"))
+    start = await service.start(
+        operation=OAuthOperation.LOGIN,
+        provider="google",
+        redirect_uri=_CALLBACK,
+        return_to="/",
+        requested_scopes=frozenset({"openid"}),
+        expected_issuer="https://accounts.google.com",
+        now=_NOW,
+        include_nonce=True,
+    )
+    tx_key = sha256(b"google\x00" + start.transaction.state_digest + start.transaction.binding_digest).hexdigest()
+    raw = await store_view.get("oauth_tx", tx_key)
+
+    assert raw is not None
+    assert start.transaction.pkce_verifier.get_secret_value().encode("ascii") not in raw
+    assert start.nonce is not None
+    assert start.nonce.get_secret_value().encode("ascii") not in raw
+    envelope = json.loads(raw)
+    assert envelope["version"] == 1
+    assert envelope["pkce_verifier"]["key_version"] == "v1"
+    assert envelope["nonce"]["key_version"] == "v1"
+
+    consumed = await service.consume(
+        state=start.state,
+        browser_binding=start.browser_binding,
+        provider="google",
+        operation=OAuthOperation.LOGIN,
+        session_binding=None,
+        now=_NOW + timedelta(seconds=30),
+    )
+    assert consumed == start.transaction
+
+
+class _CollisionOrFailingStore(BaseSecurityStore):
+    def __init__(self, *, put_result: bool = True, fail_put: bool = False, fail_pop: bool = False) -> None:
+        self.put_result = put_result
+        self.fail_put = fail_put
+        self.fail_pop = fail_pop
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        del key, renew_for
+        return None
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        del key, value, expires_in
+
+    async def delete(self, key: str) -> None:
+        del key
+
+    async def delete_all(self) -> None:
+        return None
+
+    async def exists(self, key: str) -> bool:
+        del key
+        return False
+
+    async def expires_in(self, key: str) -> int | None:
+        del key
+        return None
+
+    async def set_if_absent(self, key: str, value: bytes, *, expires_in: timedelta) -> bool:
+        del key, value, expires_in
+        if self.fail_put:
+            msg = "store secret failure"
+            raise RuntimeError(msg)
+        return self.put_result
+
+    async def pop(self, key: str) -> bytes | None:
+        del key
+        if self.fail_pop:
+            msg = "pop secret failure"
+            raise RuntimeError(msg)
+        return None
+
+
+async def test_service_maps_put_collision_and_store_errors_to_unavailable() -> None:
+    with pytest.raises(OAuthTransactionUnavailable):
+        await _service(store=_CollisionOrFailingStore(put_result=False)).start(
+            operation=OAuthOperation.LOGIN,
+            provider="google",
+            redirect_uri=_CALLBACK,
+            return_to="/",
+            requested_scopes=frozenset(),
+            now=_NOW,
+            include_nonce=False,
+        )
+
+    with pytest.raises(OAuthTransactionUnavailable) as put_exc:
+        await _service(store=_CollisionOrFailingStore(fail_put=True)).start(
+            operation=OAuthOperation.LOGIN,
+            provider="google",
+            redirect_uri=_CALLBACK,
+            return_to="/",
+            requested_scopes=frozenset(),
+            now=_NOW,
+            include_nonce=False,
+        )
+    assert "store secret failure" not in repr(put_exc.value)
+
+    with pytest.raises(OAuthTransactionUnavailable) as pop_exc:
+        await _service(store=_CollisionOrFailingStore(fail_pop=True)).consume(
+            state="s" * 43,
+            browser_binding="b" * 43,
+            provider="google",
+            operation=OAuthOperation.LOGIN,
+            session_binding=None,
+            now=_NOW,
+        )
+    assert "pop secret failure" not in repr(pop_exc.value)
+
+
+@pytest.mark.parametrize(
+    "tamper", ["not-json", "list", "version", "provider", "pkce-not-mapping", "pkce-bad-field", "aead-tag"]
+)
+async def test_service_rejects_corrupt_or_tampered_envelopes_as_unavailable(tamper: str) -> None:
+    raw_store = InMemorySecurityBackend(clock=lambda: _NOW).store
+    store = resolve_security_store(raw_store, clock=lambda: _NOW)
+    ring = SecretKeyRing.from_secret(b"m" * 32)
+    service = _service(store=raw_store, protector=ring.aead("oauth-tx"))
+    start = await service.start(
+        operation=OAuthOperation.LOGIN,
+        provider="google",
+        redirect_uri=_CALLBACK,
+        return_to="/",
+        requested_scopes=frozenset(),
+        now=_NOW,
+        include_nonce=True,
+    )
+    tx_key = sha256(b"google\x00" + start.transaction.state_digest + start.transaction.binding_digest).hexdigest()
+    raw = await store.get("oauth_tx", tx_key)
+    assert raw is not None
+    document = json.loads(raw)
+    mutated: bytes
+    if tamper == "not-json":
+        mutated = b"{"
+    elif tamper == "list":
+        mutated = b"[]"
+    elif tamper == "version":
+        document["version"] = 2
+        mutated = json.dumps(document).encode("utf-8")
+    elif tamper == "provider":
+        document["provider"] = "github"
+        mutated = json.dumps(document).encode("utf-8")
+    elif tamper == "pkce-not-mapping":
+        document["pkce_verifier"] = "invalid"
+        mutated = json.dumps(document).encode("utf-8")
+    elif tamper == "pkce-bad-field":
+        document["pkce_verifier"]["key_version"] = 123
+        mutated = json.dumps(document).encode("utf-8")
+    else:
+        encoded = document["pkce_verifier"]["ciphertext"]
+        raw_ct = bytearray(urlsafe_b64decode(f"{encoded}{'=' * (-len(encoded) % 4)}"))
+        raw_ct[-1] ^= 0xFF
+        document["pkce_verifier"]["ciphertext"] = urlsafe_b64encode(bytes(raw_ct)).rstrip(b"=").decode("ascii")
+        mutated = json.dumps(document).encode("utf-8")
+    await store.put("oauth_tx", tx_key, mutated, ttl=timedelta(minutes=10), overwrite=True)
+
+    with pytest.raises(OAuthTransactionUnavailable, match="unavailable"):
+        await service.consume(
+            state=start.state,
+            browser_binding=start.browser_binding,
+            provider="google",
+            operation=OAuthOperation.LOGIN,
+            session_binding=None,
+            now=_NOW,
+        )

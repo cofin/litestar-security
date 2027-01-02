@@ -1,15 +1,23 @@
 """Unit tests for strict authentication evaluation and authorization merging."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from litestar.exceptions import ImproperlyConfiguredException, NotAuthorizedException, ServiceUnavailableException
+from litestar.exceptions import (
+    ImproperlyConfiguredException,
+    NotAuthorizedException,
+    ServiceUnavailableException,
+    TooManyRequestsException,
+)
 from litestar.openapi.spec import SecurityScheme
+from litestar.stores.memory import MemoryStore
 from litestar.types import Message, Receive, Scope, Send
 
+from litestar_security import authentication
 from litestar_security._openapi import PolicyCompiler
+from litestar_security._store import resolve_security_store
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -18,9 +26,11 @@ from litestar_security.authentication import (
     InvalidCredentials,
     NoCredentials,
     PresentedCredential,
+    RateLimitRule,
     SecurityMiddleware,
     SecurityMiddlewareWrapper,
     SecurityRuntimeConfig,
+    SecurityRuntimePlan,
     VerificationUnavailable,
     all_of,
     any_of,
@@ -78,7 +88,7 @@ def test_resource_metadata_preserves_existing_authentication_challenges(challeng
     exception = NotAuthorizedException(headers={"WWW-Authenticate": challenge})
     advertise = cast(
         "Any",
-        SecurityMiddleware._advertise_resource_metadata,  # noqa: SLF001 - unit coverage targets normalizer directly
+        SecurityMiddleware._advertise_resource_metadata,  # noqa: SLF001
     )
 
     advertise(exception, config=config, plan=plan)
@@ -211,6 +221,102 @@ async def test_security_response_headers_are_not_queued_or_injected_for_websocke
     await wrapper(scope, _receive, capture)
 
     assert sent == [{"type": "websocket.accept", "subprotocol": None, "headers": [existing]}]
+
+
+async def test_security_middleware_wrapper_builds_uncached_closures_and_delegates_handle() -> None:
+    factory = SecurityMiddlewareWrapper(config=SecurityRuntimeConfig(registry=AuthenticationRegistry()))
+    assert not hasattr(factory, "_wrapped_apps")
+    assert not hasattr(authentication, "apply_route_headers_override")
+
+    calls: list[str] = []
+
+    async def app_a(_scope: Scope, _receive: Receive, send: Send) -> None:
+        calls.append("a")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def app_b(_scope: Scope, _receive: Receive, send: Send) -> None:
+        calls.append("b")
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    wrapped_a = factory(app_a)
+    wrapped_b = factory(app_b)
+    assert wrapped_a is not wrapped_b
+    assert not hasattr(factory, "_wrapped_apps")
+
+    sent: list[Message] = []
+    original_start: Message = {"type": "http.response.start", "status": 200, "headers": []}
+
+    async def app_passthrough(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send(original_start)
+
+    async def capture(message: Message) -> None:
+        sent.append(message)
+
+    await wrapped_a(_scope(), _receive, capture)
+    await wrapped_b(_scope(), _receive, capture)
+    await factory.handle(_scope(), _receive, capture, app_a)
+    sent.clear()
+    await factory(app_passthrough)(_scope(), _receive, capture)
+
+    assert calls == ["a", "b", "a"]
+    assert sent[0] is original_start
+
+
+@pytest.mark.parametrize(
+    ("limit", "window", "operation", "cost"),
+    [
+        (1, timedelta(seconds=1), None, 1),
+        (1_000_000, timedelta(days=1), "x" * 512, 1_000),
+        (10, timedelta(minutes=5), "auth.login", 2),
+    ],
+)
+def test_rate_limit_rule_accepts_valid_boundaries(
+    limit: int, window: timedelta, operation: str | None, cost: int
+) -> None:
+    rule = RateLimitRule(limit=limit, window=window, operation=operation, cost=cost)
+    assert rule.limit == limit
+    assert rule.window == window
+    assert rule.operation == operation
+    assert rule.cost == cost
+    assert "RateLimitRule" in authentication.__all__
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"limit": 0, "window": timedelta(seconds=10)}, "Rate limit must be a positive bounded integer"),
+        ({"limit": -1, "window": timedelta(seconds=10)}, "Rate limit must be a positive bounded integer"),
+        ({"limit": 1_000_001, "window": timedelta(seconds=10)}, "Rate limit must be a positive bounded integer"),
+        ({"limit": True, "window": timedelta(seconds=10)}, "Rate limit must be a positive bounded integer"),
+        ({"limit": 10, "window": 10}, "Rate limit window must be positive whole seconds"),
+        ({"limit": 10, "window": timedelta(0)}, "Rate limit window must be positive whole seconds"),
+        ({"limit": 10, "window": timedelta(seconds=-1)}, "Rate limit window must be positive whole seconds"),
+        ({"limit": 10, "window": timedelta(days=1, seconds=1)}, "Rate limit window must be positive whole seconds"),
+        (
+            {"limit": 10, "window": timedelta(seconds=1, microseconds=1)},
+            "Rate limit window must be positive whole seconds",
+        ),
+        ({"limit": 10, "window": timedelta(seconds=10), "operation": ""}, "Rate limit operation"),
+        ({"limit": 10, "window": timedelta(seconds=10), "operation": "   "}, "Rate limit operation"),
+        ({"limit": 10, "window": timedelta(seconds=10), "operation": "a" * 513}, "Rate limit operation"),
+        ({"limit": 10, "window": timedelta(seconds=10), "operation": 42}, "Rate limit operation"),
+        ({"limit": 10, "window": timedelta(seconds=10), "cost": 0}, "Rate limit cost"),
+        ({"limit": 10, "window": timedelta(seconds=10), "cost": -1}, "Rate limit cost"),
+        ({"limit": 10, "window": timedelta(seconds=10), "cost": 1_001}, "Rate limit cost"),
+        ({"limit": 10, "window": timedelta(seconds=10), "cost": False}, "Rate limit cost"),
+    ],
+)
+def test_rate_limit_rule_rejects_invalid_values(kwargs: dict[str, Any], match: str) -> None:
+    with pytest.raises(ImproperlyConfiguredException, match=match):
+        RateLimitRule(**kwargs)
+
+
+async def test_evaluator_rejects_legacy_required_kwarg() -> None:
+    evaluator, _, _, _ = _evaluator([], [])
+    with pytest.raises(TypeError):
+        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)  # type: ignore[call-arg]
 
 
 def _success(
@@ -393,8 +499,12 @@ async def test_no_credentials_required_rejects_and_optional_remains_anonymous() 
     )
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
-    principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
+    principal, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+    )
 
     assert not principal.is_authenticated
     assert context.evidence == ()
@@ -410,7 +520,9 @@ async def test_one_valid_credential_resolves_once() -> None:
         [("local", PresentedCredential("token"), _success("local", "slot-local"), principal)], events
     )
 
-    resolved, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    resolved, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
 
     assert resolved is principal
     assert context.evidence[0].mechanism == "local"
@@ -427,7 +539,9 @@ async def test_malformed_extraction_is_terminal() -> None:
     )
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+        )
 
     assert [slot.calls for slot in slots] == [1]
     assert [authenticator.calls for authenticator in authenticators] == [0]
@@ -444,7 +558,9 @@ async def test_presented_slot_without_authenticator_is_terminal() -> None:
     evaluator = registry.evaluator()
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+        )
 
     assert slot.calls == 1
 
@@ -461,7 +577,9 @@ async def test_valid_plus_invalid_is_terminal_in_either_order(order: str) -> Non
     evaluator, slots, authenticators, resolvers = _evaluator(definitions, events)
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+        )
 
     assert [slot.calls for slot in slots] == [1, 1]
     assert [authenticator.calls for authenticator in authenticators] == [1, 1]
@@ -485,7 +603,9 @@ async def test_valid_plus_unavailable_returns_503_in_either_order(order: str) ->
     evaluator, slots, authenticators, resolvers = _evaluator(definitions, events)
 
     with pytest.raises(ServiceUnavailableException, match="Authentication service unavailable"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+        )
 
     assert [slot.calls for slot in slots] == [1, 1]
     assert [authenticator.calls for authenticator in authenticators] == [1, 1]
@@ -503,7 +623,9 @@ async def test_different_subjects_reject_after_single_resolution_each() -> None:
     )
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
 
     assert [resolver.calls for resolver in resolvers] == [1, 1]
 
@@ -516,7 +638,9 @@ async def test_authenticated_outcome_cannot_resolve_to_anonymous() -> None:
     )
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
 
     assert [resolver.calls for resolver in resolvers] == [1]
 
@@ -528,9 +652,15 @@ async def test_explicit_participant_set_controls_required_satisfaction() -> None
     )
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True, participant_names={"other"})
+        await evaluator.evaluate(
+            _CONNECTION,
+            NullSessionHandle(),
+            plan=SecurityRuntimePlan(authenticate=True, required=True, participant_names=frozenset({"other"})),
+        )
     principal, _ = await evaluator.evaluate(
-        _CONNECTION, NullSessionHandle(), required=True, participant_names={"local"}
+        _CONNECTION,
+        NullSessionHandle(),
+        plan=SecurityRuntimePlan(authenticate=True, required=True, participant_names=frozenset({"local"})),
     )
 
     assert principal.id == "user-1"
@@ -580,7 +710,9 @@ async def test_same_subject_merges_evidence_and_grants_in_order() -> None:
         events,
     )
 
-    principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    principal, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
 
     assert principal.display_name == "First"
     assert tuple(evidence.mechanism for evidence in context.evidence) == ("a", "b")
@@ -642,7 +774,9 @@ async def test_restriction_intersection_truth_table(
         events,
     )
 
-    _, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    _, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
 
     if dimension == "tenant_ids":
         actual = set(context.authorization.tenant_roles)
@@ -722,7 +856,9 @@ async def test_tenant_role_guard_denies_role_removed_by_credential_ceiling() -> 
             events,
         ),
     )
-    principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    principal, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
     connection = cast(
         "ASGIConnection[Any, Any, Any, Any]",
         SimpleNamespace(user=principal, auth=context, path_params={"tenant_id": "tenant-1"}),
@@ -781,7 +917,9 @@ async def test_application_authorization_is_resolved_once_then_narrowed_by_all_c
         authorization_resolver=authorization_resolver,
     )
 
-    _, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    _, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
 
     assert authorization_resolver.calls == 1
     assert context.authorization.scopes == frozenset({"read"})
@@ -807,7 +945,9 @@ async def test_authorization_resolution_preserves_structured_failure(
     )
 
     with pytest.raises(error):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
 
 
 async def test_static_resolvers_supply_the_configured_happy_path() -> None:
@@ -828,7 +968,9 @@ async def test_static_resolvers_supply_the_configured_happy_path() -> None:
 
     assert await identity_resolver.resolve("claims-not-retained") is principal
     assert await authorization_resolver.resolve(principal) is snapshot
-    resolved_principal, context = await registry.evaluator().evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    resolved_principal, context = await registry.evaluator().evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
 
     assert resolved_principal is principal
     assert context.authorization == snapshot
@@ -846,7 +988,9 @@ async def test_presented_credential_cannot_normalize_back_to_missing() -> None:
     )
 
     with pytest.raises(NotAuthorizedException, match="Authentication required"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+        )
 
     assert [authenticator.calls for authenticator in authenticators] == [1]
     assert [resolver.calls for resolver in resolvers] == [0]
@@ -865,7 +1009,9 @@ async def test_identity_resolution_unavailable_wins_over_invalid_after_all_resol
     resolvers[1].principal = cast("Principal[object]", VerificationUnavailable())
 
     with pytest.raises(ServiceUnavailableException, match="service unavailable"):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
 
     assert [resolver.calls for resolver in resolvers] == [1, 1]
 
@@ -883,7 +1029,9 @@ async def test_resolver_without_identity_contributes_no_principal_or_evidence(or
     silent = next(resolver for resolver in resolvers if resolver.name == "a")
     silent.principal = cast("Principal[object]", NoCredentials())
 
-    principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+    principal, context = await evaluator.evaluate(
+        _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+    )
 
     assert principal.id == "user-1"
     assert tuple(evidence.mechanism for evidence in context.evidence) == ("b",)
@@ -892,8 +1040,8 @@ async def test_resolver_without_identity_contributes_no_principal_or_evidence(or
 
 @pytest.mark.parametrize(("required_plan", "authenticated"), [(True, None), (False, False)])
 async def test_resolver_without_identity_alone_is_treated_as_unauthenticated(
-    required_plan: bool,  # noqa: FBT001 - pytest parametrize fixture
-    authenticated: bool | None,  # noqa: FBT001 - pytest parametrize fixture
+    required_plan: bool,  # noqa: FBT001
+    authenticated: bool | None,  # noqa: FBT001
 ) -> None:
     events: list[str] = []
     evaluator, _, _, resolvers = _evaluator(
@@ -903,9 +1051,13 @@ async def test_resolver_without_identity_alone_is_treated_as_unauthenticated(
 
     if required_plan:
         with pytest.raises(NotAuthorizedException, match="Authentication required"):
-            await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+            await evaluator.evaluate(
+                _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+            )
     else:
-        principal, context = await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=False)
+        principal, context = await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=False)
+        )
         assert principal.is_authenticated is authenticated
         assert context.evidence == ()
 
@@ -928,7 +1080,9 @@ async def test_resolver_without_identity_does_not_mask_another_failed_credential
     resolvers[0].principal = cast("Principal[object]", NoCredentials())
 
     with pytest.raises(error):
-        await evaluator.evaluate(_CONNECTION, NullSessionHandle(), required=True)
+        await evaluator.evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
 
 
 class _RaisingSlot:
@@ -979,4 +1133,179 @@ async def test_raising_application_port_fails_closed_as_unavailable(port: str) -
     )
 
     with pytest.raises(ServiceUnavailableException, match="Authentication service unavailable"):
-        await registry.evaluator().evaluate(_CONNECTION, NullSessionHandle(), required=True)
+        await registry.evaluator().evaluate(
+            _CONNECTION, NullSessionHandle(), plan=SecurityRuntimePlan(authenticate=True, required=True)
+        )
+
+
+class _RecordingStore:
+    def __init__(self, *, results: list[tuple[int, int]] | None = None, fail: bool = False) -> None:
+        self.calls: list[tuple[str, str, int, int]] = []
+        self.results = list(results or ())
+        self.fail = fail
+
+    async def increment(self, namespace: str, key: str, *, window_seconds: int, cost: int = 1) -> tuple[int, int]:
+        self.calls.append((namespace, key, window_seconds, cost))
+        if self.fail:
+            msg = "boom"
+            raise RuntimeError(msg)
+        if self.results:
+            return self.results.pop(0)
+        return (1, 60)
+
+
+async def _noop_app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+    return None
+
+
+async def _noop_receive() -> Message:
+    return cast("Message", {"type": "http.request", "body": b"", "more_body": False})
+
+
+async def _noop_send(_message: Message) -> None:
+    return None
+
+
+def _http_scope(
+    *,
+    path: str = "/items",
+    method: str = "GET",
+    client: tuple[str, int] | None = ("203.0.113.10", 1234),
+    handler_path: str | None = "/items/{item_id}",
+) -> Scope:
+    handler: object = SimpleNamespace(path=handler_path) if handler_path is not None else SimpleNamespace()
+    scope: dict[str, object] = {
+        "type": "http",
+        "asgi": {"spec_version": "2.0", "version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "https",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [],
+        "route_handler": handler,
+    }
+    if client is not None:
+        scope["client"] = client
+    return cast("Scope", scope)
+
+
+@pytest.mark.parametrize("key_by", ["ip", "subject", "ip_and_subject"])
+def test_rate_limit_rule_accepts_valid_key_by_modes(key_by: str) -> None:
+    rule = RateLimitRule(limit=5, window=timedelta(seconds=60), key_by=cast("Any", key_by))
+    assert rule.key_by == key_by
+
+
+@pytest.mark.parametrize("invalid_key_by", ["bad", "", "header", 123, ["ip"]])
+def test_rate_limit_rule_rejects_invalid_key_by(invalid_key_by: object) -> None:
+    with pytest.raises(
+        ImproperlyConfiguredException, match="Rate limit key_by must be 'ip', 'subject', or 'ip_and_subject'"
+    ):
+        RateLimitRule(limit=5, window=timedelta(seconds=60), key_by=cast("Any", invalid_key_by))
+
+
+def _auth_middleware(
+    *, plan: SecurityRuntimePlan, store: Any = None, subject_id: str | None = None
+) -> SecurityMiddleware[object]:
+    events: list[str] = []
+    if subject_id is None:
+        registry: AuthenticationRegistry[object] = AuthenticationRegistry()
+    else:
+        registry = AuthenticationRegistry(  # type: ignore[arg-type]
+            slots=[_Slot("slot-local", PresentedCredential("test-token-placeholder"), events)],
+            mechanisms=[
+                AuthenticationMechanism(
+                    authenticator=_Authenticator("local", "slot-local", _success("local", "slot-local"), events),
+                    resolver=_Resolver(Principal(id=subject_id), "local", events),
+                )
+            ],
+        )
+    config = SecurityRuntimeConfig(registry=registry, plan_lookup=lambda _scope: plan, store=store)
+    return SecurityMiddleware(app=_noop_app, config=config)
+
+
+@pytest.mark.parametrize("rate_limits", [None, False, ()])
+async def test_middleware_skips_rate_limits_when_absent_or_disabled(rate_limits: Any) -> None:
+    middleware = _auth_middleware(plan=SecurityRuntimePlan(authenticate=False, rate_limits=rate_limits))
+    await middleware(_http_scope(), _noop_receive, _noop_send)
+
+
+async def test_middleware_rate_limits_fail_closed_without_store() -> None:
+    rule = RateLimitRule(limit=2, window=timedelta(seconds=60))
+    middleware = _auth_middleware(plan=SecurityRuntimePlan(authenticate=False, rate_limits=(rule,)))
+    with pytest.raises(ServiceUnavailableException, match="Rate limit service is unavailable"):
+        await middleware(_http_scope(), _noop_receive, _noop_send)
+
+
+async def test_middleware_rate_limits_fail_closed_when_store_raises() -> None:
+    rule = RateLimitRule(limit=2, window=timedelta(seconds=60))
+    store = _RecordingStore(fail=True)
+    middleware = _auth_middleware(plan=SecurityRuntimePlan(authenticate=False, rate_limits=(rule,)), store=store)
+    with pytest.raises(ServiceUnavailableException, match="Rate limit service is unavailable"):
+        await middleware(_http_scope(), _noop_receive, _noop_send)
+
+
+@pytest.mark.parametrize(
+    ("key_by", "subject_id", "client", "handler_path", "operation", "expected_buckets"),
+    [
+        ("ip", None, ("203.0.113.10", 1234), "/items/{id}", None, 1),
+        ("ip", None, None, None, "custom.op", 1),
+        ("subject", "user-1", ("203.0.113.10", 1234), "/items/{id}", None, 1),
+        ("subject", None, ("203.0.113.10", 1234), "/items/{id}", None, 1),
+        ("ip_and_subject", "user-1", ("203.0.113.10", 1234), "/items/{id}", None, 2),
+        ("ip_and_subject", None, ("203.0.113.10", 1234), "/items/{id}", None, 1),
+    ],
+)
+async def test_middleware_rate_limits_bucket_modes_and_operations(  # noqa: PLR0917
+    key_by: str,
+    subject_id: str | None,
+    client: tuple[str, int] | None,
+    handler_path: str | None,
+    operation: str | None,
+    expected_buckets: int,
+) -> None:
+    rule = RateLimitRule(limit=2, window=timedelta(seconds=30), operation=operation, cost=2, key_by=cast("Any", key_by))
+    store = _RecordingStore()
+    called_require: list[bool] = []
+    plan = SecurityRuntimePlan(
+        authenticate=subject_id is not None,
+        required=subject_id is not None,
+        rate_limits=(rule,),
+        require=(lambda _conn, _handler: called_require.append(True),),
+    )
+    middleware = _auth_middleware(plan=plan, store=store, subject_id=subject_id)
+
+    await middleware(_http_scope(client=client, handler_path=handler_path), _noop_receive, _noop_send)
+
+    assert len(store.calls) == expected_buckets
+    assert all(ns == "rate_limit" and window == 30 and cost == 2 for ns, _key, window, cost in store.calls)
+    assert called_require == [True]
+
+
+async def test_middleware_rate_limits_raises_429_with_max_retry_after() -> None:
+    rules = (
+        RateLimitRule(limit=1, window=timedelta(seconds=60), operation="op-a"),
+        RateLimitRule(limit=1, window=timedelta(seconds=120), operation="op-b"),
+    )
+    store = _RecordingStore(results=[(2, 7), (3, 42)])
+    middleware = _auth_middleware(plan=SecurityRuntimePlan(authenticate=False, rate_limits=rules), store=store)
+
+    with pytest.raises(TooManyRequestsException, match="Too many requests") as exc_info:
+        await middleware(_http_scope(), _noop_receive, _noop_send)
+
+    assert exc_info.value.headers == {"Retry-After": "42"}
+
+
+async def test_middleware_rate_limits_with_memory_store_enforces_subject_isolation() -> None:
+    rule = RateLimitRule(limit=1, window=timedelta(seconds=60), key_by="subject")
+    store = resolve_security_store(MemoryStore())
+    plan = SecurityRuntimePlan(authenticate=True, required=True, rate_limits=(rule,))
+    user_a = _auth_middleware(plan=plan, store=store, subject_id="user-a")
+    user_b = _auth_middleware(plan=plan, store=store, subject_id="user-b")
+
+    await user_a(_http_scope(), _noop_receive, _noop_send)
+    with pytest.raises(TooManyRequestsException) as exc_info:
+        await user_a(_http_scope(), _noop_receive, _noop_send)
+    assert int((exc_info.value.headers or {})["Retry-After"]) >= 1
+    await user_b(_http_scope(), _noop_receive, _noop_send)

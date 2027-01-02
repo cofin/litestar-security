@@ -69,7 +69,7 @@ def _realm_roles(value: JSONValue | None) -> frozenset[str] | None:
 
 def _client_roles(value: JSONValue | None) -> Mapping[str, frozenset[str]] | None:
     if value is None:
-        return FrozenDict({})
+        return FrozenDict[str, frozenset[str]]()
     if not isinstance(value, Mapping):
         return None
     result: dict[str, frozenset[str]] = {}

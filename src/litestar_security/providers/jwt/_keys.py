@@ -153,7 +153,7 @@ def prepared_verification_key(key: VerificationKey) -> PreparedVerificationKey:
     Returns:
         The prepared public or symmetric key used for signature verification.
     """
-    return key._prepared_key  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001 - module-owned boundary
+    return key._prepared_key  # noqa: SLF001
 
 
 def prepare_key(key: VerificationKeyInput, algorithm: JWTAlgorithm) -> PreparedVerificationKey:

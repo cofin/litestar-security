@@ -1,6 +1,6 @@
 """Unit tests for authoritative Google IAP assertion authentication."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -17,7 +17,6 @@ from litestar_security.authentication import (
     PresentedCredential,
     VerificationUnavailable,
 )
-from litestar_security.config import WorkerLimits
 from litestar_security.context import Principal
 from litestar_security.providers.iap import (
     GoogleIAPClaims,
@@ -26,7 +25,9 @@ from litestar_security.providers.iap import (
     GoogleIAPRequestAudience,
     GoogleIAPWorkforceIdentity,
 )
+from litestar_security.providers.jwks import _verification as jwks_verification
 from litestar_security.providers.jwt import VerificationKey
+from litestar_security.workers import WorkerLimits
 
 _NOW = datetime(2026, 7, 28, 20, tzinfo=timezone.utc)
 _ISSUER = "https://cloud.google.com/iap"
@@ -172,14 +173,14 @@ async def test_iap_rejects_malformed_routes_and_invalid_runtime_boundaries(
     slot, mechanism, jwks, resolver = _runtime(key)
     token = _token(private)
     if state == "malformed":
-        token = "not-a-jwt"  # noqa: S105 - intentionally malformed credential fixture
+        token = "not-a-jwt"  # noqa: S105
     elif state == "wrong-algorithm":
         token = jwt.encode(_claims(), b"h" * 32, algorithm="HS256", headers={"kid": "iap-key", "typ": "JWT"})
     elif state == "missing-kid":
         token = jwt.encode(_claims(), private, algorithm="ES256", headers={"typ": "JWT"})
     elif state == "naive-clock":
         _, mechanism = GoogleIAPConfig(audience=_AUDIENCE, identity_resolver=resolver, jwks=jwks).build(
-            clock=lambda: datetime(2026, 7, 28)  # noqa: DTZ001 - intentional naive rejection fixture
+            clock=lambda: datetime(2026, 7, 28)  # noqa: DTZ001
         )
     else:
         jwks.outcome = object()
@@ -253,26 +254,62 @@ async def test_iap_projects_typed_google_and_external_identity_claims(
     assert outcome.claims.subject == "accounts.google.com:subject-1"
 
 
-async def test_iap_reuses_a_cached_verifier_with_the_shared_worker_limiter(
+@pytest.mark.parametrize(
+    ("dynamic_audience", "case", "expected_type"),
+    [
+        (False, "valid", Authenticated),
+        (True, "valid", Authenticated),
+        (False, "bad-signature", InvalidCredentials),
+        (True, "worker-error", VerificationUnavailable),
+    ],
+)
+async def test_iap_verifies_in_one_parse_with_shared_worker_limiter_and_fails_closed(
     iap_key_material: tuple[bytes, VerificationKey],
+    monkeypatch: pytest.MonkeyPatch,
+    dynamic_audience: bool,  # noqa: FBT001
+    case: str,
+    expected_type: type[object],
 ) -> None:
     private, key = iap_key_material
     jwks = _JWKS(key)
+    audience: str | GoogleIAPRequestAudience = GoogleIAPRequestAudience(_ORIGIN) if dynamic_audience else _AUDIENCE
+    token_audience = _REQUEST_URL if dynamic_audience else _AUDIENCE
     config = GoogleIAPConfig(
-        audience=_AUDIENCE, identity_resolver=_Resolver(), jwks=jwks, worker_limits=WorkerLimits(crypto_tokens=1)
+        audience=audience, identity_resolver=_Resolver(), jwks=jwks, worker_limits=WorkerLimits(crypto_tokens=1)
     )
     _, mechanism = config.build(clock=lambda: _NOW)
-    authenticator = cast("Any", mechanism.authenticator)
-    token = _token(private)
+    parse_calls = 0
+    limiters: list[object] = []
+    real_parse = jwks_verification.parse_unverified_jwt_route
+    real_run = jwks_verification.run_worker_operation
 
-    first = await authenticator.authenticate(token, type("Connection", (), {"scope": {"headers": []}})())
-    cached = authenticator._verifiers._entries[("iap-key", "ES256")][1]  # noqa: SLF001 - cache contract
-    second = await authenticator.authenticate(token, type("Connection", (), {"scope": {"headers": []}})())
+    def counting_parse(token: str, *, maximum_token_bytes: int = 16_384) -> object:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(token, maximum_token_bytes=maximum_token_bytes)
 
-    assert isinstance(first, Authenticated)
-    assert isinstance(second, Authenticated)
-    assert authenticator._verifiers._entries[("iap-key", "ES256")][1] is cached  # noqa: SLF001 - cache reuse
-    assert cached.limiter is config.worker_limits.crypto_limiter
+    async def recording_run(operation: Callable[[], object], **kwargs: object) -> object:
+        limiters.append(kwargs["limiter"])
+        if case == "worker-error":
+            raise RuntimeError
+        return await real_run(operation, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(jwks_verification, "parse_unverified_jwt_route", counting_parse)
+    monkeypatch.setattr(jwks_verification, "run_worker_operation", recording_run)
+    signing_key = (
+        ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        if case == "bad-signature"
+        else private
+    )
+    token = _token(signing_key, claims=_claims(aud=token_audience))
+
+    outcome = await mechanism.authenticator.authenticate(token, _connection())
+
+    assert isinstance(outcome, expected_type)
+    assert parse_calls == 1
+    assert limiters == [config.worker_limits.crypto_limiter]
 
 
 async def test_iap_replaces_same_kid_verifier_when_selected_key_rotates(
@@ -831,13 +868,13 @@ def test_iap_build_rejects_non_callable_clock_and_accepts_audience_set(
         ),
     ],
 )
-def test_iap_claims_classify_human_service_account_and_spiffe_agent_identities(  # noqa: PLR0913, PLR0917 - parametrized claim matrix
+def test_iap_claims_classify_human_service_account_and_spiffe_agent_identities(  # noqa: PLR0917
     claims: GoogleIAPClaims,
     expected_subject: str,
     expected_spiffe_id: str | None,
-    expected_service_account: bool,  # noqa: FBT001 - pytest parametrize fixture
-    expected_agent_identity: bool,  # noqa: FBT001 - pytest parametrize fixture
-    expected_machine_principal: bool,  # noqa: FBT001 - pytest parametrize fixture
+    expected_service_account: bool,  # noqa: FBT001
+    expected_agent_identity: bool,  # noqa: FBT001
+    expected_machine_principal: bool,  # noqa: FBT001
 ) -> None:
     assert claims.normalized_subject == expected_subject
     assert claims.spiffe_id == expected_spiffe_id
@@ -1064,8 +1101,8 @@ def test_iap_claims_classify_agent_identity_from_iam_principal(
 @pytest.mark.parametrize(("subject_required", "accepted"), [(True, False), (False, True)])
 async def test_iap_accepts_an_assertion_without_subject_only_when_configured(
     iap_key_material: tuple[bytes, VerificationKey],
-    subject_required: bool,  # noqa: FBT001 - pytest parametrize fixture
-    accepted: bool,  # noqa: FBT001 - pytest parametrize fixture
+    subject_required: bool,  # noqa: FBT001
+    accepted: bool,  # noqa: FBT001
 ) -> None:
     private, key = iap_key_material
     _, mechanism, _ = _mechanism(key, subject_required=subject_required)

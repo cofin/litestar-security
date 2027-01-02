@@ -12,12 +12,11 @@ document raised denials, while ``409`` conflict responses keep their explicit
 ``OperationMessage`` schema.
 """
 
-from base64 import urlsafe_b64decode
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from logging import getLogger
 from secrets import token_urlsafe
-from typing import Any
+from typing import Any, Literal, TypeAlias, cast
 
 from litestar import Controller, Request, Response, Router, get, post
 from litestar.connection import ASGIConnection
@@ -38,7 +37,8 @@ from litestar.status_codes import (
 from litestar_security._compat import make_provider
 from litestar_security._docs import ROUTE_TAGS, RouteDocs, apply_route_docs, raised_denial
 from litestar_security._dto import apply_wire_dtos
-from litestar_security._internal import GENERATED_ROUTE_OPT_KEY
+from litestar_security._internal import GENERATED_ROUTE_OPT_KEY, FrozenDict, raise_config, strict_text
+from litestar_security._tokens import decode_base64url_unbounded
 from litestar_security.accounts._auth_service import LocalAuthService
 from litestar_security.accounts._mfa import MFAService, RecoveryCodeGrant, StepUpCredential, StepUpService
 from litestar_security.accounts._operations import (
@@ -61,14 +61,17 @@ from litestar_security.accounts._passkeys import (
 )
 from litestar_security.accounts._rate_limits import RateLimited, RateLimitGuard, UnlimitedRateLimiter
 from litestar_security.accounts._records import (
+    LifecycleRejected,
     PasswordReauthenticationProof,
     RevokeLoginMethodOutcome,
     RevokeLoginMethodStatus,
 )
+from litestar_security.accounts._refresh_tokens import TokenPair
 from litestar_security.accounts._sessions import request_transport_binding
-from litestar_security.accounts._stores import SecurityEpochStore
+from litestar_security.accounts._stores import AccountStore, is_async_callback
 from litestar_security.accounts.controllers._local import principal_id, route_error
 from litestar_security.accounts.schemas import (
+    LocalAccount,
     OperationMessage,
     PasskeyAuthenticationStart,
     PasskeyOptions,
@@ -87,7 +90,13 @@ from litestar_security.authentication import InvalidCredentials, VerificationUna
 from litestar_security.context import AuthenticationEvidence, Principal
 from litestar_security.schema import WirePolicy
 
-__all__ = ("build_mfa_routes",)
+__all__ = ("StepUpFactor", "build_mfa_routes")
+
+StepUpFactor: TypeAlias = Callable[
+    [str, str, Request[Any, Any, Any]], Awaitable[AuthenticationEvidence | InvalidCredentials | VerificationUnavailable]
+]
+_EMPTY_STEP_UP_FACTORS: Mapping[str, StepUpFactor] = FrozenDict({})
+_EMPTY_STEP_UP_PURPOSES: Mapping[str, frozenset[str]] = FrozenDict({})
 
 _LOGGER = getLogger(__name__)
 _MFA_TAG = ROUTE_TAGS["mfa"].name
@@ -118,21 +127,25 @@ class _MFAFeatureService:
     mfa: MFAService | None
     passkeys: PasskeyService | None
     step_up: StepUpService
-    epochs: SecurityEpochStore
+    epochs: AccountStore[Any]
     rate_limits: RateLimitGuard | None
     client_key: Callable[[ASGIConnection[Any, Any, Any, Any]], str | None] | None
     local_auth: LocalAuthService[Any] | None
+    step_up_factors: Mapping[str, StepUpFactor] = field(default_factory=lambda: _EMPTY_STEP_UP_FACTORS)
+    step_up_purposes: Mapping[str, frozenset[str]] = field(default_factory=lambda: _EMPTY_STEP_UP_PURPOSES)
 
 
-def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities remain independently replaceable
+def build_mfa_routes(
     *,
     step_up: StepUpService,
-    epochs: SecurityEpochStore,
+    epochs: AccountStore[Any],
     mfa: MFAService | None = None,
     passkeys: PasskeyService | None = None,
     rate_limits: RateLimitGuard | None = None,
     client_key: Callable[[ASGIConnection[Any, Any, Any, Any]], str | None] | None = None,
     local_auth: LocalAuthService[Any] | None = None,
+    step_up_factors: Mapping[str, StepUpFactor] = _EMPTY_STEP_UP_FACTORS,
+    step_up_purposes: Mapping[str, frozenset[str]] = _EMPTY_STEP_UP_PURPOSES,
     session_capable: bool = False,
     token_capable: bool = False,
     route_prefix: str = "/auth",
@@ -150,6 +163,8 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
         rate_limits: Optional shared abuse-prevention hook.
         client_key: Trusted connection-to-client bucket derivation.
         local_auth: Local transport issuance services.
+        step_up_factors: Optional async custom step-up factor verifiers keyed by method name.
+        step_up_purposes: Optional additional or overridden purpose-to-method allowlists.
         session_capable: Whether passkey login may establish a browser session.
         token_capable: Whether passkey login may issue local access/refresh tokens.
         route_prefix: Absolute path under which the route bundle is mounted.
@@ -162,11 +177,22 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
         One native Litestar router containing only enabled feature controllers.
 
     Raises:
-        ValueError: If neither factor service is enabled.
+        ValueError: If neither factor service is enabled or custom step-up factor config is invalid.
     """
     if mfa is None and passkeys is None:
         message = "At least one MFA or passkey service must be enabled"
         raise ValueError(message)
+    validated_factors: dict[str, StepUpFactor] = {}
+    for factor_name, factor_callback in step_up_factors.items():
+        if not strict_text(factor_name):
+            raise_config("Step-up factor name must be non-blank text")
+        if not is_async_callback(factor_callback):
+            raise_config(f"Step-up factor {factor_name!r} must be an async callback")
+        validated_factors[factor_name] = factor_callback
+    effective_purposes = FrozenDict({
+        **_PURPOSE_METHODS,
+        **{purpose: frozenset(methods) for purpose, methods in step_up_purposes.items()},
+    })
     mfa_service = _MFAFeatureService(
         mfa=mfa,
         passkeys=passkeys,
@@ -175,6 +201,8 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
         rate_limits=rate_limits,
         client_key=client_key,
         local_auth=local_auth,
+        step_up_factors=FrozenDict(validated_factors),
+        step_up_purposes=effective_purposes,
     )
     handlers: list[type[Controller]] = [_StepUpController]
     if mfa is not None:
@@ -182,11 +210,9 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
     if passkeys is not None:
         handlers.append(_PasskeyController)
         if session_capable and token_capable:
-            handlers.extend((_PasskeyHybridSessionController, _PasskeyHybridTokenController))
+            handlers.extend((_PASSKEY_HYBRID_SESSION_CONTROLLER, _PASSKEY_HYBRID_TOKEN_CONTROLLER))
         else:
-            handlers.append(
-                _PasskeySessionAuthenticationController if session_capable else _PasskeyTokenAuthenticationController
-            )
+            handlers.append(_PASSKEY_SESSION_AUTH_CONTROLLER if session_capable else _PASSKEY_TOKEN_AUTH_CONTROLLER)
 
     def provide_mfa_service() -> _MFAFeatureService:
         return mfa_service
@@ -214,7 +240,7 @@ def build_mfa_routes(  # noqa: PLR0913 - explicit route bundle capabilities rema
 async def _current_epoch(mfa_service: _MFAFeatureService, account_id: str) -> int | VerificationUnavailable:
     try:
         epoch = await mfa_service.epochs.current_epoch(account_id)
-    except Exception:  # noqa: BLE001 - application port failures become one safe route outcome
+    except Exception:  # noqa: BLE001
         return VerificationUnavailable()
     return epoch if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 0 else VerificationUnavailable()
 
@@ -227,7 +253,7 @@ async def _check_rate_limit(
         return None
     try:
         client_key = mfa_service.client_key(request) if mfa_service.client_key is not None else None
-    except Exception:  # noqa: BLE001 - application callback failures degrade to the identifier bucket
+    except Exception:  # noqa: BLE001
         client_key = None
     if account_id is None and client_key is None and not isinstance(guard.limiter, UnlimitedRateLimiter):
         _LOGGER.warning("Refusing %s: no account or client key identifies the caller to the rate limiter", operation)
@@ -264,7 +290,9 @@ async def _authorize_step_up(
     return account_id
 
 
-def removal_response(result: RevokeLoginMethodOutcome | VerificationUnavailable) -> Response[OperationMessage]:
+def removal_response(  # noqa: RET503
+    result: RevokeLoginMethodOutcome | VerificationUnavailable,
+) -> Response[OperationMessage]:
     """Project a login-method removal outcome onto its typed HTTP response."""
     if isinstance(result, VerificationUnavailable):
         route_error(result, credentials=True)
@@ -275,7 +303,7 @@ def removal_response(result: RevokeLoginMethodOutcome | VerificationUnavailable)
             content=OperationMessage(detail="At least one viable login method is required."),
             status_code=HTTP_409_CONFLICT,
         )
-    return Response(content=OperationMessage(detail="The request is invalid."), status_code=HTTP_400_BAD_REQUEST)
+    route_error(LifecycleRejected())
 
 
 _MFA_BAD_REQUEST_RESPONSES = {
@@ -324,10 +352,15 @@ class _StepUpController(Controller):
         account_id = principal_id(principal)
         if account_id is None:  # pragma: no cover - required authentication rejects anonymous requests first
             route_error(InvalidCredentials(), credentials=True)
-        allowed_methods = _PURPOSE_METHODS.get(purpose)
+        allowed_methods = mfa_service.step_up_purposes.get(purpose)
         if allowed_methods is None or data.method not in allowed_methods:
             route_error(InvalidCredentials(), credentials=True)
-        operation = PASSWORD_VERIFY if data.method == "password" else PASSKEY_ASSERT
+        if data.method == "password":
+            operation = PASSWORD_VERIFY
+        elif data.method == "passkey":
+            operation = PASSKEY_ASSERT
+        else:
+            operation = f"step_up.{data.method}"
         limited = await _check_rate_limit(mfa_service, request, operation, account_id)
         if limited is not None:
             route_error(limited, credentials=True)
@@ -372,6 +405,9 @@ class _StepUpController(Controller):
                 account_id, binding=request_transport_binding(request), response=data.credential
             )
             return verified.evidence if isinstance(verified, VerifiedPasskeyAuthentication) else verified
+        custom_factor = mfa_service.step_up_factors.get(data.method)
+        if custom_factor is not None:
+            return await custom_factor(account_id, data.credential, request)
         return InvalidCredentials()
 
 
@@ -679,18 +715,16 @@ class _PasskeyController(Controller):
             mfa_service, request, principal, purpose="passkey-remove", grant=data.step_up_grant
         )
         try:
-            raw_id = urlsafe_b64decode(credential_id + "=" * (-len(credential_id) % 4))
-        except (ValueError, TypeError):
-            return Response(
-                content=OperationMessage(detail="The request is invalid."), status_code=HTTP_400_BAD_REQUEST
-            )
+            raw_id = decode_base64url_unbounded(credential_id)
+        except ValueError:
+            route_error(LifecycleRejected())
         result = await passkey_service.remove_credential(account_id, raw_id)
         return removal_response(result)
 
     @staticmethod
     def _options_response(
         result: WebAuthnOptions | InvalidCredentials | VerificationUnavailable, *, binding: str | None = None
-    ) -> Response[Any]:
+    ) -> Response[PasskeyOptions]:
         if not isinstance(result, WebAuthnOptions):
             route_error(result)
         return Response(
@@ -711,120 +745,107 @@ class _PasskeyController(Controller):
         )
 
 
-class _PasskeySessionAuthenticationController(Controller):
-    tags = (_PASSKEY_TAG,)
+def _make_passkey_auth_controller(
+    *,
+    route_path: str,
+    route_name: str,
+    operation_id: str,
+    summary: str,
+    description: str,
+    transport: Literal["session", "tokens"],
+    csrf_required: bool,
+) -> type[Controller]:
+    class_name = "_" + "".join(part.title() for part in route_name.split(".")) + "Controller"
+    post_kwargs: dict[str, Any] = {"csrf_required": True} if csrf_required else {}
+    expected_type: type[LocalAccount | TokenPair] = LocalAccount if transport == "session" else TokenPair
 
-    @post(
-        "/passkeys/authentication/verify",
-        name="passkey.authentication.session.verify",
-        operation_id="PasskeyAuthenticationVerify",
-        summary="Verify a passkey (session)",
-        description=(
-            "Complete one authentication ceremony and establish a browser session. "
-            "The route enforces CSRF because it establishes a cookie-backed transport."
-        ),
+    async def authentication_verify(
+        self: Controller,
+        data: JSONBody[PasskeyVerification],
+        request: Request[Any, Any, Any],
+        mfa_service: NamedDependency[SkipValidation[_MFAFeatureService]],
+    ) -> Response[LocalAccount | TokenPair]:
+        """Verify an assertion and establish the configured local transport."""
+        del self
+        result = await _verify_passkey_authentication(data, request, mfa_service, transport=transport)
+        if not isinstance(result, expected_type):
+            route_error(VerificationUnavailable(), credentials=True)
+        return Response(content=result, status_code=HTTP_200_OK)
+
+    authentication_verify.__annotations__["return"] = (
+        Response[LocalAccount] if transport == "session" else Response[TokenPair]
+    )
+    authentication_verify.__qualname__ = f"{class_name}.authentication_verify"
+    handler = post(
+        route_path,
+        name=route_name,
+        operation_id=operation_id,
+        summary=summary,
+        description=description,
         response_description="The established local transport.",
         status_code=HTTP_200_OK,
         responses=_MFA_BAD_REQUEST_RESPONSES,
         auth=public(),
-        csrf_required=True,
-    )
-    async def authentication_verify(
-        self,
-        data: JSONBody[PasskeyVerification],
-        request: Request[Any, Any, Any],
-        mfa_service: NamedDependency[SkipValidation[_MFAFeatureService]],
-    ) -> Response[Any]:
-        """Verify an assertion and establish a CSRF-protected local transport."""
-        return await _verify_passkey_authentication(  # pragma: no cover - covered shared handler
-            data, request, mfa_service
-        )
-
-
-class _PasskeyTokenAuthenticationController(Controller):
-    tags = (_PASSKEY_TAG,)
-
-    @post(
-        "/passkeys/authentication/verify",
-        name="passkey.authentication.tokens.verify",
-        operation_id="PasskeyAuthenticationVerify",
-        summary="Verify a passkey (tokens)",
-        description=(
-            "Complete one authentication ceremony and issue a local access and refresh "
-            "pair. No browser CSRF cookie is required because no cookie transport is established."
+        **post_kwargs,
+    )(authentication_verify)
+    return cast(
+        "type[Controller]",
+        type(
+            class_name,
+            (Controller,),
+            {"__module__": __name__, "tags": (_PASSKEY_TAG,), "authentication_verify": handler},
         ),
-        response_description="The established local transport.",
-        status_code=HTTP_200_OK,
-        responses=_MFA_BAD_REQUEST_RESPONSES,
-        auth=public(),
     )
-    async def authentication_verify(
-        self,
-        data: JSONBody[PasskeyVerification],
-        request: Request[Any, Any, Any],
-        mfa_service: NamedDependency[SkipValidation[_MFAFeatureService]],
-    ) -> Response[Any]:
-        """Verify an assertion and establish a token-only local transport."""
-        return await _verify_passkey_authentication(data, request, mfa_service)
 
 
-class _PasskeyHybridSessionController(Controller):
-    tags = (_PASSKEY_TAG,)
-
-    @post(
-        "/passkeys/authentication/session/verify",
-        name="passkey.authentication.hybrid.session.verify",
-        operation_id="PasskeySessionAuthenticationVerify",
-        summary="Verify a passkey for a session",
-        description=(
-            "Complete one authentication ceremony and establish the hybrid profile's session "
-            "transport. CSRF policy is fixed by this route rather than selected by an untrusted request field."
-        ),
-        response_description="The established local transport.",
-        status_code=HTTP_200_OK,
-        responses=_MFA_BAD_REQUEST_RESPONSES,
-        auth=public(),
-        csrf_required=True,
-    )
-    async def authentication_verify(
-        self,
-        data: JSONBody[PasskeyVerification],
-        request: Request[Any, Any, Any],
-        mfa_service: NamedDependency[SkipValidation[_MFAFeatureService]],
-    ) -> Response[Any]:
-        """Verify an assertion and establish the hybrid profile's session transport."""
-        return await _verify_passkey_authentication(  # pragma: no cover - covered shared handler
-            data, request, mfa_service, transport="session"
-        )
-
-
-class _PasskeyHybridTokenController(Controller):
-    tags = (_PASSKEY_TAG,)
-
-    @post(
-        "/passkeys/authentication/tokens/verify",
-        name="passkey.authentication.hybrid.tokens.verify",
-        operation_id="PasskeyTokenAuthenticationVerify",
-        summary="Verify a passkey for tokens",
-        description=(
-            "Complete one authentication ceremony and issue the hybrid profile's local token pair. "
-            "CSRF policy is fixed by this route rather than selected by an untrusted request field."
-        ),
-        response_description="The established local transport.",
-        status_code=HTTP_200_OK,
-        responses=_MFA_BAD_REQUEST_RESPONSES,
-        auth=public(),
-    )
-    async def authentication_verify(
-        self,
-        data: JSONBody[PasskeyVerification],
-        request: Request[Any, Any, Any],
-        mfa_service: NamedDependency[SkipValidation[_MFAFeatureService]],
-    ) -> Response[Any]:
-        """Verify an assertion and establish the hybrid profile's token transport."""
-        return await _verify_passkey_authentication(  # pragma: no cover - covered shared handler
-            data, request, mfa_service, transport="tokens"
-        )
+_PASSKEY_SESSION_AUTH_CONTROLLER = _make_passkey_auth_controller(
+    route_path="/passkeys/authentication/verify",
+    route_name="passkey.authentication.session.verify",
+    operation_id="PasskeyAuthenticationVerify",
+    summary="Verify a passkey (session)",
+    description=(
+        "Complete one authentication ceremony and establish a browser session. "
+        "The route enforces CSRF because it establishes a cookie-backed transport."
+    ),
+    transport="session",
+    csrf_required=True,
+)
+_PASSKEY_TOKEN_AUTH_CONTROLLER = _make_passkey_auth_controller(
+    route_path="/passkeys/authentication/verify",
+    route_name="passkey.authentication.tokens.verify",
+    operation_id="PasskeyAuthenticationVerify",
+    summary="Verify a passkey (tokens)",
+    description=(
+        "Complete one authentication ceremony and issue a local access and refresh "
+        "pair. No browser CSRF cookie is required because no cookie transport is established."
+    ),
+    transport="tokens",
+    csrf_required=False,
+)
+_PASSKEY_HYBRID_SESSION_CONTROLLER = _make_passkey_auth_controller(
+    route_path="/passkeys/authentication/session/verify",
+    route_name="passkey.authentication.hybrid.session.verify",
+    operation_id="PasskeySessionAuthenticationVerify",
+    summary="Verify a passkey for a session",
+    description=(
+        "Complete one authentication ceremony and establish the hybrid profile's session "
+        "transport. CSRF policy is fixed by this route rather than selected by an untrusted request field."
+    ),
+    transport="session",
+    csrf_required=True,
+)
+_PASSKEY_HYBRID_TOKEN_CONTROLLER = _make_passkey_auth_controller(
+    route_path="/passkeys/authentication/tokens/verify",
+    route_name="passkey.authentication.hybrid.tokens.verify",
+    operation_id="PasskeyTokenAuthenticationVerify",
+    summary="Verify a passkey for tokens",
+    description=(
+        "Complete one authentication ceremony and issue the hybrid profile's local token pair. "
+        "CSRF policy is fixed by this route rather than selected by an untrusted request field."
+    ),
+    transport="tokens",
+    csrf_required=False,
+)
 
 
 async def _verify_passkey_authentication(
@@ -832,8 +853,8 @@ async def _verify_passkey_authentication(
     request: Request[Any, Any, Any],
     mfa_service: _MFAFeatureService,
     *,
-    transport: str | None = None,
-) -> Response[Any]:
+    transport: Literal["session", "tokens"],
+) -> LocalAccount | TokenPair:
     passkey_service = mfa_service.passkeys
     local_auth_service = mfa_service.local_auth
     if (
@@ -850,10 +871,9 @@ async def _verify_passkey_authentication(
     )
     if not isinstance(verified, VerifiedPasskeyAuthentication):
         route_error(verified, credentials=True)
-    selected_transport = transport if transport is not None else data.transport
-    result = await local_auth_service.passkey_login(
-        request, verified.account_id, transport=selected_transport, evidence=verified.evidence
+    result = await local_auth_service.verified_login(
+        request, verified.account_id, transport=transport, evidence=verified.evidence
     )
     if isinstance(result, (InvalidCredentials, VerificationUnavailable)):
         route_error(result, credentials=True)
-    return Response(content=result, status_code=HTTP_200_OK)
+    return result

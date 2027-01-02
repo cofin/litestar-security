@@ -33,15 +33,16 @@ request that quietly redirected somewhere else.
 Choosing the casing
 -------------------
 
-Two settings on :class:`~litestar_security.SecurityConfig` decide how the
-generated bodies are spelled. If your API is camelCase, say so once and the
-whole ``/auth`` tree follows:
+Configure :class:`~litestar_security.WirePolicy` on
+:class:`~litestar_security.SecurityConfig` to decide how generated bodies are
+spelled. If your API is camelCase, set it once and the whole ``/auth`` tree
+follows:
 
 .. code-block:: python
 
-   from litestar_security import SecurityConfig
+   from litestar_security import SecurityConfig, WirePolicy
 
-   config = SecurityConfig(local_auth=local_auth, wire_rename="camel")
+   config = SecurityConfig(local_auth=local_auth, wire=WirePolicy(rename="camel"))
 
 .. list-table::
    :header-rows: 1
@@ -49,12 +50,12 @@ whole ``/auth`` tree follows:
 
    * - Setting
      - Meaning
-   * - ``wire_rename``
+   * - ``rename``
      - ``None`` (the default) keeps the names as Python spells them. Otherwise
        one of ``"lower"``, ``"upper"``, ``"camel"``, ``"pascal"``, and
        ``"kebab"``, or a ``Callable[[str], str]`` for a house convention
        outside those five.
-   * - ``wire_forbid_unknown_fields``
+   * - ``forbid_unknown_fields``
      - ``True`` (the default) makes an unrecognized member in a request body a
        ``400``. ``False`` ignores it. Strictness applies to decoding, so it
        constrains request bodies only.
@@ -69,7 +70,10 @@ A callable receives the Python attribute name and returns the wire name:
 
 .. code-block:: python
 
-   config = SecurityConfig(local_auth=local_auth, wire_rename=lambda name: name.upper())
+   config = SecurityConfig(
+       local_auth=local_auth,
+       wire=WirePolicy(rename=lambda name: name.upper()),
+   )
 
 Names that are not ours to rename
 ---------------------------------
@@ -83,7 +87,7 @@ setting reaches them:
   Server-to-Server notification webhook envelope
   (``AppleServerNotificationPayload``), and the OIDC back-channel logout body,
   whose member names are defined by the identity provider;
-- the token response (:rfc:`6749`, section 5.1) — ``access_token``,
+- the token response (:rfc:`6749`, section 5.1): ``access_token``,
   ``refresh_token``, ``expires_in``, and ``token_type``.
 
 The error body is left alone for a different reason: it is rendered by your
@@ -105,8 +109,8 @@ inherit :class:`~litestar_security.WireStruct` to hold the same default:
         team_id: str
         invited_identifier: str
 
-``WireStruct`` defines the default spelling, not the effective one — the
-setting above is applied to the generated routes when they are built, and a
+``WireStruct`` defines the default spelling, not the effective one. The
+``WirePolicy`` above is applied to the generated routes when they are built, and a
 schema of your own is spelled however the handler carrying it is configured.
 
 A schema that must tolerate members it does not model - a specification-defined
@@ -210,8 +214,10 @@ feature configuration:
 
    local_auth = LocalAuth.session(
        accounts=accounts,
-       secrets=secrets,
-       binding=binding,
+       credentials=credentials,
+       sessions=sessions,
+       store=store,
+       secret=secret,
        docs=RouteDocs(
            tags={"local.sessions": "Sign-in", "local.passwords": "Account recovery"},
            tag_descriptions={"local.sessions": "Sign-in for the web client."},
@@ -326,8 +332,8 @@ What an error body looks like
 Two different things produce a non-success status, and they produce different
 bodies. The distinction is raised versus returned, not error versus success.
 
-A **raised** status — ``400``, ``401``, ``429``, ``503``, and the OAuth
-``409`` — never reaches the handler's return value. It travels through the
+A **raised** status (``400``, ``401``, ``429``, ``503``, and the OAuth
+``409``) never reaches the handler's return value. It travels through the
 application's exception handling, so the body is
 :class:`~litestar_security.RouteError`: the status repeated inside the payload,
 a human-readable ``detail``, and ``extra`` when the failure carries structured
@@ -405,8 +411,8 @@ configuration registers a handler for ``ProblemDetailsException`` alone, which
 the generated routes never raise, so the responses and the document both stay
 exactly as they were. Returned statuses are unaffected in either mode.
 
-If the application installs a response class of its own — its own, or one a
-presentation plugin contributes — the generated routes warn once at startup,
+If the application installs a response class of its own (or one a
+presentation plugin contributes), the generated routes warn once at startup,
 naming the class. The documented schemas describe what the handlers return, and
 a response class that reshapes the body makes them inaccurate. It is a warning
 rather than an error: a customized response class is legitimate. A complete
@@ -425,27 +431,34 @@ no notification, preventing mail-header injection without becoming an account
 enumeration signal.
 
 The same guarantee extends to timing, and part of it is a store obligation.
-On recovery request and verification resend, an eligible account commits
-through :meth:`~litestar_security.accounts.RecoveryTokenStore.issue` while any
-other identifier performs one equivalent durable round trip through
-:meth:`~litestar_security.accounts.RecoveryTokenStore.issue_absent`, which must
-cost the same and commit nothing — a store that answers quickly for unknown
-accounts makes a present account measurably slower to probe. Registration
-carries the matching obligation on
-:meth:`~litestar_security.accounts.RegistrationStore.register`: a taken and a
-new identifier must cost the same.
+On recovery request and verification resend, eligible accounts write to
+:attr:`~litestar_security.SecurityConfig.store` (a Litestar ``Store`` or
+:class:`~litestar_security.BaseSecurityStore`) under the ``"recovery"`` or
+``"verify"`` namespace and trigger the async
+:attr:`~litestar_security.accounts.LocalAuthConfig.on_notify` callback. Any
+other identifier performs a matching ``store.get`` probe without mutating
+state or sending a notification, keeping round-trip work comparable.
+Registration hashes the password before calling
+:meth:`~litestar_security.accounts.AccountStore.create_account`; your
+:class:`~litestar_security.accounts.AccountStore` must keep taken and new
+identifiers comparable in cost. Under ``INVITE_ONLY``, duplicate signups release
+the claimed invitation without creating credentials or invoking ``on_notify``.
 
 Turning them off
 ================
 
 Pass ``register_routes=False`` to build the services without the route tree, and
-mount your own controllers against ``local_auth.local_auth_service``:
+mount your own controllers against ``local_auth.local_auth_service``. Pass a
+:class:`~litestar_security.SecretKeyRing` (or 32-byte secret) via ``secret=``:
 
 .. code-block:: python
 
    local_auth = LocalAuth.tokens(
        accounts=accounts,
-       secrets=secrets,
+       credentials=credentials,
+       refresh_tokens=refresh_tokens,
+       store=store,
+       secret=secret,
        key_ring=key_ring,
        token_audience="local-client",
        register_routes=False,
@@ -478,11 +491,12 @@ is no factor-discovery port, so clients must retain that identifier.
 ``/auth`` prefix. It contains TOTP enrollment and activation, recovery-code
 replacement, passkey registration and authentication, safe credential
 inventory and removal, and ``POST /auth/step-up/{purpose}``. Generated MFA
-routes require an explicit recovery-code pepper ring and login-method store;
-passkey routes require the same shared viability boundary. Startup rejects a
-route configuration that could activate a factor without recording it for
-final-method-safe removal. Factor creation, login-method registration, and the
-durable event are one application-store atomic operation.
+routes require a :class:`~litestar_security.accounts.CredentialStore` and
+recovery-code peppers (derived automatically from ``SecurityConfig.secret``
+when unset); passkey routes require the same shared viability boundary. Startup
+rejects a route configuration that could activate a factor without recording it
+for final-method-safe removal. Factor creation, credential registration, and
+the durable event are one application-store atomic operation.
 
 Step-up grants are short-lived, single-use values returned in JSON. The stored
 record contains only a digest and is bound to the authenticated principal,
@@ -491,8 +505,8 @@ A grant for one operation cannot authorize another operation.
 
 The ``{purpose}`` path segment is deny-by-default. Every purpose a generated
 route consumes maps to an explicit allowlist of factors strong enough to
-authorize it — password or passkey re-verification, never a second submission
-of the factor being managed — and a purpose outside that map, or a factor the
+authorize it (password or passkey re-verification, never a second submission
+of the factor being managed), and a purpose outside that map, or a factor the
 purpose does not allow, receives the same sanitized ``401`` as a wrong
 credential. An unrecognized purpose never mints a grant.
 

@@ -1,13 +1,15 @@
+import ast
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, cast
 from urllib.parse import parse_qs, urlsplit
 
-import httpx2
+import httpx
 import jwt
 import pytest
 from litestar import Litestar, Request, Response, post
@@ -29,17 +31,26 @@ from litestar.stores.memory import MemoryStore
 from litestar.testing import AsyncTestClient
 
 from litestar_security import SecurityConfig, SecurityPlugin, any_of, public
+from litestar_security._crypto import SecretKeyRing
+from litestar_security._store import BaseSecurityStore, resolve_security_store
 from litestar_security.accounts import (
+    CreateSessionCommand,
+    CredentialState,
     LocalAccount,
+    LocalAuthConfig,
+    LocalAuthMode,
     PasswordReauthenticationProof,
     RateLimitGuard,
     RateLimitPolicy,
+    SecurityEvent,
+    SessionBindingConfig,
     StepUpCredential,
     StepUpService,
     StoreRateLimiter,
     TokenPair,
     build_mfa_routes,
 )
+from litestar_security.accounts._internal import LOOKUP_BYTES, SESSION_ID_BYTES, encode_random
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationEvidence,
@@ -64,9 +75,6 @@ from litestar_security.providers.oauth import (
     AppleServerNotificationVerifier,
     InvalidOAuthCallback,
     InvalidProviderGrantError,
-    LinkedProviderAccount,
-    MemoryOAuthAccountStore,
-    MemoryOAuthTransactionStore,
     OAuthAccountError,
     OAuthAccountService,
     OAuthAuthorization,
@@ -100,7 +108,14 @@ from litestar_security.providers.oauth import (
     StepUpOAuthAuthorizer,
     build_oauth_routes,
 )
-from litestar_security.testing import FakeOAuthProvider, InMemoryStepUpStore
+from litestar_security.providers.oauth._routes import OAuthController
+from litestar_security.schema import WirePolicy
+from litestar_security.testing import (
+    FakeOAuthProvider,
+    InMemoryAccountStore,
+    InMemoryCredentialStore,
+    InMemorySessionStore,
+)
 from tests.fixtures.auth_stubs import build_provider
 
 NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
@@ -111,7 +126,7 @@ def oauth_fake_provider() -> FakeOAuthProvider:
         name="example",
         tokens=ProviderTokenSet(
             access_token=SecretStr("access"),
-            token_type="Bearer",  # noqa: S106 - standardized OAuth token type
+            token_type="Bearer",  # noqa: S106
             scopes=frozenset({"profile"}),
             expires_at=NOW + timedelta(hours=1),
         ),
@@ -134,7 +149,7 @@ class RouteService:
         self.operations: list[OAuthOperation] = []
         self.logout_redirect = False
 
-    async def begin(  # noqa: PLR0913 - fake mirrors the explicit public service contract
+    async def begin(
         self,
         *,
         provider: str,
@@ -296,7 +311,7 @@ class StepUpAuthorizer:
         del kwargs
         self.issued_purposes.append(purpose)
         return StepUpCredential(
-            token="provider-step-up",  # noqa: S106 - fixed opaque test credential
+            token="provider-step-up",  # noqa: S106
             purpose=purpose,
             expires_at=NOW + timedelta(minutes=5),
         )
@@ -332,7 +347,7 @@ def step_up_oauth_authorizer(
     async def current_epoch(account_id: str) -> int | None:
         return epochs.get(account_id)
 
-    service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW, entropy=lambda _size: b"s" * 32)
+    service = StepUpService(MemoryStore(), clock=lambda: NOW, entropy=lambda _size: b"s" * 32)
     return (
         StepUpOAuthAuthorizer(
             service=service,
@@ -375,41 +390,88 @@ class LogoutConsumer:
         return identity
 
 
-class LogoutSessions:
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-        self.consumed: set[str] = set()
-        self.frontchannel_owners: dict[tuple[str, str, str], str] = {}
-        self.frontchannel_consumed: set[tuple[str, str, str]] = set()
+def _test_event(event_id: str = "evt-test") -> SecurityEvent:
+    return SecurityEvent(event_id=event_id, occurred_at=NOW, operation="test.seed", outcome="created")
 
-    async def consume_backchannel(self, identity: OIDCLogoutIdentity, *, now: datetime) -> int | None:
-        del now
-        if identity.token_id in self.consumed:
-            return None
-        self.consumed.add(identity.token_id)
-        self.calls.append(cast("str", identity.session_id))
-        return 1
 
-    async def revoke_frontchannel(
-        self, provider: str, issuer: str, session_id: str, *, binding: str, now: datetime
-    ) -> int | None:
-        del now
-        key = (provider, issuer, session_id)
-        if key in self.frontchannel_consumed or self.frontchannel_owners.get(key) != binding:
-            return None
-        self.frontchannel_consumed.add(key)
-        self.calls.append(session_id)
-        return 1
+async def _seed_account_with_password(
+    accounts: InMemoryAccountStore,
+    credentials: InMemoryCredentialStore,
+    *,
+    account_id: str = "account-1",
+    security_epoch: int = 2,
+) -> None:
+    accounts.seed_account(
+        account_id=account_id,
+        normalized_identifier=f"{account_id}@example.com",
+        display_name="User",
+        security_epoch=security_epoch,
+    )
+    await credentials.create(
+        CredentialState(
+            credential_id=f"pw-{account_id}",
+            account_id=account_id,
+            kind="password",
+            data={"password_hash": "hash-placeholder"},
+            created_at=NOW,
+        ),
+        event=_test_event(f"evt-pw-{account_id}"),
+    )
+
+
+async def _seed_oidc_session(
+    sessions: InMemorySessionStore,
+    *,
+    session_id_seed: bytes,
+    external_subject: str | None = "subject",
+    external_sid: str | None = None,
+) -> str:
+    session_id = encode_random(session_id_seed.ljust(SESSION_ID_BYTES, b"\x00")[:SESSION_ID_BYTES])
+    binding_id = f"sb_{encode_random(session_id_seed.ljust(LOOKUP_BYTES, b'b')[:LOOKUP_BYTES])}"
+    await sessions.create(
+        CreateSessionCommand(
+            session_id=session_id,
+            binding_id=binding_id,
+            binding_digest=sha256(session_id.encode()).digest(),
+            account_id="account-1",
+            security_epoch=1,
+            created_at=NOW,
+            authenticated_at=NOW,
+            expires_at=NOW + timedelta(hours=1),
+            external_provider="example",
+            external_issuer="https://issuer.example",
+            external_subject=external_subject,
+            external_sid=external_sid,
+        ),
+        event=_test_event(f"evt-sess-{session_id}"),
+    )
+    return session_id
+
+
+def _account_service(
+    *,
+    accounts: InMemoryAccountStore | None = None,
+    credentials: InMemoryCredentialStore | None = None,
+    protector: Protector | None = None,
+) -> OAuthAccountService:
+    return OAuthAccountService(
+        accounts=accounts or InMemoryAccountStore(clock=lambda: NOW),
+        credentials=credentials or InMemoryCredentialStore(),
+        protector=protector,
+        provision_unknown=True,
+    )
 
 
 def oauth_config(*, register_routes: bool = True) -> OAuthConfig:
     return OAuthConfig(oauth_service=RouteService(), register_routes=register_routes)
 
 
-def lifecycle_service(  # noqa: PLR0913 - test builder mirrors explicit lifecycle dependencies
+def lifecycle_service(
     *,
     provider: FakeOAuthProvider,
-    store: MemoryOAuthAccountStore | None = None,
+    accounts: InMemoryAccountStore | None = None,
+    credentials: InMemoryCredentialStore | None = None,
+    protector: Protector | None = None,
     step_up: StepUpAuthorizer | None = None,
     local: LocalTransport | OAuthLocalAuthTransport | None = None,
     return_to: frozenset[str] = frozenset({"/"}),
@@ -432,14 +494,15 @@ def lifecycle_service(  # noqa: PLR0913 - test builder mirrors explicit lifecycl
             ),
         ),
         transactions=OAuthTransactionService(
-            store=MemoryOAuthTransactionStore(protector=Protector()),
+            store=resolve_security_store(MemoryStore(), clock=cast("Any", clock)),
             pepper=b"p" * 32,
+            protector=Protector(),
             redirects=OAuthRedirectPolicy(
                 callback_uris={"example": frozenset({"https://app.example/auth/oauth/example/callback"})},
                 return_to=return_to,
             ),
         ),
-        accounts=OAuthAccountService(store=store or MemoryOAuthAccountStore(), provision_unknown=True),
+        accounts=_account_service(accounts=accounts, credentials=credentials, protector=protector),
         local=local or LocalTransport(),
         step_up=step_up,
         clock=cast("Any", clock),
@@ -512,7 +575,7 @@ async def test_step_up_oauth_authorizer_rechecks_epoch_for_callback_proof() -> N
     request.cookies["__Host-litestar-security-oauth"] = start.binding_cookie.value
 
     with pytest.raises(OAuthAccountError):
-        await service.callback(
+        await service.complete_callback(
             provider="example", code="code", state=parse_qs(urlsplit(start.url).query)["state"][0], request=request
         )
 
@@ -521,7 +584,7 @@ async def test_step_up_oauth_authorizer_maps_epoch_callback_failure_to_503() -> 
     async def broken_epoch(_account_id: str) -> int | None:
         raise OSError
 
-    service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW, entropy=lambda _size: b"s" * 32)
+    service = StepUpService(MemoryStore(), clock=lambda: NOW, entropy=lambda _size: b"s" * 32)
     authorizer = StepUpOAuthAuthorizer(
         service=service,
         current_epoch=broken_epoch,
@@ -707,7 +770,7 @@ async def test_concrete_lifecycle_composes_login_transaction_provider_account_an
         name="example",
         tokens=ProviderTokenSet(
             access_token=SecretStr("access"),
-            token_type="Bearer",  # noqa: S106 - standardized OAuth token type
+            token_type="Bearer",  # noqa: S106
             scopes=frozenset({"profile"}),
             expires_at=NOW + timedelta(hours=1),
         ),
@@ -734,13 +797,14 @@ async def test_concrete_lifecycle_composes_login_transaction_provider_account_an
             ),
         ),
         transactions=OAuthTransactionService(
-            store=MemoryOAuthTransactionStore(protector=Protector()),
+            store=resolve_security_store(MemoryStore(), clock=lambda: NOW),
             pepper=b"p" * 32,
+            protector=Protector(),
             redirects=OAuthRedirectPolicy(
                 callback_uris={"example": frozenset({"https://app.example/auth/oauth/example/callback"})}
             ),
         ),
-        accounts=OAuthAccountService(store=MemoryOAuthAccountStore(), provision_unknown=True),
+        accounts=_account_service(accounts=InMemoryAccountStore(clock=lambda: NOW, identifiers=lambda ns: f"{ns}-1")),
         local=local,
         step_up=StepUpAuthorizer(),
         clock=lambda: NOW,
@@ -767,7 +831,11 @@ async def test_concrete_lifecycle_composes_login_transaction_provider_account_an
 async def test_custom_callback_completion_is_presentation_neutral_until_login_is_established() -> None:
     provider = oauth_fake_provider()
     local = LocalTransport()
-    service = lifecycle_service(provider=provider, local=local)
+    service = lifecycle_service(
+        provider=provider,
+        accounts=InMemoryAccountStore(clock=lambda: NOW, identifiers=lambda ns: f"{ns}-1"),
+        local=local,
+    )
     request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
     start = await service.begin(
         provider="example",
@@ -797,7 +865,7 @@ async def test_concrete_lifecycle_composes_link_scope_revoke_unlink_and_logout()
         name="example",
         tokens=ProviderTokenSet(
             access_token=SecretStr("access"),
-            token_type="Bearer",  # noqa: S106 - standardized OAuth token type
+            token_type="Bearer",  # noqa: S106
             scopes=frozenset({"profile"}),
             expires_at=NOW + timedelta(hours=1),
             id_token=SecretStr("header.payload.signature"),
@@ -812,10 +880,20 @@ async def test_concrete_lifecycle_composes_link_scope_revoke_unlink_and_logout()
             raw_claims={"sub": "subject"},
         ),
     )
-    store = MemoryOAuthAccountStore(login_method_counts={"account-1": 1}, protector=Protector())
+    accounts = InMemoryAccountStore(clock=lambda: NOW, identifiers=lambda ns: f"{ns}-1")
+    credentials = InMemoryCredentialStore()
+    await _seed_account_with_password(accounts, credentials)
     step_up = StepUpAuthorizer()
     local = LocalTransport()
-    service = lifecycle_service(provider=provider, store=store, step_up=step_up, local=local, retain_tokens=True)
+    service = lifecycle_service(
+        provider=provider,
+        accounts=accounts,
+        credentials=credentials,
+        protector=Protector(),
+        step_up=step_up,
+        local=local,
+        retain_tokens=True,
+    )
     request = cast("Request[Any, Any, Any]", type("BrowserRequest", (), {"cookies": {}, "scope": {}})())
 
     link_start = await service.begin(
@@ -829,11 +907,12 @@ async def test_concrete_lifecycle_composes_link_scope_revoke_unlink_and_logout()
         request=request,
     )
     request.cookies["__Host-litestar-security-oauth"] = link_start.binding_cookie.value
-    linked = await service.callback(
+    linked = await service.complete_callback(
         provider="example", code="code", state=parse_qs(urlsplit(link_start.url).query)["state"][0], request=request
     )
-    assert isinstance(linked, OAuthOperationSummary)
-    provider_account_id = cast("str", linked.provider_account_id)
+    assert isinstance(linked, OAuthCallbackOutcome)
+    assert linked.operation is OAuthOperation.LINK
+    provider_account_id = linked.linked.provider_account_id
     provider.tokens = replace(provider.tokens, scopes=frozenset({"profile", "email"}))
 
     scope_start = await service.begin(
@@ -846,11 +925,11 @@ async def test_concrete_lifecycle_composes_link_scope_revoke_unlink_and_logout()
         step_up_grant="grant",
         request=request,
     )
-    updated = await service.callback(
+    updated = await service.complete_callback(
         provider="example", code="code", state=parse_qs(urlsplit(scope_start.url).query)["state"][0], request=request
     )
-    assert isinstance(updated, OAuthOperationSummary)
-    assert updated.detail == "Scopes updated."
+    assert isinstance(updated, OAuthCallbackOutcome)
+    assert updated.operation is OAuthOperation.SCOPE_UPGRADE
     with pytest.raises(OAuthAccountError):
         await service.begin(
             provider="example",
@@ -899,7 +978,7 @@ async def test_revalidation_never_issues_freshness_but_oidc_reauthentication_iss
         name="example",
         tokens=ProviderTokenSet(
             access_token=SecretStr("access"),
-            token_type="Bearer",  # noqa: S106 - standardized OAuth token type
+            token_type="Bearer",  # noqa: S106
             scopes=frozenset({"profile"}),
             expires_at=NOW + timedelta(hours=1),
         ),
@@ -916,10 +995,14 @@ async def test_revalidation_never_issues_freshness_but_oidc_reauthentication_iss
             authenticated_at=NOW,
         ),
     )
+    accounts = InMemoryAccountStore(clock=lambda: NOW, identifiers=lambda ns: f"{ns}-1")
+    credentials = InMemoryCredentialStore()
+    await _seed_account_with_password(accounts, credentials)
     step_up = StepUpAuthorizer()
     service = lifecycle_service(
         provider=provider,
-        store=MemoryOAuthAccountStore(login_method_counts={"account-1": 1}),
+        accounts=accounts,
+        credentials=credentials,
         step_up=step_up,
         reauthentication={
             "disable-mfa": OIDCReauthenticationPolicy(
@@ -970,7 +1053,7 @@ async def test_lifecycle_and_local_transport_reject_invalid_or_unavailable_paths
         name="example",
         tokens=ProviderTokenSet(
             access_token=SecretStr("access"),
-            token_type="Bearer",  # noqa: S106 - standardized OAuth token type
+            token_type="Bearer",  # noqa: S106
             scopes=frozenset({"profile"}),
             expires_at=NOW + timedelta(hours=1),
         ),
@@ -1038,7 +1121,7 @@ async def test_lifecycle_and_local_transport_reject_invalid_or_unavailable_paths
         )
 
     refresh_response = TokenPair(
-        access_token="e30.e30.YQ",  # noqa: S106 - compact JWT fixture
+        access_token="e30.e30.YQ",  # noqa: S106
         refresh_token="rt_aWlpaWlpaWlpaWlpaWlpaQ.c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M",  # noqa: S106
         expires_in=600,
     )
@@ -1087,7 +1170,7 @@ async def test_lifecycle_rejects_scope_upgrade_without_an_owned_unsatisfied_targ
         name="example",
         tokens=ProviderTokenSet(
             access_token=SecretStr("access"),
-            token_type="Bearer",  # noqa: S106 - standardized OAuth token type
+            token_type="Bearer",  # noqa: S106
             scopes=frozenset({"profile"}),
             expires_at=NOW + timedelta(hours=1),
         ),
@@ -1143,7 +1226,9 @@ async def test_lifecycle_callback_requires_original_step_up_context() -> None:
     request.cookies["__Host-litestar-security-oauth"] = start.browser_binding.get_secret_value()
 
     with pytest.raises(OAuthAccountError):
-        await service.callback(provider="example", code="code", state=start.state.get_secret_value(), request=request)
+        await service.complete_callback(
+            provider="example", code="code", state=start.state.get_secret_value(), request=request
+        )
 
 
 @pytest.mark.parametrize(
@@ -1219,12 +1304,12 @@ async def test_lifecycle_logout_omits_unsupported_route_and_survives_provider_st
     unsupported = lifecycle_service(provider=provider, rp_logout=False)
     assert (await unsupported.logout(provider="example", account_id="account-1", request=request)).redirect_url is None
 
-    class FailingAccountStore(MemoryOAuthAccountStore):
-        async def resolve_provider_account(self, account_id: str, provider: str) -> LinkedProviderAccount | None:
-            del account_id, provider
+    class FailingCredentialStore(InMemoryCredentialStore):
+        async def list_for_account(self, account_id: str, *, kind: Any = None) -> tuple[CredentialState, ...]:
+            del account_id, kind
             raise RuntimeError
 
-    unavailable = lifecycle_service(provider=provider, store=FailingAccountStore())
+    unavailable = lifecycle_service(provider=provider, credentials=FailingCredentialStore())
     result = await unavailable.logout(provider="example", account_id="account-1", request=request)
     assert result.redirect_url == (
         "https://issuer.example/logout?post_logout_redirect_uri=https%3A%2F%2Fapp.example%2Flogged-out"
@@ -1295,10 +1380,22 @@ async def test_local_transport_logout_reports_each_unavailable_transport() -> No
 
 async def test_oidc_front_and_backchannel_logout_routes_delegate_verified_lifecycle() -> None:
     consumer = LogoutConsumer()
-    sessions = LogoutSessions()
-    sessions.frontchannel_owners[("example", "https://issuer.example", "sid-front")] = "front-binding"
+    sessions = InMemorySessionStore(clock=lambda: NOW)
+    store = MemoryStore()
+    store_view = resolve_security_store(store, clock=lambda: NOW)
+    front_session_id = await _seed_oidc_session(sessions, session_id_seed=b"front-sid", external_sid="sid-front")
+    back_session_id = await _seed_oidc_session(
+        sessions, session_id_seed=b"back-sid", external_subject="subject", external_sid="sid-1"
+    )
     oidc_logout = OIDCLogoutLifecycleService(
-        provider_issuers={"example": "https://issuer.example"}, consumer=consumer, sessions=sessions, clock=lambda: NOW
+        provider_issuers={"example": "https://issuer.example"},
+        consumer=consumer,
+        sessions=sessions,
+        store=store,
+        clock=lambda: NOW,
+    )
+    await oidc_logout.register_frontchannel_marker(
+        "example", "https://issuer.example", "sid-front", binding="front-binding", ttl=timedelta(hours=1)
     )
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     router = build_oauth_routes(config)
@@ -1318,23 +1415,31 @@ async def test_oidc_front_and_backchannel_logout_routes_delegate_verified_lifecy
         replay = await client.post("/auth/oidc/example/backchannel-logout", data={"logout_token": "signed-token"})
 
     assert front.status_code == 200
+    assert front.json() == {"detail": "OIDC sessions revoked.", "revoked_sessions": 1}
     assert back.status_code == 200
+    assert back.json() == {"detail": "OIDC sessions revoked.", "revoked_sessions": 1}
     assert replay.status_code == 401
     assert consumer.tokens == ["signed-token", "signed-token"]
     assert consumer.verified_token_ids == ["jti-1", "jti-1"]
-    assert sessions.consumed == {"jti-1"}
-    assert sessions.calls == ["sid-front", "sid-1"]
+    assert await store_view.get("oidc_logout", "jti:example:jti-1") == b"1"
+    assert await sessions.get(front_session_id) is None
+    assert await sessions.get(back_session_id) is None
 
 
 async def test_frontchannel_logout_requires_ownership_binding_and_consumes_replay_marker() -> None:
     """Verify front-channel logout requires the bound browser cookie so a bare cross-site GET revokes nothing."""
-    sessions = LogoutSessions()
-    sessions.frontchannel_owners[("example", "https://issuer.example", "sid-front")] = "front-binding"
+    sessions = InMemorySessionStore(clock=lambda: NOW)
+    store = MemoryStore()
+    front_session_id = await _seed_oidc_session(sessions, session_id_seed=b"front-sid", external_sid="sid-front")
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
         sessions=sessions,
+        store=store,
         clock=lambda: NOW,
+    )
+    await oidc_logout.register_frontchannel_marker(
+        "example", "https://issuer.example", "sid-front", binding="front-binding", ttl=timedelta(hours=1)
     )
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
     app = Litestar(
@@ -1357,7 +1462,7 @@ async def test_frontchannel_logout_requires_ownership_binding_and_consumes_repla
     assert owned.status_code == 200
     assert owned.json() == {"detail": "OIDC sessions revoked.", "revoked_sessions": 1}
     assert replayed.status_code == 401
-    assert sessions.calls == ["sid-front"]
+    assert await sessions.get(front_session_id) is None
 
 
 async def test_frontchannel_logout_consumes_budget_and_rejects_bursts_with_retry_after() -> None:
@@ -1373,7 +1478,8 @@ async def test_frontchannel_logout_consumes_budget_and_rejects_bursts_with_retry
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=LogoutSessions(),
+        sessions=InMemorySessionStore(clock=lambda: NOW),
+        store=MemoryStore(),
         rate_limits=guard,
         clock=lambda: NOW,
     )
@@ -1405,7 +1511,8 @@ async def test_frontchannel_logout_fails_closed_when_the_limiter_is_unavailable(
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=LogoutSessions(),
+        sessions=InMemorySessionStore(clock=lambda: NOW),
+        store=MemoryStore(),
         rate_limits=RateLimitGuard(limiter=BrokenLimiter(), pepper=b"p" * 32),
         clock=lambda: NOW,
     )
@@ -1437,7 +1544,8 @@ async def test_frontchannel_logout_degrades_to_subject_limiting_when_client_key_
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=LogoutSessions(),
+        sessions=InMemorySessionStore(clock=lambda: NOW),
+        store=MemoryStore(),
         rate_limits=guard,
         client_key=lambda _request: 1 / 0,
         clock=lambda: NOW,
@@ -1455,29 +1563,65 @@ async def test_frontchannel_logout_degrades_to_subject_limiting_when_client_key_
         {"provider_issuers": {"example": "http://issuer.example"}},
         {"consumer": object()},
         {"sessions": object()},
+        {"store": object()},
         {"rate_limits": object()},
         {"client_key": object()},
         {"clock": None},
+        {"event_ids": None},
     ],
 )
 def test_oidc_logout_lifecycle_rejects_invalid_configuration(kwargs: dict[str, object]) -> None:
     values: dict[str, object] = {
         "provider_issuers": {"example": "https://issuer.example"},
         "consumer": LogoutConsumer(),
-        "sessions": LogoutSessions(),
+        "sessions": InMemorySessionStore(clock=lambda: NOW),
+        "store": MemoryStore(),
         "clock": lambda: NOW,
     }
     values.update(kwargs)
-    with pytest.raises(ImproperlyConfiguredException, match="logout service configuration"):
+    with pytest.raises(ImproperlyConfiguredException, match=r"logout service configuration|Litestar Store"):
         OIDCLogoutLifecycleService(**values)  # type: ignore[arg-type]
+
+
+class _BrokenOIDCSecurityStore(BaseSecurityStore):
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        del key, renew_for
+        raise RuntimeError
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        del key, value, expires_in
+        raise RuntimeError
+
+    async def delete(self, key: str) -> None:
+        del key
+
+    async def delete_all(self) -> None:
+        return None
+
+    async def exists(self, key: str) -> bool:
+        del key
+        return False
+
+    async def expires_in(self, key: str) -> int | None:
+        del key
+        return None
+
+    async def set_if_absent(self, key: str, value: bytes, *, expires_in: timedelta) -> bool:
+        del key, value, expires_in
+        raise RuntimeError
+
+    async def pop(self, key: str) -> bytes | None:
+        del key
+        raise RuntimeError
 
 
 async def test_oidc_logout_lifecycle_rejects_mismatches_unknown_provider_and_naive_clock() -> None:
     """Verify OIDC logout lifecycle failures reject identically across invalid inputs.
 
-    Covers mismatched claims, unknown providers, unowned bindings, store outages, and naive clocks.
+    Covers mismatched claims, expired tokens, unknown providers, unowned bindings, store outages, and naive clocks.
     """
-    sessions = LogoutSessions()
+    sessions = InMemorySessionStore(clock=lambda: NOW)
+    store = MemoryStore()
     request = cast(
         "Request[Any, Any, Any]",
         type("BrowserRequest", (), {"cookies": {"__Host-litestar-security-oauth": "front-binding"}})(),
@@ -1489,14 +1633,29 @@ async def test_oidc_logout_lifecycle_rejects_mismatches_unknown_provider_and_nai
             del provider, logout_token, now
             return OIDCLogoutIdentity("other", "https://issuer.example", None, "sid", "jti", NOW + timedelta(minutes=5))
 
+    class ExpiredConsumer(LogoutConsumer):
+        async def consume(self, provider: str, logout_token: str, *, now: datetime) -> OIDCLogoutIdentity:
+            del provider, logout_token, now
+            return OIDCLogoutIdentity("example", "https://issuer.example", None, "sid", "jti", NOW)
+
     service = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=MismatchedConsumer(),
         sessions=sessions,
+        store=store,
         clock=lambda: NOW,
     )
     with pytest.raises(NotAuthorizedException, match="token"):
         await service.backchannel("example", "signed")
+    expired = OIDCLogoutLifecycleService(
+        provider_issuers={"example": "https://issuer.example"},
+        consumer=ExpiredConsumer(),
+        sessions=sessions,
+        store=store,
+        clock=lambda: NOW,
+    )
+    with pytest.raises(NotAuthorizedException, match="token"):
+        await expired.backchannel("example", "signed")
     with pytest.raises(NotAuthorizedException, match="request"):
         await service.frontchannel("example", "https://wrong.example", "sid", request=request)
     with pytest.raises(NotAuthorizedException, match="provider"):
@@ -1508,19 +1667,44 @@ async def test_oidc_logout_lifecycle_rejects_mismatches_unknown_provider_and_nai
     with pytest.raises(NotAuthorizedException, match="request"):
         await service.frontchannel("example", "https://issuer.example", "sid", request=request)
 
-    class BrokenSessions(LogoutSessions):
-        async def revoke_frontchannel(
-            self, provider: str, issuer: str, session_id: str, *, binding: str, now: datetime
-        ) -> int | None:
-            del provider, issuer, session_id, binding, now
+    store_unavailable = OIDCLogoutLifecycleService(
+        provider_issuers={"example": "https://issuer.example"},
+        consumer=LogoutConsumer(),
+        sessions=sessions,
+        store=_BrokenOIDCSecurityStore(),
+        clock=lambda: NOW,
+    )
+    with pytest.raises(ServiceUnavailableException, match="unavailable"):
+        await store_unavailable.backchannel("example", "signed")
+    with pytest.raises(ServiceUnavailableException, match="unavailable"):
+        await store_unavailable.frontchannel("example", "https://issuer.example", "sid", request=request)
+
+    class BrokenSessions(InMemorySessionStore):
+        async def revoke_by_external_sid(
+            self,
+            *,
+            provider: str,
+            issuer: str,
+            subject: str | None = None,
+            external_sid: str | None = None,
+            event: SecurityEvent,
+        ) -> int:
+            del provider, issuer, subject, external_sid, event
             raise RuntimeError
 
+    unavailable_store = MemoryStore()
     unavailable = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=BrokenSessions(),
+        sessions=BrokenSessions(clock=lambda: NOW),
+        store=unavailable_store,
         clock=lambda: NOW,
     )
+    await unavailable.register_frontchannel_marker(
+        "example", "https://issuer.example", "sid", binding="front-binding", ttl=timedelta(hours=1)
+    )
+    with pytest.raises(ServiceUnavailableException, match="unavailable"):
+        await unavailable.backchannel("example", "signed")
     with pytest.raises(ServiceUnavailableException, match="unavailable"):
         await unavailable.frontchannel("example", "https://issuer.example", "sid", request=request)
 
@@ -1528,6 +1712,7 @@ async def test_oidc_logout_lifecycle_rejects_mismatches_unknown_provider_and_nai
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
         sessions=sessions,
+        store=store,
         clock=lambda: NOW.replace(tzinfo=None),
     )
     with pytest.raises(ImproperlyConfiguredException, match="clock"):
@@ -1595,7 +1780,8 @@ def test_oauth_config_rejects_mismatched_oidc_logout_providers() -> None:
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"other": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=LogoutSessions(),
+        sessions=InMemorySessionStore(clock=lambda: NOW),
+        store=MemoryStore(),
         clock=lambda: NOW,
     )
     with pytest.raises(ImproperlyConfiguredException, match="OIDC logout providers"):
@@ -1620,19 +1806,91 @@ async def test_public_login_and_callback_have_binding_and_no_store_headers() -> 
     assert callback.headers["cache-control"] == "no-store"
 
 
-def test_oauth_dtos_redact_step_up_secrets() -> None:
-    link = OAuthLink(step_up_grant="secret", return_to="/")
-    scope = OAuthScopeUpgrade(
-        provider_account_id="provider-account", scopes=frozenset({"email"}), step_up_grant="secret"
-    )
-    action = OAuthStepUp(step_up_grant="secret")
+@pytest.mark.parametrize(
+    ("model_type", "fields", "secret_values", "expected_redacted"),
+    [
+        (
+            OAuthLink,
+            {"step_up_grant": "test-grant-placeholder", "return_to": "/"},
+            ("test-grant-placeholder",),
+            ("step_up_grant=<redacted>",),
+        ),
+        (
+            OAuthScopeUpgrade,
+            {
+                "provider_account_id": "provider-account",
+                "scopes": frozenset({"email"}),
+                "step_up_grant": "test-grant-placeholder",
+            },
+            ("test-grant-placeholder",),
+            ("step_up_grant=<redacted>",),
+        ),
+        (
+            OAuthStepUp,
+            {"step_up_grant": "test-grant-placeholder"},
+            ("test-grant-placeholder",),
+            ("step_up_grant=<redacted>",),
+        ),
+        (
+            OAuthFormPostCallback,
+            {
+                "state": "test-state-placeholder",
+                "code": "test-code-placeholder",
+                "id_token": "test-id-token-placeholder",
+                "user": "test-user-placeholder",
+            },
+            ("test-state-placeholder", "test-code-placeholder", "test-id-token-placeholder", "test-user-placeholder"),
+            ("state=<redacted>", "code=<redacted>", "id_token=<redacted>", "user=<redacted>"),
+        ),
+        (
+            OIDCBackchannelLogout,
+            {"logout_token": "test-token-placeholder"},
+            ("test-token-placeholder",),
+            ("logout_token=<redacted>",),
+        ),
+    ],
+    ids=["link", "scope-upgrade", "step-up", "form-post-callback", "backchannel-logout"],
+)
+def test_oauth_dtos_redact_step_up_secrets(
+    model_type: type[Any], fields: dict[str, Any], secret_values: tuple[str, ...], expected_redacted: tuple[str, ...]
+) -> None:
+    rendered = repr(model_type(**fields))
+    for secret in secret_values:
+        assert secret not in rendered
+    for token in expected_redacted:
+        assert token in rendered
 
-    assert "secret" not in repr(link)
-    assert "secret" not in repr(scope)
-    assert "secret" not in repr(action)
-    assert "secret" not in repr(
-        OIDCBackchannelLogout(logout_token="secret")  # noqa: S106 - redaction fixture
+
+def test_oauth_value_dataclasses_and_providers_without_msgspec() -> None:
+    auth = OAuthAuthorization(
+        url="https://issuer.example/authorize", binding_cookie=Cookie(key="binding", value="token")
     )
+    logout = OAuthLogout(redirect_url="https://issuer.example/logout?id_token_hint=secret-hint")
+    plain_logout = OAuthLogout()
+
+    assert is_dataclass(OAuthAuthorization)
+    assert is_dataclass(OAuthLogout)
+    assert "__slots__" in OAuthAuthorization.__dict__
+    assert "__slots__" in OAuthLogout.__dict__
+    assert not hasattr(OAuthLifecycleService, "callback")
+
+    with pytest.raises(FrozenInstanceError):
+        cast("Any", auth).url = "https://other.example"
+    with pytest.raises(FrozenInstanceError):
+        cast("Any", logout).detail = "Changed."
+
+    assert "secret-hint" not in repr(logout)
+    assert "redirect_url=<redacted>" in repr(logout)
+    assert "redirect_url=None" in repr(plain_logout)
+
+    providers_root = Path(__file__).resolve().parents[2] / "litestar_security" / "providers"
+    for path in providers_root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(alias.name.split(".")[0] != "msgspec" for alias in node.names), path
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                assert node.module.split(".")[0] != "msgspec", path
 
 
 async def test_authenticated_routes_delegate_to_shared_service() -> None:
@@ -1669,16 +1927,21 @@ async def test_authenticated_routes_delegate_to_shared_service() -> None:
     assert unlink.json() == {"detail": "Unlinked."}
     assert revoke.json() == {"detail": "Revoked."}
     assert logout.json() == {"detail": "Logged out."}
+    assert redirected_logout.status_code == 302
+    assert redirected_logout.json() == {"detail": "Logged out."}
     assert redirected_logout.headers["location"] == "https://issuer.example/logout"
     assert service.operations == [OAuthOperation.LINK, OAuthOperation.SCOPE_UPGRADE]
 
 
 async def test_lifecycle_response_names_each_identifier_it_carries() -> None:
     """Verify back-channel logout returns revoked_sessions as a count rather than an account identifier."""
+    sessions = InMemorySessionStore(clock=lambda: NOW)
+    await _seed_oidc_session(sessions, session_id_seed=b"back-sid", external_subject="subject", external_sid="sid-1")
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=LogoutSessions(),
+        sessions=sessions,
+        store=MemoryStore(),
         clock=lambda: NOW,
     )
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
@@ -1695,10 +1958,13 @@ async def test_lifecycle_response_names_each_identifier_it_carries() -> None:
 
 
 async def test_backchannel_logout_form_rejects_unknown_members() -> None:
+    sessions = InMemorySessionStore(clock=lambda: NOW)
+    await _seed_oidc_session(sessions, session_id_seed=b"back-sid", external_subject="subject", external_sid="sid-1")
     oidc_logout = OIDCLogoutLifecycleService(
         provider_issuers={"example": "https://issuer.example"},
         consumer=LogoutConsumer(),
-        sessions=LogoutSessions(),
+        sessions=sessions,
+        store=MemoryStore(),
         clock=lambda: NOW,
     )
     config = OAuthConfig(oauth_service=RouteService(), oidc_service=oidc_logout)
@@ -1716,6 +1982,162 @@ async def test_backchannel_logout_form_rejects_unknown_members() -> None:
 
     assert accepted.status_code == 200, accepted.text
     assert rejected.status_code == 400, rejected.text
+
+
+async def test_oauth_config_declarative_bind_runtime_and_full_lifecycle() -> None:
+    live_now = datetime.now(timezone.utc)
+    provider = FakeOAuthProvider(
+        name="example",
+        tokens=ProviderTokenSet(
+            access_token=SecretStr("access"),
+            token_type="Bearer",  # noqa: S106
+            scopes=frozenset({"profile"}),
+            expires_at=live_now + timedelta(hours=1),
+        ),
+        identity=ProviderIdentity(
+            provider="example",
+            issuer="https://issuer.example",
+            subject="subject-declarative",
+            display_name="User",
+            email="user@example.com",
+            email_verified=True,
+            raw_claims={"sub": "subject-declarative", "sid": "sid-decl"},
+        ),
+    )
+    accounts = InMemoryAccountStore()
+    credentials = InMemoryCredentialStore()
+    sessions = InMemorySessionStore(accounts=accounts)
+    store = MemoryStore()
+    secret = SecretKeyRing(active_version="v1", active_secret=b"k" * 32)
+    step_up = StepUpService(store)
+    await _seed_account_with_password(accounts, credentials, account_id="account-1", security_epoch=2)
+    local_config = LocalAuthConfig(
+        mode=LocalAuthMode.SESSION,
+        accounts=accounts,
+        credentials=credentials,
+        sessions=sessions,
+        store=store,
+        secret=secret,
+        binding=SessionBindingConfig(pepper=secret.pepper("session-binding")),
+    )
+
+    with pytest.raises(ImproperlyConfiguredException, match="exactly one"):
+        OAuthConfig()
+    with pytest.raises(ImproperlyConfiguredException, match="exactly one"):
+        OAuthConfig(
+            oauth_service=RouteService(),
+            providers=(
+                OAuthProviderRegistration(
+                    provider=provider,
+                    redirect_uri="https://app.example/auth/oauth/example/callback",
+                    default_scopes=frozenset({"profile"}),
+                    expected_issuer="https://issuer.example",
+                ),
+            ),
+        )
+
+    declarative = OAuthConfig(
+        providers=(
+            OAuthProviderRegistration(
+                provider=provider,
+                redirect_uri="https://app.example/auth/oauth/example/callback",
+                default_scopes=frozenset({"profile"}),
+                expected_issuer="https://issuer.example",
+            ),
+        ),
+        allowed_return_to=("/", "/dashboard"),
+        provision_unknown=True,
+        transport="session",
+    )
+    with pytest.raises(ImproperlyConfiguredException, match="bind_runtime"):
+        declarative.build_route_handlers()
+
+    bound = declarative.bind_runtime(
+        secret=secret,
+        store=store,
+        accounts=accounts,
+        credentials=credentials,
+        sessions=sessions,
+        local_auth=local_config.local_auth_service,
+        step_up=step_up,
+    )
+    with pytest.raises(ImproperlyConfiguredException, match="already bound"):
+        bound.bind_runtime(
+            secret=secret,
+            store=store,
+            accounts=accounts,
+            credentials=credentials,
+            sessions=sessions,
+            local_auth=local_config.local_auth_service,
+        )
+
+    session_mw = CookieBackendConfig(secret=b"s" * 32).middleware
+    app = Litestar(
+        route_handlers=[build_oauth_routes(bound)],
+        middleware=[session_mw],
+        dependencies={"principal": build_provider(Principal.anonymous, key="principal", sync_to_thread=False)},
+        openapi_config=None,
+    )
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        login = await client.get(
+            "/auth/oauth/example/login", params={"return_to": "/dashboard"}, follow_redirects=False
+        )
+        assert login.status_code == 302
+        state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+        callback = await client.get(
+            "/auth/oauth/example/callback", params={"code": "code", "state": state}, follow_redirects=False
+        )
+        assert callback.status_code == 303
+        assert callback.headers["location"] == "/dashboard"
+        revoked = await sessions.revoke_by_external_sid(
+            provider="example",
+            issuer="https://issuer.example",
+            subject="subject-declarative",
+            external_sid="sid-decl",
+            event=_test_event("evt-revoke-declarative"),
+        )
+        assert revoked == 1
+
+
+async def test_public_oauth_controller_subclass_mounts_and_logout_returns_response() -> None:
+    service = RouteService()
+
+    class CustomOAuthController(OAuthController):
+        path = "/custom-oauth/{provider:str}"
+
+    def provide_service() -> RouteService:
+        return service
+
+    def provide_principal() -> Principal[object]:
+        return Principal(id="account-1")
+
+    app = Litestar(
+        route_handlers=[CustomOAuthController],
+        dependencies={
+            "oauth_service": build_provider(provide_service, key="oauth_service", sync_to_thread=False),
+            "principal": build_provider(provide_principal, key="principal", sync_to_thread=False),
+        },
+        openapi_config=None,
+    )
+
+    async with AsyncTestClient(app=app, base_url="https://app.example") as client:
+        ok = await client.post("/custom-oauth/example/logout")
+        service.logout_redirect = True
+        redirect = await client.post("/custom-oauth/example/logout", follow_redirects=False)
+
+    assert ok.status_code == 200
+    assert ok.json() == {"detail": "Logged out."}
+    assert redirect.status_code == 302
+    assert redirect.json() == {"detail": "Logged out."}
+    assert redirect.headers["location"] == "https://issuer.example/logout"
+    assert OAuthController.logout.fn.__annotations__["return"] == Response[OAuthOperationSummary]
+
+
+async def test_oauth_config_normalizes_route_prefix_and_rejects_root() -> None:
+    config = OAuthConfig(oauth_service=RouteService(), route_prefix="/api/auth/")
+    assert config.route_prefix == "/api/auth"
+    with pytest.raises(ImproperlyConfiguredException, match="OAuth"):
+        OAuthConfig(oauth_service=RouteService(), route_prefix="/")
 
 
 async def test_route_service_rejects_anonymous_principal() -> None:
@@ -2049,7 +2471,7 @@ async def test_callback_without_redirects_consumes_a_refused_transaction_and_ans
 
 async def test_token_login_callback_keeps_the_token_pair_in_the_body() -> None:
     tokens = TokenPair(
-        access_token="e30.e30.YQ",  # noqa: S106 - compact JWT fixture
+        access_token="e30.e30.YQ",  # noqa: S106
         refresh_token="rt_aWlpaWlpaWlpaWlpaWlpaQ.c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M",  # noqa: S106
         expires_in=600,
     )
@@ -2084,9 +2506,13 @@ async def test_confirmation_callbacks_redirect_except_reauthentication_credentia
         tokens=base.tokens,
         identity=replace(base.identity, acr="gold", amr=("pwd", "mfa"), authenticated_at=NOW),
     )
+    accounts = InMemoryAccountStore(clock=lambda: NOW, identifiers=lambda ns: f"{ns}-1")
+    credentials = InMemoryCredentialStore()
+    await _seed_account_with_password(accounts, credentials)
     service = lifecycle_service(
         provider=provider,
-        store=MemoryOAuthAccountStore(login_method_counts={"account-1": 1}),
+        accounts=accounts,
+        credentials=credentials,
         step_up=StepUpAuthorizer(),
         return_to=frozenset({"/", RETURN_TO}),
         reauthentication={
@@ -2132,25 +2558,24 @@ def test_openapi_never_contains_provider_secrets_or_protocol_credentials(
     assert forbidden not in oauth_openapi_document
 
 
-class _EpochStore:
-    def __init__(self, epochs: dict[str, int | None]) -> None:
-        self._epochs = epochs
-
-    async def current_epoch(self, account_id: str) -> int | None:
-        return self._epochs.get(account_id)
-
-
-def _step_up_oauth_bridge_app(
+async def _step_up_oauth_bridge_app(
     *,
     provider: FakeOAuthProvider,
     step_up_service: StepUpService,
     extra_handlers: Sequence[Any] = (),
     middleware: Sequence[Any] = (),
 ) -> Litestar:
-    store = MemoryOAuthAccountStore(login_method_counts={"account-1": 1}, protector=Protector())
-    epochs = _EpochStore({"account-1": 2})
-    authorizer = StepUpOAuthAuthorizer.from_step_up_service(step_up_service, epochs=epochs)
-    oauth_service = lifecycle_service(provider=provider, store=store, step_up=cast("Any", authorizer))
+    accounts = InMemoryAccountStore(clock=lambda: NOW, identifiers=lambda ns: f"{ns}-1")
+    credentials = InMemoryCredentialStore()
+    await _seed_account_with_password(accounts, credentials, security_epoch=2)
+    authorizer = StepUpOAuthAuthorizer.from_step_up_service(step_up_service, epochs=accounts)
+    oauth_service = lifecycle_service(
+        provider=provider,
+        accounts=accounts,
+        credentials=credentials,
+        protector=Protector(),
+        step_up=cast("Any", authorizer),
+    )
 
     async def verify_password(account_id: str, credential: str) -> PasswordReauthenticationProof | InvalidCredentials:
         if account_id == "account-1" and credential == "pw":
@@ -2161,7 +2586,7 @@ def _step_up_oauth_bridge_app(
 
     local_auth = SimpleNamespace(password_reauthentication=SimpleNamespace(verify=verify_password))
     mfa_router = build_mfa_routes(
-        step_up=step_up_service, epochs=epochs, mfa=cast("Any", object()), local_auth=cast("Any", local_auth)
+        step_up=step_up_service, epochs=accounts, mfa=cast("Any", object()), local_auth=cast("Any", local_auth)
     )
     oauth_router = build_oauth_routes(OAuthConfig(oauth_service=oauth_service, callback_redirect=False))
 
@@ -2180,8 +2605,8 @@ def _step_up_oauth_bridge_app(
 async def test_step_up_controller_grants_work_end_to_end_with_from_step_up_service(transport_mode: str) -> None:
     """Verify /auth/step-up/oauth-* grants work end to end with StepUpOAuthAuthorizer.from_step_up_service."""
     provider = oauth_fake_provider()
-    step_up_service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW)
-    app = _step_up_oauth_bridge_app(provider=provider, step_up_service=step_up_service)
+    step_up_service = StepUpService(MemoryStore(), clock=lambda: NOW)
+    app = await _step_up_oauth_bridge_app(provider=provider, step_up_service=step_up_service)
     transport_headers = {"authorization": "Bearer access-token"} if transport_mode == "bearer" else {}
 
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
@@ -2257,12 +2682,12 @@ async def test_step_up_controller_grants_work_end_to_end_with_from_step_up_servi
 
 async def test_from_step_up_service_rejects_wrong_purpose_missing_transport_and_invalid_epochs() -> None:
     """Verify from_step_up_service fails closed on wrong purpose, absent transport headers, and invalid epochs."""
-    step_up_service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW)
-    with pytest.raises(ImproperlyConfiguredException, match="SecurityEpochStore"):
+    step_up_service = StepUpService(MemoryStore(), clock=lambda: NOW)
+    with pytest.raises(ImproperlyConfiguredException, match="AccountStore"):
         StepUpOAuthAuthorizer.from_step_up_service(step_up_service, epochs=cast("Any", object()))
 
     provider = oauth_fake_provider()
-    app = _step_up_oauth_bridge_app(provider=provider, step_up_service=step_up_service)
+    app = await _step_up_oauth_bridge_app(provider=provider, step_up_service=step_up_service)
     headers = {"authorization": "Bearer access-token"}
 
     async with AsyncTestClient(app=app, base_url="https://app.example") as client:
@@ -2288,7 +2713,7 @@ async def test_from_step_up_service_rejects_wrong_purpose_missing_transport_and_
 async def test_step_up_controller_and_oauth_authorizer_survive_cookie_backend_reencryption() -> None:
     """Verify OAuth step-up grants match across CookieBackendConfig AES-GCM nonce rotations."""
     provider = oauth_fake_provider()
-    step_up_service = StepUpService(InMemoryStepUpStore(), clock=lambda: NOW)
+    step_up_service = StepUpService(MemoryStore(), clock=lambda: NOW)
 
     @post("/seed-session")
     async def seed_session(request: Request[Any, Any, Any], data: JSONBody[dict[str, str]]) -> dict[str, str]:
@@ -2296,7 +2721,7 @@ async def test_step_up_controller_and_oauth_authorizer_survive_cookie_backend_re
         request.session.update(data)
         return {"ok": "true"}
 
-    app = _step_up_oauth_bridge_app(
+    app = await _step_up_oauth_bridge_app(
         provider=provider,
         step_up_service=step_up_service,
         extra_handlers=(seed_session,),
@@ -2305,8 +2730,8 @@ async def test_step_up_controller_and_oauth_authorizer_survive_cookie_backend_re
 
     async with (
         app.lifespan(),
-        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="https://app.example") as first_client,
-        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="https://app.example") as second_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://app.example") as first_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://app.example") as second_client,
     ):
         assert (
             await first_client.post("/seed-session", json={"user_id": "account-1", "sid": "one"})
@@ -2465,7 +2890,7 @@ def _build_apple_provider(
         clock=lambda: NOW,
     )
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         form = parse_qs(request.content.decode())
         audience = form["client_id"][0]
         claims: dict[str, object] = {
@@ -2481,7 +2906,7 @@ def _build_apple_provider(
         if nonces:
             claims["nonce"] = nonces[-1]
         id_token = _sign_integration_apple_jwt(rs256_private, claims, omit_typ=True)
-        return httpx2.Response(
+        return httpx.Response(
             200,
             headers={"content-type": "application/json"},
             content=json.dumps({
@@ -2499,7 +2924,7 @@ def _build_apple_provider(
         client_secret=signer,
         jwks=jwks,
         native_client_ids=frozenset({"com.example.ios"}),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_apple_public_resolver,
     )
     return provider, jwks
@@ -2548,7 +2973,7 @@ class _DummyResolver:
         return Principal(id=str(claims))
 
 
-def _default_session_security_config(*, oauth: OAuthConfig, wire_rename: Any = None) -> SecurityConfig[Any]:
+def _default_session_security_config(*, oauth: OAuthConfig, wire: WirePolicy | None = None) -> SecurityConfig[Any]:
     return SecurityConfig(
         oauth=oauth,
         slots=(_DummySessionSlot(),),  # type: ignore[arg-type]
@@ -2559,7 +2984,7 @@ def _default_session_security_config(*, oauth: OAuthConfig, wire_rename: Any = N
                 session_capable=True,
             ),
         ),
-        wire_rename=wire_rename,
+        wire=wire or WirePolicy(),
     )
 
 
@@ -2570,14 +2995,15 @@ async def test_apple_form_post_callback_coexists_with_csrf_and_extracts_first_lo
     apple, _ = _build_apple_provider(jwt_key_material, nonces=nonces)
     local = _RecordingLocalTransport()
     transactions = OAuthTransactionService(
-        store=MemoryOAuthTransactionStore(protector=Protector()),
+        store=resolve_security_store(MemoryStore(), clock=lambda: NOW),
         pepper=b"p" * 32,
+        protector=Protector(),
         redirects=OAuthRedirectPolicy(
             callback_uris={"apple": frozenset({"https://app.example/auth/oauth/apple/callback"})},
             return_to=frozenset({"/", "/dashboard"}),
         ),
     )
-    accounts = OAuthAccountService(store=MemoryOAuthAccountStore(protector=Protector()), provision_unknown=True)
+    accounts = _account_service(protector=Protector())
     registration = OAuthProviderRegistration.apple(
         provider=apple, redirect_uri="https://app.example/auth/oauth/apple/callback"
     )
@@ -2684,8 +3110,9 @@ async def test_mixed_query_and_form_post_providers_enforce_per_provider_callback
     apple, _ = _build_apple_provider(jwt_key_material, nonces=nonces)
     example = oauth_fake_provider()
     transactions = OAuthTransactionService(
-        store=MemoryOAuthTransactionStore(protector=Protector()),
+        store=resolve_security_store(MemoryStore(), clock=lambda: NOW),
         pepper=b"p" * 32,
+        protector=Protector(),
         redirects=OAuthRedirectPolicy(
             callback_uris={
                 "apple": frozenset({"https://app.example/auth/oauth/apple/callback"}),
@@ -2694,7 +3121,7 @@ async def test_mixed_query_and_form_post_providers_enforce_per_provider_callback
             return_to=frozenset({"/", "/dashboard"}),
         ),
     )
-    accounts = OAuthAccountService(store=MemoryOAuthAccountStore(protector=Protector()), provision_unknown=True)
+    accounts = _account_service(protector=Protector())
     apple_registration = OAuthProviderRegistration.apple(
         provider=apple, redirect_uri="https://app.example/auth/oauth/apple/callback"
     )
@@ -2735,7 +3162,7 @@ async def test_mixed_query_and_form_post_providers_enforce_per_provider_callback
         plugins=[
             SecurityPlugin(
                 _default_session_security_config(
-                    oauth=OAuthConfig(oauth_service=service, callback_redirect=False), wire_rename="camel"
+                    oauth=OAuthConfig(oauth_service=service, callback_redirect=False), wire=WirePolicy(rename="camel")
                 )
             )
         ],

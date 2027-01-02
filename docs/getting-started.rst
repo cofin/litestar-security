@@ -48,14 +48,17 @@ Install an extra only for the optional capability your application uses:
      - Click dependency for the ``litestar security`` CLI command group. The
        core package imports and builds an application without ``click`` or
        ``rich``.
+   * - ``litestar-security[httpx]``
+     - Default outbound HTTP backend for JWKS, OIDC discovery, OAuth, and
+       opaque token calls. Already present under Litestar 2; install this
+       extra explicitly under Litestar 3.
+   * - ``litestar-security[httpx2]``
+     - Optional alternate outbound HTTP backend (``httpx2``).
    * - ``litestar-security[mfa]``
      - TOTP, recovery codes, and step-up authentication, including the
        reference ``AESGCMSecretProtector`` implementation.
    * - ``litestar-security[passkeys]``
      - WebAuthn passkeys (``PyWebAuthnVerifier``).
-   * - ``litestar-security[oauth]``
-     - The OAuth and OIDC provider tree. This is a capability marker and does
-       not add another distribution dependency.
 
 Extras are additive, so install the ones a deployment actually uses:
 
@@ -141,7 +144,7 @@ Local accounts support three explicit transports:
 
 For a session application, install Litestar's session middleware on the app.
 ``SecurityPlugin`` detects it; do not extract the backend from the middleware
-configuration:
+configuration. Configure shared secrets and stores once on ``SecurityConfig``:
 
 .. code-block:: python
 
@@ -149,23 +152,44 @@ configuration:
    from litestar.config.csrf import CSRFConfig
    from litestar.middleware.session.client_side import CookieBackendConfig
 
+   from litestar_security import SecretKeyRing, SecurityConfig, SecurityPlugin
+   from litestar_security.accounts import LocalAuth
+
    session_config = CookieBackendConfig(secret=session_secret)
+   security_config = SecurityConfig(
+       secret=SecretKeyRing.from_secret(master_secret),
+       store="litestar_security",
+       accounts=account_store,
+       credentials=credential_store,
+       sessions=session_store,
+       local_auth=LocalAuth.session(),
+   )
 
    app = Litestar(
        csrf_config=CSRFConfig(secret=csrf_secret),
        middleware=[session_config.middleware],
-       plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
+       stores={"litestar_security": security_store},
+       plugins=[SecurityPlugin(security_config)],
    )
 
-The application supplies ``session_secret``, ``csrf_secret``, ``local_auth``,
-and its account store from its settings and persistence layers. Exactly one
-native ``CSRFConfig`` or ``SecurityConfig.external_csrf`` integration is
-required for session authentication.
+The application supplies ``session_secret``, ``csrf_secret``, ``master_secret``,
+``security_store``, and the durable store implementations from its settings and
+persistence layers. Exactly one native ``CSRFConfig`` or
+``SecurityConfig.external_csrf`` integration is required for session
+authentication.
 
-Pass the account store to ``LocalAuth.session(accounts=...)``. Native session
-storage stays in Litestar's session middleware because Litestar owns the
-session cookie and serialization lifecycle. Client-side sessions need no
-store. For server-side sessions, configure
+``SecurityPlugin`` binds ``secret``, ``store``, ``accounts``, ``credentials``,
+``sessions``, ``refresh_tokens``, and ``invitations`` from ``SecurityConfig``
+into ``local_auth`` (and into ``mfa``, ``passkeys``, and ``oauth`` when
+configured). When ``SecurityConfig.store`` is omitted, the plugin looks up
+``DEFAULT_STORE_NAME`` (``"litestar_security"``) in ``app.stores``. Plain
+Litestar ``Store`` backends serialize compound operations within one process;
+multi-worker deployments can subclass ``BaseSecurityStore`` for native atomic
+operations.
+
+Native session storage stays in Litestar's session middleware because Litestar
+owns the session cookie and serialization lifecycle. Client-side sessions need
+no session middleware store. For server-side sessions, configure
 ``ServerSideSessionConfig(store="sessions")`` and register the matching
 ``Litestar(stores={"sessions": ...})`` value.
 

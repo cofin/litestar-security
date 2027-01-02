@@ -3,20 +3,22 @@
 import gzip
 import json
 from collections.abc import Callable, Mapping
+from typing import Any
 
-import httpx2
+import httpx
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security.providers import HTTPOutcome
+from litestar_security.providers import _http as providers_http
 from litestar_security.providers import _internal as providers_internal
 from litestar_security.providers.oidc import DiscoveryPolicy, OIDCDiscoveryClient, OIDCDiscoveryError, OIDCMetadata
+from litestar_security.providers.oidc import _urls as oidc_urls
 from tests.fixtures.collaborators import ChunkedByteStream as _ChunkedOIDCStream
 from tests.fixtures.collaborators import RecordingDNSResolver as _FakeOIDCResolver
 from tests.fixtures.collaborators import RecordingMockTransport as _RecordingMockTransport
 
 _OIDC_ISSUER = "https://issuer.example/tenant"
-
-_OIDC_DISCOVERY_URL = f"{_OIDC_ISSUER}/.well-known/openid-configuration"
 
 _OIDC_PUBLIC_IP = "93.184.216.34"
 
@@ -41,18 +43,18 @@ def _oidc_response(
     status_code: int = 200,
     content: bytes | None = None,
     content_type: str | None = "application/json",
-) -> httpx2.Response:
+) -> httpx.Response:
     headers = {} if content_type is None else {"content-type": content_type}
     body = (
         json.dumps(dict(document if document is not None else _oidc_document()), separators=(",", ":")).encode()
         if content is None
         else content
     )
-    return httpx2.Response(status_code, content=body, headers=headers)
+    return httpx.Response(status_code, content=body, headers=headers)
 
 
 def _oidc_client(
-    handler: Callable[[httpx2.Request], httpx2.Response],
+    handler: Callable[[httpx.Request], httpx.Response],
     *,
     policy: DiscoveryPolicy | None = None,
     algorithms: frozenset[str] = frozenset({"EdDSA", "ES256"}),
@@ -79,9 +81,14 @@ async def _discover_and_close(client: OIDCDiscoveryClient, issuer: str = _OIDC_I
 
 
 async def test_oidc_discovery_derives_one_exact_url_and_returns_pinned_metadata() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    pinned_url = f"https://{_OIDC_PUBLIC_IP}/tenant/.well-known/openid-configuration"
+
+    def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        assert str(request.url) == _OIDC_DISCOVERY_URL
+        assert str(request.url) == pinned_url
+        assert request.headers["host"] == "issuer.example"
+        assert request.headers["accept-encoding"] == "identity"
+        assert request.extensions["sni_hostname"] == "issuer.example"
         return _oidc_response(content_type="application/json; charset=utf-8")
 
     client, transport, resolver = _oidc_client(handler)
@@ -98,15 +105,20 @@ async def test_oidc_discovery_derives_one_exact_url_and_returns_pinned_metadata(
         algorithms=frozenset({"EdDSA"}),
     )
     assert transport.was_closed is True
-    assert transport.requests[0].url == httpx2.URL(_OIDC_DISCOVERY_URL)
-    assert ("issuer.example", 443) in resolver.calls
+    assert transport.requests[0].url == httpx.URL(pinned_url)
+    assert transport.requests[0].headers["host"] == "issuer.example"
+    assert transport.requests[0].extensions["sni_hostname"] == "issuer.example"
+    assert resolver.calls == [("issuer.example", 443)]
 
 
 async def test_oidc_discovery_url_override_replaces_the_derived_path() -> None:
     override = "https://issuer.example/.well-known/openid-configuration"
+    pinned_override = f"https://{_OIDC_PUBLIC_IP}/.well-known/openid-configuration"
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        assert str(request.url) == override
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == pinned_override
+        assert request.headers["host"] == "issuer.example"
+        assert request.extensions["sni_hostname"] == "issuer.example"
         return _oidc_response()
 
     client, transport, _resolver = _oidc_client(handler)
@@ -117,7 +129,9 @@ async def test_oidc_discovery_url_override_replaces_the_derived_path() -> None:
         await client.aclose()
 
     assert metadata.issuer == _OIDC_ISSUER
-    assert transport.requests[0].url == httpx2.URL(override)
+    assert transport.requests[0].url == httpx.URL(pinned_override)
+    assert transport.requests[0].headers["host"] == "issuer.example"
+    assert transport.requests[0].extensions["sni_hostname"] == "issuer.example"
 
 
 @pytest.mark.parametrize(
@@ -145,7 +159,7 @@ async def test_oidc_discovery_url_override_must_share_the_issuer_origin(override
 async def test_oidc_discovery_url_override_still_pins_the_issuer_claim() -> None:
     override = "https://issuer.example/.well-known/openid-configuration"
 
-    def handler(_request: httpx2.Request) -> httpx2.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         return _oidc_response(_oidc_document(issuer="https://issuer.example/other"))
 
     client, _transport, _resolver = _oidc_client(handler)
@@ -250,7 +264,7 @@ def test_oidc_discovery_client_rejects_invalid_pinned_algorithms(algorithms: fro
     ids=["trailing-slash", "different-path", "different-host"],
 )
 async def test_oidc_discovery_rejects_non_exact_issuer_without_dns_or_network(issuer: str) -> None:
-    def fail_request(_request: httpx2.Request) -> httpx2.Response:
+    def fail_request(_request: httpx.Request) -> httpx.Response:
         msg = "Discovery transport must not run"
         raise AssertionError(msg)
 
@@ -265,12 +279,15 @@ async def test_oidc_discovery_rejects_non_exact_issuer_without_dns_or_network(is
 
 @pytest.mark.parametrize("issuer", ["https://ISSUER.example/tenant", "https://issuer.example:443/tenant"])
 async def test_oidc_discovery_canonicalizes_equivalent_allowed_issuer_forms(issuer: str) -> None:
+    pinned_url = f"https://{_OIDC_PUBLIC_IP}/tenant/.well-known/openid-configuration"
     client, transport, _resolver = _oidc_client(lambda _request: _oidc_response())
 
     metadata = await _discover_and_close(client, issuer)
 
     assert metadata.issuer == _OIDC_ISSUER
-    assert transport.requests[0].url == httpx2.URL(_OIDC_DISCOVERY_URL)
+    assert transport.requests[0].url == httpx.URL(pinned_url)
+    assert transport.requests[0].headers["host"] == "issuer.example"
+    assert transport.requests[0].extensions["sni_hostname"] == "issuer.example"
 
 
 @pytest.mark.parametrize(
@@ -285,7 +302,7 @@ async def test_oidc_discovery_canonicalizes_equivalent_allowed_issuer_forms(issu
         (("192.168.0.1",), False),
         (("169.254.1.1",), False),
         (("224.0.0.1",), False),
-        (("0.0.0.0",), False),  # noqa: S104 - SSRF rejection fixture
+        (("0.0.0.0",), False),  # noqa: S104
         (("240.0.0.1",), False),
         (("::1",), False),
         (("fc00::1",), False),
@@ -325,6 +342,10 @@ async def test_oidc_discovery_classifies_every_dns_answer(addresses: tuple[str, 
         metadata = await _discover_and_close(client)
         assert metadata.issuer == _OIDC_ISSUER
         assert len(transport.requests) == 1
+        expected_authority = f"[{addresses[0]}]" if ":" in addresses[0] else addresses[0]
+        assert str(transport.requests[0].url) == f"https://{expected_authority}/tenant/.well-known/openid-configuration"
+        assert transport.requests[0].headers["host"] == "issuer.example"
+        assert transport.requests[0].extensions["sni_hostname"] == "issuer.example"
     else:
         with pytest.raises(OIDCDiscoveryError):
             await _discover_and_close(client)
@@ -369,8 +390,10 @@ async def test_oidc_discovery_classifies_literal_public_ip_without_resolving() -
         message = "Literal addresses must not reach DNS"
         raise AssertionError(message)
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == f"{issuer}/.well-known/openid-configuration"
+        assert request.headers["host"] == "93.184.216.34"
+        assert request.extensions["sni_hostname"] == "93.184.216.34"
         return _oidc_response(
             _oidc_document(
                 issuer=issuer,
@@ -411,7 +434,7 @@ async def test_oidc_discovery_default_resolver_deduplicates_getaddrinfo_answers(
         address = (_OIDC_PUBLIC_IP, port)
         return [(object(), object(), object(), "", address), (object(), object(), object(), "", address)]
 
-    monkeypatch.setattr(providers_internal, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(providers_internal.asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
     transport = _RecordingMockTransport(lambda _request: _oidc_response())
     client = OIDCDiscoveryClient(
         policy=DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER})),
@@ -434,8 +457,9 @@ async def test_oidc_discovery_allows_explicit_controlled_private_keycloak_hosts(
         allowed_ports=frozenset({8080}),
     )
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == f"{issuer}/.well-known/openid-configuration"
+        assert request.extensions.get("sni_hostname") is None
         return _oidc_response(
             _oidc_document(
                 issuer=issuer,
@@ -503,7 +527,7 @@ async def test_oidc_discovery_revalidates_untrusted_jwks_targets(
 
 async def test_oidc_discovery_refuses_redirects_without_following_location() -> None:
     client, transport, resolver = _oidc_client(
-        lambda _request: httpx2.Response(302, headers={"location": "https://private.example/metadata"}),
+        lambda _request: httpx.Response(302, headers={"location": "https://private.example/metadata"}),
         answers={"issuer.example": (_OIDC_PUBLIC_IP,)},
     )
 
@@ -528,7 +552,7 @@ async def test_oidc_discovery_ignores_proxy_environment_with_injected_transport(
 
 
 async def test_oidc_discovery_requests_identity_response_encoding() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["accept-encoding"] == "identity"
         return _oidc_response()
 
@@ -542,12 +566,12 @@ async def test_oidc_discovery_requests_identity_response_encoding() -> None:
 async def test_oidc_discovery_rejects_compressed_response_before_decoding() -> None:
     encoded = json.dumps(_oidc_document(), separators=(",", ":")).encode()
     stream = _ChunkedOIDCStream(gzip.compress(encoded))
-    response = httpx2.Response(
+    response = httpx.Response(
         200, headers={"content-type": "application/json", "content-encoding": "gzip"}, stream=stream
     )
     client, _transport, _resolver = _oidc_client(lambda _request: response)
 
-    with pytest.raises(OIDCDiscoveryError):
+    with pytest.raises(OIDCDiscoveryError, match="encoding is not allowed"):
         await _discover_and_close(client)
 
     assert stream.was_iterated is False
@@ -561,9 +585,9 @@ async def test_oidc_discovery_checks_streaming_capacity_before_extending(monkeyp
                 raise AssertionError(message)
             super().extend(chunk)
 
-    monkeypatch.setattr(providers_internal, "bytearray", _CapacityCheckedBytearray, raising=False)
+    monkeypatch.setattr(providers_http, "bytearray", _CapacityCheckedBytearray, raising=False)
     policy = DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER}), maximum_document_bytes=64)
-    response = httpx2.Response(
+    response = httpx.Response(
         200, headers={"content-type": "application/json"}, stream=_ChunkedOIDCStream(b"x" * 40, b"x" * 40)
     )
     client, _transport, _resolver = _oidc_client(lambda _request: response, policy=policy)
@@ -574,7 +598,7 @@ async def test_oidc_discovery_checks_streaming_capacity_before_extending(monkeyp
 
 async def test_oidc_discovery_enforces_streaming_body_limit_without_content_length() -> None:
     policy = DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER}), maximum_document_bytes=64)
-    response = httpx2.Response(
+    response = httpx.Response(
         200, headers={"content-type": "application/json"}, stream=_ChunkedOIDCStream(b"x" * 40, b"x" * 40)
     )
     assert "content-length" not in response.headers
@@ -598,8 +622,8 @@ async def test_oidc_discovery_rejects_excessive_json_depth() -> None:
 @pytest.mark.parametrize(
     ("response", "case"),
     [
-        (httpx2.Response(404, json={"error": "missing"}), "status-4xx"),
-        (httpx2.Response(503, json={"error": "unavailable"}), "status-5xx"),
+        (httpx.Response(404, json={"error": "missing"}), "status-4xx"),
+        (httpx.Response(503, json={"error": "unavailable"}), "status-5xx"),
         (_oidc_response(content_type=None), "missing-content-type"),
         (_oidc_response(content_type="text/plain"), "wrong-content-type"),
         (_oidc_response(content=b"{"), "invalid-json"),
@@ -610,7 +634,7 @@ async def test_oidc_discovery_rejects_excessive_json_depth() -> None:
     ],
     ids=lambda value: value if isinstance(value, str) else "",
 )
-async def test_oidc_discovery_rejects_untrusted_http_or_document_shapes(response: httpx2.Response, case: str) -> None:
+async def test_oidc_discovery_rejects_untrusted_http_or_document_shapes(response: httpx.Response, case: str) -> None:
     del case
     client, _transport, _resolver = _oidc_client(lambda _request: response)
 
@@ -629,7 +653,7 @@ async def test_oidc_discovery_rejects_untrusted_http_or_document_shapes(response
         _oidc_document(authorization_endpoint=7),
         _oidc_document(token_endpoint=[]),
         _oidc_document(end_session_endpoint={}),
-        _oidc_document(id_token_signing_alg_values_supported="EdDSA"),  # noqa: S106 - algorithm type fixture
+        _oidc_document(id_token_signing_alg_values_supported="EdDSA"),  # noqa: S106
         _oidc_document(id_token_signing_alg_values_supported=["EdDSA", 7]),
         _oidc_document(id_token_signing_alg_values_supported=[]),
         _oidc_document(id_token_signing_alg_values_supported=["RS256"]),
@@ -732,9 +756,9 @@ async def test_oidc_discovery_requires_explicit_cross_origin_oauth_endpoint_trus
 
 
 async def test_oidc_discovery_sanitizes_transport_failures() -> None:
-    def fail(request: httpx2.Request) -> httpx2.Response:
+    def fail(request: httpx.Request) -> httpx.Response:
         message = "internal-host.example must not escape"
-        raise httpx2.ConnectError(message, request=request)
+        raise httpx.ConnectError(message, request=request)
 
     client, _transport, _resolver = _oidc_client(fail)
 
@@ -787,3 +811,204 @@ async def test_oidc_discovery_rejects_untrusted_introspection_and_userinfo_origi
 
     with pytest.raises(OIDCDiscoveryError, match=f"{field} origin is not allowed"):
         await _discover_and_close(client)
+
+
+def test_oidc_urls_normalizes_idna_homograph_and_ipv6_without_httpx2() -> None:
+    assert not hasattr(oidc_urls, "httpx2")
+    idna_url = oidc_urls.normalize_url(
+        "https://BÜCHER.example:443/", require_https=True, allowed_ports=frozenset({443}), allow_origin_only=False
+    )
+    assert idna_url == oidc_urls.NormalizedURL(
+        value="https://xn--bcher-kva.example",
+        origin="https://xn--bcher-kva.example",
+        host="xn--bcher-kva.example",
+        port=443,
+    )
+    homograph = oidc_urls.normalize_url(
+        "https://issuer.examp\u043be/tenant",
+        require_https=True,
+        allowed_ports=frozenset({443}),
+        allow_origin_only=False,
+    )
+    assert homograph.host != "issuer.example"
+    assert homograph.host == "issuer.examp\u043be".encode("idna").decode("ascii").lower()
+    ipv6 = oidc_urls.normalize_url(
+        "https://[2001:0db8::1]:8443/tenant",
+        require_https=True,
+        allowed_ports=frozenset({8443}),
+        allow_origin_only=False,
+    )
+    assert ipv6 == oidc_urls.NormalizedURL(
+        value="https://[2001:db8::1]:8443/tenant", origin="https://[2001:db8::1]:8443", host="2001:db8::1", port=8443
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "https://issuer.example:0/tenant",
+        "https://issuer.example/\t",
+        "https://issuer.example/\n",
+        "https://issuer.example/?",
+        "https://issuer.example/#",
+        "https://[::1/",
+        "https://999.1.1.1/",
+        "https://issuer.example\\tenant",
+        "https://issuer.example./tenant",
+        "https://issuer..example/tenant",
+        "https://issuer_bad.example/tenant",
+    ],
+    ids=[
+        "port-zero",
+        "tab-control-char",
+        "newline-control-char",
+        "empty-query",
+        "empty-fragment",
+        "malformed-ipv6",
+        "invalid-ipv4-quad",
+        "backslash",
+        "trailing-dot",
+        "empty-dot-label",
+        "non-ldh-ascii-host",
+    ],
+)
+def test_oidc_urls_rejects_malformed_or_ambiguous_urls(raw_url: str) -> None:
+    with pytest.raises(ValueError, match=r".+"):
+        oidc_urls.normalize_url(raw_url, require_https=True, allowed_ports=frozenset({443}), allow_origin_only=False)
+
+
+async def test_oidc_discovery_supports_httpx_custom_transport_httpx2_and_reopen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = json.dumps(_oidc_document(), separators=(",", ":")).encode()
+    resolver = _FakeOIDCResolver({"issuer.example": (_OIDC_PUBLIC_IP,)})
+    policy = DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER}))
+    client_kwargs: list[dict[str, object]] = []
+    real_async_client = httpx.AsyncClient
+
+    def record_async_client(**kwargs: object) -> httpx.AsyncClient:
+        client_kwargs.append(dict(kwargs))
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", record_async_client)
+
+    httpx_transport = httpx.MockTransport(
+        lambda request: (
+            httpx.Response(200, content=body, headers={"content-type": "application/json"})
+            if str(request.url) == f"https://{_OIDC_PUBLIC_IP}/tenant/.well-known/openid-configuration"
+            and request.headers["host"] == "issuer.example"
+            and request.extensions["sni_hostname"] == "issuer.example"
+            else httpx.Response(500)
+        )
+    )
+    httpx_client = OIDCDiscoveryClient(
+        policy=policy, algorithms=frozenset({"EdDSA"}), transport=httpx_transport, resolver=resolver
+    )
+    try:
+        assert (await httpx_client.discover(_OIDC_ISSUER)).issuer == _OIDC_ISSUER
+        assert client_kwargs[0]["verify"] is True
+        await httpx_client.aclose()
+        with pytest.raises(OIDCDiscoveryError, match="closed"):
+            await httpx_client.discover(_OIDC_ISSUER)
+        await httpx_client.aopen()
+        assert (await httpx_client.discover(_OIDC_ISSUER)).issuer == _OIDC_ISSUER
+        assert client_kwargs[1]["verify"] is True
+    finally:
+        await httpx_client.aclose()
+
+    class _CustomTransport:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str | None]] = []
+            self.closed = False
+
+        async def send(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            data: Mapping[str, str] | None = None,
+            json_body: object | None = None,
+            sni_hostname: str | None = None,
+            maximum_bytes: int,
+        ) -> HTTPOutcome:
+            del data, json_body, maximum_bytes
+            self.calls.append((method, url, sni_hostname))
+            assert headers["Host"] == "issuer.example"
+            assert headers["Accept-Encoding"] == "identity"
+            return HTTPOutcome(status_code=200, body=body, headers={"content-type": "application/json"})
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    custom_transport = _CustomTransport()
+    custom_client = OIDCDiscoveryClient(
+        policy=policy, algorithms=frozenset({"EdDSA"}), transport=custom_transport, resolver=resolver
+    )
+    try:
+        assert (await custom_client.discover(_OIDC_ISSUER)).issuer == _OIDC_ISSUER
+    finally:
+        await custom_client.aclose()
+    assert custom_transport.calls == [
+        ("GET", f"https://{_OIDC_PUBLIC_IP}/tenant/.well-known/openid-configuration", "issuer.example")
+    ]
+    assert custom_transport.closed is True
+
+    httpx2_mod: Any = pytest.importorskip("httpx2")
+    httpx2_transport = httpx2_mod.MockTransport(
+        lambda _request: httpx2_mod.Response(200, content=body, headers={"content-type": "application/json"})
+    )
+    httpx2_client = OIDCDiscoveryClient(
+        policy=policy,
+        algorithms=frozenset({"EdDSA"}),
+        transport=httpx2_transport,
+        resolver=resolver,
+        http_backend="httpx2",
+    )
+    try:
+        assert (await httpx2_client.discover(_OIDC_ISSUER)).issuer == _OIDC_ISSUER
+    finally:
+        await httpx2_client.aclose()
+
+
+async def test_oidc_discovery_accepts_empty_content_encoding_and_rejects_non_ascii_content_length() -> None:
+    empty_encoding_response = httpx.Response(
+        200,
+        content=json.dumps(_oidc_document(), separators=(",", ":")).encode(),
+        headers={"content-type": "application/json", "content-encoding": ""},
+    )
+    client, _transport, _resolver = _oidc_client(lambda _request: empty_encoding_response)
+    assert (await _discover_and_close(client)).issuer == _OIDC_ISSUER
+
+    non_ascii_length = HTTPOutcome(
+        status_code=200,
+        body=json.dumps(_oidc_document(), separators=(",", ":")).encode(),
+        headers={"content-type": "application/json", "content-length": "\u0661\u0660"},
+    )
+
+    class _StaticTransport:
+        async def send(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            data: Mapping[str, str] | None = None,
+            json_body: object | None = None,
+            sni_hostname: str | None = None,
+            maximum_bytes: int,
+        ) -> HTTPOutcome:
+            del method, url, headers, data, json_body, sni_hostname, maximum_bytes
+            return non_ascii_length
+
+        async def aclose(self) -> None:
+            return None
+
+    client_bad_len = OIDCDiscoveryClient(
+        policy=DiscoveryPolicy(allowed_issuers=frozenset({_OIDC_ISSUER})),
+        algorithms=frozenset({"EdDSA"}),
+        transport=_StaticTransport(),
+        resolver=_FakeOIDCResolver({"issuer.example": (_OIDC_PUBLIC_IP,)}),
+    )
+    with pytest.raises(OIDCDiscoveryError, match="exceeds the configured limit"):
+        await _discover_and_close(client_bad_len)

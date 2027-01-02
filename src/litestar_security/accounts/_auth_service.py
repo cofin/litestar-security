@@ -7,10 +7,11 @@ its default client-key extractor live here rather than beside the configuration
 that constructs them.
 """
 
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar, cast
 
 from litestar import Request
 from litestar.exceptions import ImproperlyConfiguredException
@@ -22,6 +23,7 @@ from litestar_security.accounts._operations import LOGIN_MFA
 from litestar_security.accounts._passwords import PasswordPolicyDecision
 from litestar_security.accounts._rate_limits import RateLimited, RateLimitGuard
 from litestar_security.accounts._records import (
+    SECOND_FACTOR_KINDS,
     LifecycleRejected,
     LocalAccountState,
     PasswordChangeOutcome,
@@ -33,22 +35,21 @@ from litestar_security.accounts._refresh import RefreshTokenService
 from litestar_security.accounts._refresh_tokens import TokenPair
 from litestar_security.accounts._registration import RegistrationService, VerificationTokenService
 from litestar_security.accounts._sessions import NativeSessionAuth, SessionAuthentication
-from litestar_security.accounts._stores import LocalAccountCapabilities, LoginMethodStore
+from litestar_security.accounts._stores import AccountStore, CredentialStore, is_async_callback
 from litestar_security.accounts.schemas import LocalAccount, LocalCredentials, LocalPasswordChange
 from litestar_security.authentication import InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
-
     from litestar.connection import ASGIConnection
 
-__all__ = ("LocalAuthService", "forwarded_client_key", "trusted_client_key")
+__all__ = ("LocalAuthService", "LoginHook", "RegisterHook", "forwarded_client_key", "trusted_client_key")
 
 UserT = TypeVar("UserT")
+LoginHook: TypeAlias = Callable[[LocalAccountState[UserT], AuthenticationEvidence], Awaitable[None]]
+RegisterHook: TypeAlias = Callable[[LocalAccountState[UserT]], Awaitable[None]]
 _LOGGER = getLogger(__name__)
 _MAXIMUM_TCP_PORT = 65_535
-_SECOND_FACTOR_KINDS = frozenset({"totp", "passkey"})
 
 
 def _parse_forwarded_address(raw: str) -> "IPv4Address | IPv6Address | None":
@@ -179,10 +180,11 @@ def forwarded_client_key(
 class LocalAuthService(Generic[UserT]):
     """Singleton service graph shared by generated and application controllers."""
 
-    accounts: LocalAccountCapabilities[UserT] = field(repr=False)
+    accounts: AccountStore[UserT] = field(repr=False)
+    credentials: CredentialStore = field(repr=False)
     password_login: PasswordLoginService[UserT] = field(repr=False)
-    password_reauthentication: PasswordReauthenticationService = field(repr=False)
-    password_change: PasswordChangeService = field(repr=False)
+    password_reauthentication: PasswordReauthenticationService[UserT] = field(repr=False)
+    password_change: PasswordChangeService[UserT] = field(repr=False)
     verification: VerificationTokenService[UserT] = field(repr=False)
     recovery: RecoveryTokenService[UserT] = field(repr=False)
     registration: RegistrationService[UserT] | None = field(default=None, repr=False)
@@ -191,10 +193,22 @@ class LocalAuthService(Generic[UserT]):
     rate_limits: RateLimitGuard | None = field(default=None, repr=False, compare=False)
     mfa_login: MFALoginService | None = field(default=None, repr=False, compare=False)
     mfa_require_at_login: bool | str = field(default=True, repr=False, compare=False)
-    mfa_login_methods: "LoginMethodStore | None" = field(default=None, repr=False, compare=False)
     client_key: "Callable[[ASGIConnection[Any, Any, Any, Any]], str | None]" = field(
         default=trusted_client_key, repr=False, compare=False
     )
+    on_login: LoginHook[UserT] | None = field(default=None, repr=False, compare=False)
+    on_register: RegisterHook[UserT] | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Validate optional async lifecycle hooks."""
+        on_login: object = object.__getattribute__(self, "on_login")
+        if on_login is not None and not is_async_callback(on_login):
+            msg = "Local authentication on_login must be an async callback"
+            raise ImproperlyConfiguredException(detail=msg)
+        on_register: object = object.__getattribute__(self, "on_register")
+        if on_register is not None and not is_async_callback(on_register):
+            msg = "Local authentication on_register must be an async callback"
+            raise ImproperlyConfiguredException(detail=msg)
 
     def client_key_for(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> str | None:
         """Return the trusted client bucket key, or ``None`` when it cannot be derived.
@@ -210,8 +224,8 @@ class LocalAuthService(Generic[UserT]):
         """
         try:
             return self.client_key(connection)
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; degrade, do not fail
-            _LOGGER.error("Local authentication client key extractor failed")  # noqa: TRY400 - omit untrusted details
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Local authentication client key extractor failed")  # noqa: TRY400
             return None
 
     async def session_login(
@@ -236,6 +250,16 @@ class LocalAuthService(Generic[UserT]):
         established = await session_auth.establish(request, outcome)
         if not isinstance(established, SessionAuthentication):
             return established
+        evidence = AuthenticationEvidence(
+            mechanism="session",
+            slot="session",
+            authenticated_at=established.authenticated_at,
+            expires_at=established.expires_at,
+            methods=established.methods,
+            traits=established.traits,
+            amr=established.amr,
+        )
+        await self._emit_login_hook(outcome, evidence)
         return LocalAccount(account_id=outcome.account_id, display_name=outcome.display_name)
 
     async def token_login(
@@ -259,36 +283,17 @@ class LocalAuthService(Generic[UserT]):
             return VerificationUnavailable()
         try:
             issued_at = aware_utc_time(refresh_tokens.clock())
-        except Exception:  # noqa: BLE001 - an unavailable issuance clock must fail closed
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         evidence = AuthenticationEvidence(
             mechanism="bearer", slot="local", authenticated_at=issued_at, methods=frozenset({"password"}), amr=("pwd",)
         )
-        return await refresh_tokens.issue(outcome, evidence=evidence, now=issued_at)
+        result = await refresh_tokens.issue(outcome, evidence=evidence, now=issued_at)
+        if isinstance(result, TokenPair):
+            await self._emit_login_hook(outcome, evidence)
+        return result
 
-    async def passkey_login(
-        self,
-        request: Request[Any, Any, Any],
-        account_id: str,
-        *,
-        transport: str | None,
-        evidence: AuthenticationEvidence,
-    ) -> LocalAccount | TokenPair | InvalidCredentials | VerificationUnavailable:
-        """Establish a configured local transport after verified passkey evidence.
-
-        Args:
-            request: Request whose native session may be established.
-            account_id: Account proven by the WebAuthn service.
-            transport: ``session`` or ``tokens`` when both are configured.
-            evidence: Fully verified passkey evidence to preserve in session state.
-
-        Returns:
-            The established session projection, issued token pair, or a
-            sanitized rejection.
-        """
-        return await self.verified_login(request, account_id, transport=transport, evidence=evidence)
-
-    async def verified_login(  # noqa: PLR0911 - transport selection preserves distinct safe failures
+    async def verified_login(  # noqa: PLR0911
         self,
         request: Request[Any, Any, Any],
         account_id: str,
@@ -296,6 +301,10 @@ class LocalAuthService(Generic[UserT]):
         transport: str | None,
         evidence: AuthenticationEvidence,
         expected_security_epoch: int | None = None,
+        external_provider: str | None = None,
+        external_issuer: str | None = None,
+        external_subject: str | None = None,
+        external_sid: str | None = None,
     ) -> LocalAccount | TokenPair | InvalidCredentials | VerificationUnavailable:
         """Establish a local transport after externally verified authentication.
 
@@ -306,6 +315,10 @@ class LocalAuthService(Generic[UserT]):
             evidence: Fully verified evidence to preserve in local credentials.
             expected_security_epoch: When set, reject an account whose epoch
                 changed since the preceding authentication boundary.
+            external_provider: Optional external OIDC provider key to bind.
+            external_issuer: Optional external OIDC issuer identifier to bind.
+            external_subject: Optional external OIDC subject identifier to bind.
+            external_sid: Optional external OIDC session identifier to bind.
 
         Returns:
             The established session projection, issued token pair, or sanitized
@@ -313,7 +326,7 @@ class LocalAuthService(Generic[UserT]):
         """
         try:
             account = await self.accounts.get_by_id(account_id)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if (
             account is None
@@ -327,9 +340,18 @@ class LocalAuthService(Generic[UserT]):
             session_auth = self.session_auth
             if session_auth is None:
                 return InvalidCredentials()
-            established = await session_auth.establish(request, account, evidence=evidence)
+            established = await session_auth.establish(
+                request,
+                account,
+                evidence=evidence,
+                external_provider=external_provider,
+                external_issuer=external_issuer,
+                external_subject=external_subject,
+                external_sid=external_sid,
+            )
             if not isinstance(established, SessionAuthentication):
                 return established
+            await self._emit_login_hook(account, evidence)
             return LocalAccount(account_id=account.account_id, display_name=account.display_name)
         if transport == "tokens" or (
             transport is None and self.refresh_tokens is not None and self.session_auth is None
@@ -337,10 +359,13 @@ class LocalAuthService(Generic[UserT]):
             refresh_tokens = self.refresh_tokens
             if refresh_tokens is None:
                 return InvalidCredentials()
-            return await refresh_tokens.issue(account, evidence=evidence)
+            result = await refresh_tokens.issue(account, evidence=evidence)
+            if isinstance(result, TokenPair):
+                await self._emit_login_hook(account, evidence)
+            return result
         return InvalidCredentials()
 
-    async def complete_mfa_login(  # noqa: PLR0911, PLR0913 - security order requires explicit inputs/outcomes
+    async def complete_mfa_login(  # noqa: PLR0911
         self,
         request: Request[Any, Any, Any],
         challenge: str,
@@ -364,13 +389,13 @@ class LocalAuthService(Generic[UserT]):
         client_key = self.client_key_for(request)
         try:
             limited = await rate_limits.check(LOGIN_MFA, client_key=client_key, identifier=account_id)
-        except Exception:  # noqa: BLE001 - application-supplied guard failures fail closed
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if limited is not None:
             return limited
         try:
             account = await self.accounts.get_by_id(account_id)
-        except Exception:  # noqa: BLE001 - do not disclose account-port failures
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if account is None or not account.active:
             return InvalidCredentials()
@@ -378,23 +403,24 @@ class LocalAuthService(Generic[UserT]):
             consumed = await mfa_login.consume(
                 challenge, account_id=account_id, security_epoch=account.security_epoch, client_key=client_key
             )
-        except Exception:  # noqa: BLE001 - an unavailable challenge port must not leak through the route
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not isinstance(consumed, MFALoginChallenge):
             return consumed
         try:
             factor = await mfa_login.verify(consumed, method=method, method_id=method_id, code=code)
-        except Exception:  # noqa: BLE001 - an unavailable factor port must not leak through the route
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not isinstance(factor, AuthenticationEvidence):
             return factor
+        amr = ("pwd", "otp") if method == "totp" else ("pwd", "recovery-code")
         evidence = AuthenticationEvidence(
             mechanism="password",
             slot="local",
             authenticated_at=factor.authenticated_at,
             methods=frozenset({"password"}) | factor.methods,
             traits=factor.traits,
-            amr=("pwd", "otp"),
+            amr=amr,
         )
         return await self.verified_login(
             request,
@@ -404,7 +430,7 @@ class LocalAuthService(Generic[UserT]):
             expected_security_epoch=consumed.security_epoch,
         )
 
-    async def change_session_password(  # noqa: PLR0911 - preserve explicit sanitized outcomes
+    async def change_session_password(  # noqa: PLR0911
         self, request: Request[Any, Any, Any], account_id: str, data: LocalPasswordChange
     ) -> (
         PasswordChangeOutcome
@@ -441,7 +467,7 @@ class LocalAuthService(Generic[UserT]):
             return InvalidCredentials()
         try:
             account = await self.accounts.get_by_id(account_id)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if account is None or account.security_epoch != proof.security_epoch:
             return InvalidCredentials()
@@ -503,16 +529,19 @@ class LocalAuthService(Generic[UserT]):
             return await mfa_login.issue(cast("LocalAccountState[object]", account), client_key=client_key)
         return account
 
-    async def _requires_mfa_challenge(self, account_id: str) -> bool:
-        """Return whether this login must present a second factor.
+    async def _emit_login_hook(self, account: LocalAccountState[UserT], evidence: AuthenticationEvidence) -> None:
+        """Invoke the optional post-commit login hook without aborting login on failure."""
+        hook = self.on_login
+        if hook is None:
+            return
+        try:
+            await hook(account, evidence)
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Local authentication login hook failed")  # noqa: TRY400
 
-        Binding rejects ``"enrolled"`` without a login-method store, so the
-        enrollment answer is always available here rather than guessed.
-        """
+    async def _requires_mfa_challenge(self, account_id: str) -> bool:
+        """Return whether this login must present a second factor."""
         if self.mfa_require_at_login != "enrolled":
             return True
-        login_methods = self.mfa_login_methods
-        if login_methods is None:  # pragma: no cover - bind-time validation guarantees the store
-            return True
-        methods = await login_methods.list_methods(account_id)
-        return any(method.kind in _SECOND_FACTOR_KINDS for method in methods)
+        creds = await self.credentials.list_for_account(account_id)
+        return any(cred.kind in SECOND_FACTOR_KINDS for cred in creds)

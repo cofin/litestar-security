@@ -26,7 +26,7 @@ _MFA_POLICY = accounts_module.TOTPPolicy()
 
 
 class _PasswordStore:
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         encoded_hash: str | None = "current-hash",
         *,
@@ -94,6 +94,47 @@ class _PasswordStore:
         if self.fail_read:
             raise OSError
         return self.security_epoch
+
+    async def find_for_login(self, _normalized_identifier: str) -> accounts_module.LocalAccountState[object] | None:
+        return None
+
+    async def get_by_id(self, _account_id: str) -> accounts_module.LocalAccountState[object] | None:
+        return None
+
+    async def create_account(
+        self,
+        command: accounts_module.RegistrationCommand,
+        *,
+        verified: bool,
+        now: datetime,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RegistrationOutcome[object]:
+        del command, verified, now, event
+        return accounts_module.RegistrationOutcome(accounts_module.RegistrationStatus.DUPLICATE)
+
+    async def mark_verified(
+        self, account_id: str, *, now: datetime, event: accounts_module.SecurityEvent
+    ) -> accounts_module.VerificationOutcome:
+        del account_id, now, event
+        return accounts_module.VerificationOutcome(accounts_module.VerificationStatus.INVALID)
+
+    async def bump_epoch(
+        self, account_id: str, *, expected_epoch: int, event: accounts_module.SecurityEvent
+    ) -> accounts_module.PasswordChangeOutcome:
+        self.bump_calls.append((account_id, "", expected_epoch, event))
+        if self.fail_bump:
+            raise OSError
+        if self.bump_result is not None:
+            return self.bump_result
+        async with self._mutation_lock:
+            if expected_epoch != self.security_epoch:
+                return accounts_module.PasswordChangeOutcome(accounts_module.PasswordChangeStatus.CONFLICT)
+            if expected_epoch == 9_223_372_036_854_775_807:
+                return accounts_module.PasswordChangeOutcome(accounts_module.PasswordChangeStatus.EPOCH_EXHAUSTED)
+            self.security_epoch += 1
+            return accounts_module.PasswordChangeOutcome(
+                accounts_module.PasswordChangeStatus.CHANGED, security_epoch=self.security_epoch
+            )
 
 
 class _PasswordHasher:
@@ -198,6 +239,18 @@ class _CredentialCleanup:
             raise OSError
         return None
 
+    async def revoke_by_external_sid(
+        self,
+        *,
+        provider: str,
+        issuer: str,
+        subject: str | None = None,
+        external_sid: str | None = None,
+        event: accounts_module.SecurityEvent,
+    ) -> int:
+        del provider, issuer, subject, external_sid, event
+        return 0
+
     async def prepare_rotation(
         self,
         proof: accounts_module.RefreshTokenProof,
@@ -268,7 +321,7 @@ class _LifecycleStore:
     async def get_by_id(self, _account_id: str) -> accounts_module.LocalAccountState[object] | None:
         return self.account
 
-    async def register(  # noqa: PLR0913
+    async def register(
         self,
         command: accounts_module.RegistrationCommand,
         password_hash: str,
@@ -406,6 +459,34 @@ class _NativeSessionStore:
             raise OSError
         return self.account if self.account is not None and self.account.account_id == account_id else None
 
+    async def find_for_login(self, normalized_identifier: str) -> accounts_module.LocalAccountState[object] | None:
+        if self.account is not None and self.account.normalized_identifier == normalized_identifier:
+            return self.account
+        return None
+
+    async def create_account(
+        self,
+        command: accounts_module.RegistrationCommand,
+        *,
+        verified: bool,
+        now: datetime,
+        event: accounts_module.SecurityEvent,
+    ) -> accounts_module.RegistrationOutcome[object]:
+        del command, verified, now, event
+        return accounts_module.RegistrationOutcome(accounts_module.RegistrationStatus.DUPLICATE)
+
+    async def mark_verified(
+        self, account_id: str, *, now: datetime, event: accounts_module.SecurityEvent
+    ) -> accounts_module.VerificationOutcome:
+        del account_id, now, event
+        return accounts_module.VerificationOutcome(accounts_module.VerificationStatus.INVALID)
+
+    async def bump_epoch(
+        self, account_id: str, *, expected_epoch: int, event: accounts_module.SecurityEvent
+    ) -> accounts_module.PasswordChangeOutcome:
+        del account_id, expected_epoch, event
+        return accounts_module.PasswordChangeOutcome(accounts_module.PasswordChangeStatus.NOT_FOUND)
+
     async def current_epoch(self, account_id: str) -> int | None:
         if "epoch" in self.failures:
             raise OSError
@@ -484,6 +565,30 @@ class _NativeSessionStore:
         record = self.record(command)
         self.records[record.session_id] = record
         return record
+
+    async def revoke_by_external_sid(
+        self,
+        *,
+        provider: str,
+        issuer: str,
+        subject: str | None = None,
+        external_sid: str | None = None,
+        event: accounts_module.SecurityEvent,
+    ) -> int:
+        del event
+        if subject is None and external_sid is None:
+            return 0
+        matched = [
+            key
+            for key, record in self.records.items()
+            if record.external_provider == provider
+            and record.external_issuer == issuer
+            and (subject is None or record.external_subject == subject)
+            and (external_sid is None or record.external_sid == external_sid)
+        ]
+        for key in matched:
+            del self.records[key]
+        return len(matched)
 
 
 class _SessionEntropy:
@@ -876,7 +981,7 @@ class _AtomicRefreshStore:
             await self._preparation_gate.wait()
         return result
 
-    async def rotate(  # noqa: C901, PLR0911 - explicit atomic state-machine outcomes
+    async def rotate(  # noqa: C901, PLR0911
         self, command: accounts_module.RotateRefreshCommand, *, now: datetime, event: accounts_module.SecurityEvent
     ) -> accounts_module.RefreshRotationOutcome:
         del event
@@ -1191,7 +1296,7 @@ class _MFAStore:
             raise OSError
         return self.enrollments.get(enrollment_id)
 
-    async def activate_totp(  # noqa: PLR0913 - mirrors the atomic application port
+    async def activate_totp(
         self,
         account_id: str,
         enrollment_id: str,
@@ -1220,7 +1325,7 @@ class _MFAStore:
             self.events.append(event)
             return method
 
-    async def activate_totp_with_recovery_codes(  # noqa: PLR0913 - mirrors the atomic application port
+    async def activate_totp_with_recovery_codes(
         self,
         account_id: str,
         enrollment_id: str,
@@ -1371,7 +1476,7 @@ class _PasskeyStore:
             raise OSError
         return self.credentials.get(credential_id)
 
-    async def record_assertion(  # noqa: PLR0913 - mirrors the explicit atomic application port
+    async def record_assertion(
         self,
         credential_id: bytes,
         *,
@@ -1491,7 +1596,7 @@ class _WebAuthnVerifier:
         )
 
 
-def _passkey_service(  # noqa: PLR0913 - explicit service seam builder for ceremony matrices
+def _passkey_service(
     *,
     challenge_store: "_ChallengeStore | None" = None,
     store: _PasskeyStore | None = None,
@@ -1541,7 +1646,7 @@ class _StepUpStore:
     async def put(self, record: accounts_module.StepUpGrantState) -> None:
         self.records[record.grant_digest] = record
 
-    async def consume(  # noqa: PLR0913 - mirrors the exact atomic StepUpStore contract
+    async def consume(
         self,
         grant_digest: bytes,
         *,
@@ -1659,7 +1764,7 @@ class ObservingLimiter(accounts_module.StoreRateLimiter):
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self.consumed = consumed
 
-    async def _consume(  # noqa: PLR0913
+    async def _consume(
         self,
         store: Store,
         request: accounts_module.RateLimitAttempt,
@@ -1804,7 +1909,7 @@ class StaticSessionIssuer:
     def __init__(self, result: object) -> None:
         self.result = result
 
-    async def establish(self, request: object, projected: object, *, evidence: object) -> object:
+    async def establish(self, request: object, projected: object, *, evidence: object, **_kwargs: object) -> object:
         del request, projected, evidence
         return self.result
 

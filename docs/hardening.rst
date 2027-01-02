@@ -33,21 +33,33 @@ nonces, refresh tokens, API keys, recovery codes, passkey challenges, or MFA
 login challenges. Use shared atomic rate-limit, revocation, and MFA-login
 challenge stores across workers and monitor verification-unavailable outcomes.
 
-MFA and OAuth transaction protectors also use application-owned AES-256-GCM
-key material. Load each exact 32-byte key from a KMS or secret store rather
-than placing it in source code. Construct ``AESGCMSecretProtector`` for
-``MFAConfig.secret_protector`` and ``AESGCMOAuthTransactionProtector`` for the
-OAuth transaction store and token vault. Rotate without invalidating still-live
-envelopes: add the former active ``SecretProtectorKey`` or
-``OAuthTransactionProtectorKey`` to ``retained_keys`` before promoting a new
-``active_key``. An application-owned replacement can be checked with
-:func:`~litestar_security.testing.assert_secret_protector_conformance` or
-:func:`~litestar_security.testing.assert_oauth_transaction_protector_conformance`.
+Secret encryption and signing use versioned application-owned key material.
+Construct one :class:`~litestar_security.SecretKeyRing` from a master secret of
+at least 32 bytes (loaded from a KMS or secret store, never source code) and
+pass it as ``SecurityConfig(secret=ring)``. It derives domain-separated keys
+and peppers via HKDF-SHA256 for MFA TOTP secrets (``"totp-secret"``), recovery
+codes (``"recovery-codes"``), local purpose/refresh/receipt tokens, session
+binding, and OAuth transactions (``"oauth-tx"`` and ``"oauth-tokens"``). When
+building a protector directly, pass :class:`~litestar_security.SecretKey`
+instances with exact 32-byte keys to
+:class:`~litestar_security.AESGCMSecretProtector`. Rotate without invalidating
+still-live envelopes: keep former versions in ``SecretKeyRing.retained`` when
+promoting a new ``active_version``, or move the former active ``SecretKey`` to
+``retained_keys`` before promoting a new ``active_key``. Check an
+application-owned replacement with
+:func:`~litestar_security.testing.assert_secret_protector_conformance`.
 
 Before enabling ``MFAConfig.require_at_login`` in a deployment, enroll a viable
 factor for every affected account and verify the completion routes with the
-same CSRF and session middleware used in production. The MFA-login challenge
-store must atomically burn a revealed challenge; a process-local implementation
-is suitable only for a single worker. Treat the reveal-once challenge and the
-completion proof like passwords: keep both out of application, proxy, and
-audit logs.
+same CSRF and session middleware used in production. A plain Litestar ``Store``
+configured via ``SecurityConfig(store=...)`` (default registry name
+``DEFAULT_STORE_NAME``, ``"litestar_security"``) serializes read-modify-write
+sequences with a process-local lock and is suitable only for a single worker.
+Multi-worker deployments need atomic backend operations for step-up grants,
+MFA-login challenges, and rate limits: subclass
+:class:`~litestar_security.BaseSecurityStore` (or implement ``pop``,
+``set_if_absent``, and ``increment`` on a ``RedisStore`` or ``ValkeyStore``
+subclass) and validate it with
+:func:`~litestar_security.testing.assert_security_store_conformance`. Treat the
+reveal-once challenge and the completion proof like passwords: keep both out of
+application, proxy, and audit logs.

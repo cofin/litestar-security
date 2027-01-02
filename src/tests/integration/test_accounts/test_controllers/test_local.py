@@ -9,15 +9,20 @@ import pyotp
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
-from litestar import Litestar
+from litestar import Litestar, Request, Response, post
 from litestar.config.csrf import CSRFConfig
 from litestar.connection import ASGIConnection
+from litestar.di import NamedDependency
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.openapi.spec import SecurityScheme
+from litestar.params import JSONBody, SkipValidation
 from litestar.testing import TestClient
 
 from litestar_security import SecurityConfig, SecurityPlugin, accounts
+from litestar_security._compat import make_provider
+from litestar_security._crypto import SecretKeyRing
 from litestar_security._docs import RouteDocs
+from litestar_security.accounts.controllers._local import LocalAuthController
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -26,16 +31,11 @@ from litestar_security.authentication import (
     NoCredentials,
     PresentedCredential,
     VerificationUnavailable,
+    public,
 )
-from litestar_security.config import MFAConfig
 from litestar_security.context import AuthenticationEvidence, Principal
 from litestar_security.providers import LocalKeyRing, SigningKey
-from litestar_security.testing import (
-    InMemoryLocalAccountStore,
-    InMemoryMFALoginChallengeStore,
-    InMemoryMFAStore,
-    InMemoryStepUpStore,
-)
+from litestar_security.testing import InMemorySecurityBackend
 from tests.fixtures.accounts import AsyncOutcome
 from tests.fixtures.auth_stubs import generate_csrf_token, iter_router_handlers
 
@@ -104,6 +104,7 @@ def test_route_graph_follows_transport_and_registration_policy(
     assert router.path == "/auth"
     assert router.cache_control is not None
     assert router.cache_control.no_store is True
+    assert router.response_headers is not None
     assert {(header.name, header.value) for header in router.response_headers} == {("Pragma", "no-cache")}
 
 
@@ -421,20 +422,15 @@ def test_rate_limited_local_route_preserves_optional_retry_hint(retry_after: int
     assert response.headers.get("retry-after") == (None if retry_after is None else str(retry_after))
 
 
-async def _build_mfa_login_app(current_time: list[datetime], totp_seed: str) -> tuple[Litestar, str, str, str]:
-    async def observe(*_args: object, **_kwargs: object) -> None:
-        return None
-
-    account_store = InMemoryLocalAccountStore(
-        observe, clock=lambda: current_time[0], identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+async def _build_mfa_login_app(
+    current_time: list[datetime], totp_seed: str, login_events: list[AuthenticationEvidence]
+) -> tuple[Litestar, str, str, str, tuple[str, ...]]:
+    backend = InMemorySecurityBackend(clock=lambda: current_time[0])
     hasher = accounts.Argon2PasswordHasher()
     password_hash = await hasher.hash("correct-horse-battery-staple")
-    registration = await account_store.register(
+    registration = await backend.accounts.create_account(
         accounts.RegistrationCommand(normalized_identifier="alice@example.com", display_name="Alice"),
-        password_hash,
-        invitation_digest=None,
-        verification=None,
+        verified=True,
         now=current_time[0],
         event=accounts.SecurityEvent(
             event_id="evt-register", occurred_at=current_time[0], operation="local.registration", outcome="created"
@@ -442,75 +438,95 @@ async def _build_mfa_login_app(current_time: list[datetime], totp_seed: str) -> 
     )
     assert registration.account is not None
     account_id = registration.account.account_id
+    await backend.credentials.create(
+        accounts.CredentialState(
+            credential_id="password",
+            account_id=account_id,
+            kind="password",
+            data={"password_hash": password_hash},
+            created_at=current_time[0],
+        ),
+        event=accounts.SecurityEvent(
+            event_id="evt-password",
+            occurred_at=current_time[0],
+            operation="local.registration",
+            outcome="created",
+            account_id=account_id,
+        ),
+    )
     private_key = ed25519.Ed25519PrivateKey.generate().private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
         encryption_algorithm=serialization.NoEncryption(),
     )
+
+    async def on_login(_account: accounts.LocalAccountState[object], evidence: AuthenticationEvidence) -> None:
+        login_events.append(evidence)
+
+    ring = SecretKeyRing.from_secret(b"m" * 32)
     local_auth = accounts.LocalAuth.hybrid(
-        accounts=cast("Any", account_store),
-        secrets=accounts.LocalAuthSecrets.tokens(
-            purpose_token_pepper=b"p" * 32,
-            refresh_token_pepper=b"q" * 32,
-            active_receipt_key_id="k1",
-            active_receipt_key=b"r" * 32,
-        ),
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
+        secret=ring,
         binding=accounts.SessionBindingConfig(pepper=b"b" * 32, max_age=600),
         key_ring=LocalKeyRing(
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-client",  # noqa: S106 - public JWT audience
+        token_audience="local-client",  # noqa: S106
         password_hasher=hasher,
         rate_limiter=accounts.UnlimitedRateLimiter(),
+        on_login=on_login,
     )
-    mfa_config = MFAConfig(
-        store=InMemoryMFAStore(),
+    mfa_service = accounts.MFAService(
+        credentials=backend.credentials,
+        store=backend.store,
         secret_protector=accounts.AESGCMSecretProtector(active_key=accounts.SecretProtectorKey("v1", b"s" * 32)),
         recovery_peppers=(accounts.RecoveryCodePepper("v1", b"p" * 32),),
-        login_methods=cast("Any", account_store),
-        step_up_store=InMemoryStepUpStore(),
-        require_at_login="enrolled",
-        login_challenge_store=InMemoryMFALoginChallengeStore(),
+        clock=lambda: current_time[0],
+        secret_generator=lambda: totp_seed,
     )
-    object.__setattr__(mfa_config.mfa_service, "clock", lambda: current_time[0])
-    object.__setattr__(mfa_config.mfa_service, "secret_generator", lambda: totp_seed)
+    mfa_config = SimpleNamespace(
+        require_at_login="enrolled",
+        mfa_service=mfa_service,
+        step_up_service=accounts.StepUpService(backend.store),
+        recovery_peppers=(accounts.RecoveryCodePepper("v1", b"p" * 32),),
+        register_routes=False,
+    )
 
-    grant = await mfa_config.mfa_service.begin_totp_enrollment(account_id, label="alice@example.com")
+    grant = await mfa_service.begin_totp_enrollment(account_id, label="alice@example.com")
     assert isinstance(grant, accounts.TOTPProvisioningGrant)
-    activated = await mfa_config.mfa_service.activate_totp(
+    activated = await mfa_service.activate_totp(
         account_id, grant.enrollment_id, pyotp.TOTP(totp_seed).at(current_time[0])
     )
     assert isinstance(activated, accounts.TOTPMethod)
-    await account_store.register_login_method(
-        account_id,
-        accounts.LoginMethod(method_id=activated.method_id, kind="totp", created_at=current_time[0]),
-        event=accounts.SecurityEvent(
-            event_id="evt-totp",
-            occurred_at=current_time[0],
-            operation="mfa.totp.enroll",
-            outcome="created",
-            account_id=account_id,
-        ),
-    )
+    recovery_grant = await mfa_service.generate_recovery_codes(account_id)
+    assert isinstance(recovery_grant, accounts.RecoveryCodeGrant)
+    assert recovery_grant.codes
 
     csrf_key = token_hex()
     app = Litestar(
         csrf_config=CSRFConfig(secret=csrf_key),
         middleware=[CookieBackendConfig(secret=bytes(range(16)), secure=True, httponly=True).middleware],
         openapi_config=None,
-        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=mfa_config))],
+        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth, mfa=cast("Any", mfa_config)))],
     )
     assert local_auth.mfa_login is not None
     object.__setattr__(local_auth.mfa_login, "clock", lambda: current_time[0])
-    return app, csrf_key, account_id, activated.method_id
+    return app, csrf_key, account_id, activated.method_id, recovery_grant.codes
 
 
 async def test_mfa_login_challenge_exposes_totp_method_ids_and_completes_over_http() -> None:
-    """Verify 403 LocalMFAChallenge includes totp_method_ids and MFA completion works with or without method_id."""
+    """Verify 403 LocalMFAChallenge includes totp_method_ids and completes for TOTP and recovery codes."""
     current_time = [_ISSUED_AT]
     totp_seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    app, csrf_key, account_id, method_id = await _build_mfa_login_app(current_time, totp_seed)
+    login_events: list[AuthenticationEvidence] = []
+    app, csrf_key, account_id, method_id, recovery_codes = await _build_mfa_login_app(
+        current_time, totp_seed, login_events
+    )
 
     credentials = {"identifier": "alice@example.com", "password": "correct-horse-battery-staple"}
     with TestClient(app) as client:
@@ -568,6 +584,121 @@ async def test_mfa_login_challenge_exposes_totp_method_ids_and_completes_over_ht
         )
         assert token_completed_explicit.status_code == 200
         assert "access_token" in token_completed_explicit.json()
+
+        recovery_challenge = client.post("/auth/token", json=credentials)
+        assert recovery_challenge.status_code == 403
+        recovery_completed = client.post(
+            "/auth/token/mfa",
+            json={
+                "challenge": recovery_challenge.json()["challenge"],
+                "account_id": account_id,
+                "method": "recovery-code",
+                "code": recovery_codes[0],
+            },
+        )
+        assert recovery_completed.status_code == 200
+        assert "access_token" in recovery_completed.json()
+
+    assert [event.amr for event in login_events] == [
+        ("pwd", "otp"),
+        ("pwd", "otp"),
+        ("pwd", "otp"),
+        ("pwd", "recovery-code"),
+    ]
+
+
+def test_subclassing_local_auth_controller_overrides_and_inherits_routes() -> None:
+    """Verify applications can subclass LocalAuthController and override one handler."""
+    backend = InMemorySecurityBackend(clock=lambda: _ISSUED_AT)
+    notifications: list[accounts.NotificationCommand] = []
+
+    async def on_notify(command: accounts.NotificationCommand) -> None:
+        notifications.append(command)
+
+    private_key = ed25519.Ed25519PrivateKey.generate().private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    local_auth = accounts.LocalAuth.hybrid(
+        accounts=backend.accounts,
+        credentials=backend.credentials,
+        sessions=backend.sessions,
+        refresh_tokens=backend.refresh_tokens,
+        store=backend.store,
+        secret=SecretKeyRing.from_secret(b"m" * 32),
+        key_ring=LocalKeyRing(
+            issuer="https://local.example",
+            active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
+        ),
+        token_audience="local-client",  # noqa: S106
+        registration=accounts.RegistrationPolicy.public(require_verification=True),
+        rate_limiter=accounts.UnlimitedRateLimiter(),
+        on_notify=on_notify,
+        register_routes=False,
+    )
+    assert local_auth.session_auth is not None
+    object.__setattr__(local_auth.session_auth, "clock", lambda: _ISSUED_AT)
+
+    class CustomAuthController(LocalAuthController):
+        path = "/custom-auth"
+
+        @post("/login", auth=public(), csrf_required=True)
+        async def login(
+            self,
+            data: JSONBody[accounts.LocalCredentials],
+            request: Request[Any, Any, Any],
+            local_auth_service: NamedDependency[SkipValidation[accounts.LocalAuthService[Any]]],
+        ) -> Response[accounts.LocalAccount | accounts.LocalMFAChallenge]:
+            response = cast(
+                "Response[accounts.LocalAccount | accounts.LocalMFAChallenge]",
+                await LocalAuthController.login.fn(self, data, request, local_auth_service),
+            )
+            response.headers["x-custom-auth"] = "1"
+            return response
+
+    csrf_key = token_hex()
+    app = Litestar(
+        route_handlers=[CustomAuthController],
+        dependencies={
+            "local_auth_service": make_provider(
+                lambda: local_auth.local_auth_service, key="local_auth_service", scope="app", sync_to_thread=False
+            )
+        },
+        csrf_config=CSRFConfig(secret=csrf_key),
+        middleware=[CookieBackendConfig(secret=bytes(range(16)), secure=True, httponly=True).middleware],
+        openapi_config=None,
+        plugins=[SecurityPlugin(SecurityConfig(local_auth=local_auth))],
+    )
+
+    with TestClient(app) as client:
+        registered = client.post(
+            "/custom-auth/register",
+            json={"identifier": "bob@example.com", "password": "correct-horse-battery-staple", "display_name": "Bob"},
+        )
+        assert registered.status_code == 202
+        assert len(notifications) == 1
+        verified = client.post("/custom-auth/verification/confirm", json={"token": notifications[0].token})
+        assert verified.status_code == 200
+
+        csrf_headers = _seed_csrf(client, csrf_key)
+        signed_in = client.post(
+            "/custom-auth/login",
+            headers=csrf_headers,
+            json={"identifier": "bob@example.com", "password": "correct-horse-battery-staple"},
+        )
+        assert signed_in.status_code == 200
+        assert signed_in.headers["x-custom-auth"] == "1"
+        assert signed_in.json()["display_name"] == "Bob"
+
+        recovery = client.post("/custom-auth/password/recovery", json={"identifier": "bob@example.com"})
+        assert recovery.status_code == 202
+        assert len(notifications) == 2
+        reset = client.post(
+            "/custom-auth/password/reset",
+            json={"token": notifications[1].token, "password": "new-horse-battery-staple"},
+        )
+        assert reset.status_code == 200
 
 
 class _HeaderSlot:

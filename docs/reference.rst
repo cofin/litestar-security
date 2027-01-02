@@ -6,14 +6,34 @@ Public package
 
 .. automodule:: litestar_security
    :members:
+   :exclude-members: BaseSecurityStore, DEFAULT_STORE_NAME, ROUTE_TAGS, RouteDocs, SecretKey, SecretKeyRing
    :no-index:
+
+.. autoclass:: litestar_security.BaseSecurityStore
+   :members:
+   :show-inheritance:
+
+.. autodata:: litestar_security.DEFAULT_STORE_NAME
+
+.. autodata:: litestar_security.ROUTE_TAGS
+
+.. autoclass:: litestar_security.RouteDocs
+   :members:
+   :show-inheritance:
+
+.. autoclass:: litestar_security.SecretKey
+   :members:
+   :show-inheritance:
+
+.. autoclass:: litestar_security.SecretKeyRing
+   :members:
+   :show-inheritance:
 
 Configuration
 -------------
 
 .. automodule:: litestar_security.config
    :members:
-   :exclude-members: BlockingIntegration, NoOpSecurityMetrics, SecurityMetrics, WorkerLimits
 
 Workers
 -------
@@ -63,6 +83,12 @@ Local accounts
 .. automodule:: litestar_security.accounts
    :members:
 
+.. autoclass:: litestar_security.accounts.controllers.LocalAuthController
+   :members:
+   :show-inheritance:
+
+.. autodata:: litestar_security.accounts.controllers.StepUpFactor
+
 .. automodule:: litestar_security.accounts.operations
    :members:
 
@@ -74,6 +100,22 @@ Testing helpers
 
 Providers
 ---------
+
+.. autoclass:: litestar_security.providers.HTTPOutcome
+   :members:
+   :show-inheritance:
+
+.. autoclass:: litestar_security.providers.HTTPPolicy
+   :members:
+   :show-inheritance:
+
+.. autoclass:: litestar_security.providers.HTTPTransport
+   :members:
+   :show-inheritance:
+
+.. autoexception:: litestar_security.providers.HTTPTransportError
+   :members:
+   :show-inheritance:
 
 .. automodule:: litestar_security.providers.api_key
    :members:
@@ -93,8 +135,6 @@ Providers
 
 .. automodule:: litestar_security.providers.oauth
    :members:
-   :no-index:
 
 .. automodule:: litestar_security.websocket
    :members:
-   :no-index:

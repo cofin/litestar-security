@@ -45,20 +45,17 @@ from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.spec import Tag
 
-from litestar_security import ROUTE_TAGS, RaisedErrorSchema, RouteDocs, SecurityConfig, SecurityPlugin
+from litestar_security import ROUTE_TAGS, RaisedErrorSchema, RouteDocs, SecretKeyRing, SecurityConfig, SecurityPlugin
 from litestar_security._compat import HAS_OWNERSHIP_LAYERS
 from litestar_security._openapi import merge_openapi_tags
 from litestar_security.accounts import (
-    AESGCMSecretProtector,
     LocalAuth,
     LocalAuthSecrets,
     PurposeTokenCodec,
-    RecoveryCodePepper,
     RefreshReceiptKey,
     RefreshReceiptSealer,
     RefreshTokenCodec,
     RegistrationPolicy,
-    SecretProtectorKey,
     SessionBindingConfig,
 )
 from litestar_security.config import MFAConfig, PasskeyConfig
@@ -73,22 +70,11 @@ from litestar_security.providers.oauth import (
     OIDCLogoutLifecycleService,
 )
 from litestar_security.schema import WirePolicy
-from litestar_security.testing import (
-    InMemoryLocalAccountStore,
-    InMemoryMFAStore,
-    InMemoryOIDCSessionLogoutStore,
-    InMemoryPasskeyStore,
-    InMemoryStepUpStore,
-    InMemoryWebAuthnChallengeStore,
-)
+from litestar_security.testing import InMemorySecurityBackend
 
 GOLDEN_DOCUMENT = Path(__file__).resolve().parents[1] / "fixtures" / "openapi_document.json"
 
 _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
-
-
-async def _observe(*_args: object, **_kwargs: object) -> None:
-    return None
 
 
 class _OAuthLifecycle:
@@ -140,12 +126,12 @@ class _LogoutTokenConsumer:
         return OIDCLogoutIdentity(
             provider=provider,
             issuer="https://issuer.example",
-            token_id="jti",  # noqa: S106 - the OIDC logout token identifier is not a secret
+            token_id="jti",  # noqa: S106
             subject="subject",
         )
 
 
-def build_documented_app(  # noqa: PLR0913 - one variation point per configurable surface the document depends on
+def build_documented_app(
     private_key: bytes,
     *,
     docs: RouteDocs | None = None,
@@ -175,11 +161,9 @@ def build_documented_app(  # noqa: PLR0913 - one variation point per configurabl
         One application with local auth, MFA, passkeys, OAuth, and OIDC logout.
     """
     docs = RouteDocs() if docs is None else docs
-    accounts = InMemoryLocalAccountStore(
-        _observe, clock=lambda: _NOW, identifiers=str.casefold, entropy=lambda size: b"e" * size
-    )
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    secret = SecretKeyRing.from_secret(b"s" * 32)
     local_auth = LocalAuth.hybrid(
-        accounts=cast("Any", accounts),
         secrets=LocalAuthSecrets(
             purpose_tokens=PurposeTokenCodec(pepper=b"p" * 32),
             refresh_codec=RefreshTokenCodec(pepper=b"q" * 32),
@@ -190,34 +174,21 @@ def build_documented_app(  # noqa: PLR0913 - one variation point per configurabl
             issuer="https://local.example",
             active_signing_key=SigningKey(key_id="active", algorithm="EdDSA", private_key=private_key),
         ),
-        token_audience="local-client",  # noqa: S106 - public JWT audience
+        token_audience="local-client",  # noqa: S106
         registration=RegistrationPolicy.public(),
         docs=docs,
     )
-    step_up_store = InMemoryStepUpStore()
-    mfa = MFAConfig(
-        store=InMemoryMFAStore(),
-        secret_protector=AESGCMSecretProtector(active_key=SecretProtectorKey("v1", b"s" * 32)),
-        recovery_peppers=(RecoveryCodePepper("v1", b"p" * 32),),
-        login_methods=cast("Any", accounts),
-        step_up_store=step_up_store,
-        docs=docs,
-    )
+    mfa = MFAConfig(docs=docs)
     passkeys = PasskeyConfig(
-        store=InMemoryPasskeyStore(),
-        challenge_store=InMemoryWebAuthnChallengeStore(),
-        rp_id="example.com",
-        origins=("https://example.com",),
-        login_methods=cast("Any", accounts),
-        step_up_store=step_up_store,
-        docs=docs if passkey_docs is None else passkey_docs,
+        rp_id="example.com", origins=("https://example.com",), docs=docs if passkey_docs is None else passkey_docs
     )
     oauth = OAuthConfig(
         oauth_service=cast("Any", _OAuthLifecycle()),
         oidc_service=OIDCLogoutLifecycleService(
             provider_issuers={"example": "https://issuer.example"},
             consumer=cast("Any", _LogoutTokenConsumer()),
-            sessions=InMemoryOIDCSessionLogoutStore(session_mappings={}, frontchannel_bindings={}),
+            sessions=backend.sessions,
+            store=backend.store,
             clock=lambda: _NOW,
         ),
         docs=docs,
@@ -225,7 +196,7 @@ def build_documented_app(  # noqa: PLR0913 - one variation point per configurabl
     optional: dict[str, Any] = {} if response_class is None else {"response_class": response_class}
     return Litestar(
         route_handlers=list(route_handlers or []),
-        csrf_config=CSRFConfig(secret="golden-file-csrf-secret"),  # noqa: S106 - fixed test secret
+        csrf_config=CSRFConfig(secret="golden-file-csrf-secret"),  # noqa: S106
         middleware=[CookieBackendConfig(secret=bytes(range(16)), secure=True, httponly=True).middleware],
         openapi_config=OpenAPIConfig(title="Litestar Security", version="0.0.0"),
         plugins=[
@@ -235,9 +206,10 @@ def build_documented_app(  # noqa: PLR0913 - one variation point per configurabl
                     mfa=mfa,
                     passkeys=passkeys,
                     oauth=oauth,
-                    wire_rename=wire.rename if wire is not None else None,
-                    wire_forbid_unknown_fields=wire.forbid_unknown_fields if wire is not None else True,
+                    secret=secret,
+                    wire=wire or WirePolicy(),
                     raised_error_schema=raised_error_schema,
+                    **cast("dict[str, Any]", backend.security_config_kwargs()),
                 )
             ),
             *(plugins or []),

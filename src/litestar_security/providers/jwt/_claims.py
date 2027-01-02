@@ -168,7 +168,7 @@ def validate_header(
     return algorithm
 
 
-def normalize_claims(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+def normalize_claims(  # noqa: PLR0911
     payload: Mapping[str, JSONValue],
     config: JWTValidationConfig,
     *,
@@ -256,7 +256,7 @@ def normalize_audiences(value: JSONValue | None) -> frozenset[str] | None:
     return audiences if len(audiences) == len(audience_values) else None
 
 
-def build_access_token_claims(  # noqa: C901, PLR0913 - explicit validated claim construction remains cohesive
+def build_access_token_claims(  # noqa: C901
     *,
     issuer: str,
     audience: str,
@@ -302,11 +302,7 @@ def build_access_token_claims(  # noqa: C901, PLR0913 - explicit validated claim
     subject = strict_identifier_value(subject)
     client_id = strict_identifier_value(client_id)
     epoch_value: object = security_epoch
-    if (
-        isinstance(epoch_value, bool)
-        or not isinstance(epoch_value, int)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or epoch_value < 0
-    ):
+    if isinstance(epoch_value, bool) or not isinstance(epoch_value, int) or epoch_value < 0:
         raise_value("Access-token security epoch must be a non-negative integer")
     now = aware_utc(now)
     if lifetime <= timedelta(0):

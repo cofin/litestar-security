@@ -4,24 +4,30 @@ A connect token is issued to an already-authenticated caller, bound to one
 route, origin, and policy, and consumed atomically at handshake.
 """
 
-from base64 import urlsafe_b64decode
-from binascii import Error as BinasciiError
-from collections.abc import Awaitable, Callable
+import json
+import weakref
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
-from hmac import compare_digest
 from importlib import import_module
 from secrets import token_bytes
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
 
-from anyio import Lock
 from litestar.app import Litestar
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.handlers import WebsocketRouteHandler
+from litestar.stores.base import Store
 
-from litestar_security._internal import encode_base64url, exact_bytes, exact_int, exact_str, resolve_handler_plan
-from litestar_security.context import CredentialRestrictions, Principal, SecurityContext
+from litestar_security._internal import exact_int, exact_str, resolve_handler_plan
+from litestar_security._store import _SecurityStore, coerce_store
+from litestar_security._tokens import (
+    OpaqueTokenCodec,
+    OpaqueTokenGenerationError,
+    OpaqueTokenProof,
+    decode_base64url_fixed,
+)
+from litestar_security._validation import exact_type, loads_bounded_json_object
+from litestar_security.context import CredentialRestrictions, Principal, ResourcePermission, SecurityContext
 from litestar_security.websocket._internal import (
     HTTP_ORIGIN_PREFIXES,
     aware_utc,
@@ -31,28 +37,60 @@ from litestar_security.websocket._internal import (
 )
 from litestar_security.websocket._lifecycle import websocket_policy_fingerprint
 
+if TYPE_CHECKING:
+    from litestar_security.authentication import SecurityRuntimePlan
+
 __all__ = (
-    "InMemoryWebSocketConnectTokenStore",
     "IssuedWebSocketConnectToken",
     "WebSocketConnectAuthorization",
     "WebSocketConnectTokenIssuer",
     "WebSocketConnectTokenService",
-    "WebSocketConnectTokenStore",
     "WebSocketConnectTokenUnavailableError",
     "issue_websocket_connect_token",
 )
 
 MAXIMUM_CONNECT_TOKEN_TTL = timedelta(minutes=2)
+_WS_CONNECT_NAMESPACE = "ws_connect"
 _CONNECT_TOKEN_ID_BYTES = 16
 _CONNECT_TOKEN_SECRET_BYTES = 32
-_CONNECT_TOKEN_ID_CHARACTERS = 22
-_CONNECT_TOKEN_SECRET_CHARACTERS = 43
-_CONNECT_TOKEN_PREFIX = "wsct"  # noqa: S105 - a credential format prefix, not a secret
+_CONNECT_TOKEN_PREFIX = "wsct"  # noqa: S105
+_CONNECT_TOKEN_SEPARATOR = "."  # noqa: S105
 _CONNECT_TOKEN_DOMAIN = b"litestar-security/websocket-connect-token/v1\x00"
-_CONNECT_TOKEN_COMPONENTS = 3
-_BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-_DIGEST_BYTES = sha256().digest_size
-_UNRECORDED_CREDENTIAL_EXPIRY = cast("datetime", object())
+_DIGEST_BYTES = 32
+_MAXIMUM_CONNECT_TOKEN_PAYLOAD_BYTES = 64 * 1024
+_MAXIMUM_CONNECT_TOKEN_PAYLOAD_DEPTH = 8
+_EXPECTED_RECORD_KEYS = frozenset({
+    "connect_token_id",
+    "subject_id",
+    "security_epoch",
+    "route_name",
+    "origin",
+    "restrictions",
+    "policy_fingerprint",
+    "issued_at",
+    "expires_at",
+    "credential_expires_at",
+})
+_EXPECTED_RESTRICTION_KEYS = frozenset({"scopes", "roles", "capabilities", "tenant_ids", "resources"})
+_EXPECTED_RESOURCE_KEYS = frozenset({"resource", "scopes"})
+
+
+def _connect_token_codec(entropy: Callable[[int], bytes] = token_bytes) -> OpaqueTokenCodec:
+    return OpaqueTokenCodec(
+        prefix=_CONNECT_TOKEN_PREFIX,
+        domain=_CONNECT_TOKEN_DOMAIN,
+        pepper=None,
+        id_bytes=_CONNECT_TOKEN_ID_BYTES,
+        secret_bytes=_CONNECT_TOKEN_SECRET_BYTES,
+        id_separator=_CONNECT_TOKEN_SEPARATOR,
+        secret_separator=_CONNECT_TOKEN_SEPARATOR,
+        include_prefix_in_id=False,
+        digest_secret_as_bytes=False,
+        entropy=entropy,
+    )
+
+
+_CONNECT_TOKEN_CODEC = _connect_token_codec()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +98,7 @@ class WebSocketConnectAuthorization:
     """Digest-only binding with separate redemption and issuing credential deadlines.
 
     Stores persist ``credential_expires_at`` including explicit ``None`` for
-    non-expiring credentials. Omitted values retain the legacy redemption deadline.
+    non-expiring credentials. Omitted values default to ``None``.
     """
 
     connect_token_id: str
@@ -73,24 +111,15 @@ class WebSocketConnectAuthorization:
     policy_fingerprint: str
     issued_at: datetime
     expires_at: datetime
-    credential_expires_at: datetime | None = _UNRECORDED_CREDENTIAL_EXPIRY
+    credential_expires_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """Validate the immutable connect token binding and exclusive expiry."""
         issued_at = aware_utc(self.issued_at)
         expires_at = aware_utc(self.expires_at)
-        credential_expires_at = self.credential_expires_at
-        if credential_expires_at is _UNRECORDED_CREDENTIAL_EXPIRY:
-            credential_expires_at = expires_at
-        elif credential_expires_at is not None:
-            credential_expires_at = aware_utc(credential_expires_at)
+        credential_expires_at = None if self.credential_expires_at is None else aware_utc(self.credential_expires_at)
         if (
-            _decode_connect_token_segment(
-                self.connect_token_id,
-                expected_bytes=_CONNECT_TOKEN_ID_BYTES,
-                expected_characters=_CONNECT_TOKEN_ID_CHARACTERS,
-            )
-            is None
+            decode_base64url_fixed(self.connect_token_id, expected_bytes=_CONNECT_TOKEN_ID_BYTES) is None
             or self.digest.__class__ is not bytes
             or len(self.digest) != _DIGEST_BYTES
             or not strict_text(self.subject_id)
@@ -121,7 +150,7 @@ class IssuedWebSocketConnectToken:
 
     def __post_init__(self) -> None:
         """Require canonical connect token material and a timezone-aware expiry."""
-        if _connect_token_proof(self.value) is None:
+        if _CONNECT_TOKEN_CODEC.parse(self.value) is None:
             message = "Issued WebSocket connect token is invalid"
             raise ValueError(message)
         object.__setattr__(self, "expires_at", aware_utc(self.expires_at))
@@ -131,87 +160,35 @@ class IssuedWebSocketConnectToken:
         return f"IssuedWebSocketConnectToken(value='<redacted>', expires_at={self.expires_at!r})"
 
 
-@runtime_checkable
-class WebSocketConnectTokenStore(Protocol):
-    """Application-owned atomic persistence port for one-time connect tokens."""
-
-    async def create(self, record: WebSocketConnectAuthorization) -> None:
-        """Persist one new digest-only record, rejecting duplicate IDs."""
-        ...  # pragma: no cover
-
-    async def consume(
-        self, *, connect_token_id: str, digest: bytes, now: datetime
-    ) -> WebSocketConnectAuthorization | None:
-        """Atomically return and delete one matching unexpired record."""
-        ...  # pragma: no cover
-
-
 class WebSocketConnectTokenUnavailableError(RuntimeError):
     """Raised when the application connect token store cannot verify a connect token."""
-
-
-@dataclass(slots=True)
-class InMemoryWebSocketConnectTokenStore:
-    """Deterministic concurrency-safe connect token store for tests and examples."""
-
-    _records: dict[str, WebSocketConnectAuthorization] = field(
-        default_factory=dict[str, WebSocketConnectAuthorization], init=False, repr=False
-    )
-    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
-
-    @property
-    def records(self) -> tuple[WebSocketConnectAuthorization, ...]:
-        """Return a stable snapshot of digest-only records."""
-        return tuple(self._records.values())
-
-    async def create(self, record: WebSocketConnectAuthorization) -> None:
-        """Persist one record while rejecting duplicate public IDs."""
-        async with self._lock:
-            if record.connect_token_id in self._records:
-                message = "WebSocket connect token ID already exists"
-                raise ValueError(message)
-            self._records[record.connect_token_id] = record
-
-    async def consume(
-        self, *, connect_token_id: str, digest: bytes, now: datetime
-    ) -> WebSocketConnectAuthorization | None:
-        """Atomically return and delete one matching unexpired record."""
-        current = aware_utc(now)
-        async with self._lock:
-            record = self._records.get(connect_token_id)
-            if record is None:
-                return None
-            if record.expires_at <= current:
-                self._records.pop(connect_token_id, None)
-                return None
-            if not compare_digest(digest, record.digest):
-                return None
-            return self._records.pop(connect_token_id)
 
 
 @dataclass(frozen=True, slots=True)
 class WebSocketConnectTokenService:
     """Issue and atomically consume exact one-handshake connect token bindings."""
 
-    store: WebSocketConnectTokenStore
+    store: Store | _SecurityStore
     ttl: timedelta = timedelta(seconds=30)
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc), repr=False, compare=False)
     entropy: Callable[[int], bytes] = field(default=token_bytes, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate the structural store and bounded connect token lifetime."""
-        store = cast("object", self.store)
+        """Validate the Litestar store and bounded connect token lifetime."""
         if (
-            not isinstance(store, WebSocketConnectTokenStore)
-            or self.ttl.__class__ is not timedelta
+            self.ttl.__class__ is not timedelta
             or not timedelta(0) < self.ttl <= MAXIMUM_CONNECT_TOKEN_TTL
             or not callable(self.clock)
             or not callable(self.entropy)
         ):
             message = "WebSocket connect token service configuration is invalid"
             raise ImproperlyConfiguredException(detail=message)
+        object.__setattr__(
+            self, "_store", coerce_store(self.store, clock=self.clock, label="WebSocket connect token store")
+        )
 
-    async def issue(  # noqa: PLR0913 - every security binding remains an explicit keyword
+    async def issue(
         self,
         *,
         principal: Principal[Any],
@@ -234,12 +211,15 @@ class WebSocketConnectTokenService:
                 message = "WebSocket connect tokens require an unexpired security context"
                 raise ValueError(message)
             expires_at = min(expires_at, credential_expires_at)
-        connect_token_id = _encode_connect_token_segment(self._entropy(_CONNECT_TOKEN_ID_BYTES))
-        secret = _encode_connect_token_segment(self._entropy(_CONNECT_TOKEN_SECRET_BYTES))
+        try:
+            issued_token = _connect_token_codec(self.entropy).issue()
+        except OpaqueTokenGenerationError:
+            message = "WebSocket connect token entropy is unavailable"
+            raise ValueError(message) from None
         selected_restrictions = restrictions if restrictions is not None else CredentialRestrictions()
         record = WebSocketConnectAuthorization(
-            connect_token_id=connect_token_id,
-            digest=_connect_token_digest(connect_token_id, secret),
+            connect_token_id=issued_token.token_id,
+            digest=issued_token.digest,
             subject_id=cast("str", principal.id),
             security_epoch=security_epoch,
             route_name=route_name,
@@ -250,10 +230,14 @@ class WebSocketConnectTokenService:
             expires_at=expires_at,
             credential_expires_at=credential_expires_at,
         )
-        await self.store.create(record)
-        return IssuedWebSocketConnectToken(
-            value=f"{_CONNECT_TOKEN_PREFIX}.{connect_token_id}.{secret}", expires_at=record.expires_at
+        payload = _serialize_record(record)
+        written = await self._store.put(
+            _WS_CONNECT_NAMESPACE, record.digest.hex(), payload, ttl=record.expires_at - now, overwrite=False
         )
+        if not written:
+            message = "WebSocket connect token ID already exists"
+            raise ValueError(message)
+        return IssuedWebSocketConnectToken(value=issued_token.value, expires_at=record.expires_at)
 
     async def consume(
         self,
@@ -265,21 +249,15 @@ class WebSocketConnectTokenService:
         current_security_epoch: Callable[[str], Awaitable[int | None]],
     ) -> WebSocketConnectAuthorization | None:
         """Atomically consume a connect token before authoritative epoch and route checks."""
-        proof = _connect_token_proof(value)
+        proof = _CONNECT_TOKEN_CODEC.parse(value)
         if proof is None:
             return None
-        connect_token_id, digest = proof
-        try:
-            record = await self.store.consume(
-                connect_token_id=connect_token_id, digest=digest, now=aware_utc(self.clock())
-            )
-        except Exception:  # noqa: BLE001 - application store failures fail closed at the connect token boundary
-            raise WebSocketConnectTokenUnavailableError from None
+        record = await self._consume_record(proof)
         if record is None:
             return None
         try:
             current_epoch = cast("object", await current_security_epoch(record.subject_id))
-        except Exception:  # noqa: BLE001 - application epoch lookup failures are one sanitized transient outage
+        except Exception:  # noqa: BLE001
             raise WebSocketConnectTokenUnavailableError from None
         if not exact_int(current_epoch) or current_epoch < 0:
             raise WebSocketConnectTokenUnavailableError
@@ -293,35 +271,78 @@ class WebSocketConnectTokenService:
             return None
         return record
 
-    def _entropy(self, length: int) -> bytes:
+    async def _consume_record(self, proof: OpaqueTokenProof) -> WebSocketConnectAuthorization | None:
         try:
-            value = self.entropy(length)
-        except Exception:  # noqa: BLE001 - entropy failures become one stable issuance error
-            message = "WebSocket connect token entropy is unavailable"
-            raise ValueError(message) from None
-        if value.__class__ is not bytes or len(value) != length:
-            message = "WebSocket connect token entropy is unavailable"
-            raise ValueError(message)
-        return value
+            raw = await self._store.pop(_WS_CONNECT_NAMESPACE, proof.digest.hex())
+        except Exception:  # noqa: BLE001
+            raise WebSocketConnectTokenUnavailableError from None
+        if raw is None:
+            return None
+        now = aware_utc(self.clock())
+        try:
+            record = _deserialize_record(raw, digest=proof.digest)
+        except Exception:  # noqa: BLE001
+            raise WebSocketConnectTokenUnavailableError from None
+        if record.connect_token_id != proof.token_id:
+            raise WebSocketConnectTokenUnavailableError
+        if record.expires_at <= now:
+            return None
+        return record
 
 
-@dataclass(frozen=True, slots=True)
+def _strong_app_ref(app: Litestar) -> Callable[[], Litestar | None]:
+    def resolve() -> Litestar:
+        return app
+
+    return resolve
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class WebSocketConnectTokenIssuer:
     """Mint one-time WebSocket connect tokens by route name."""
 
-    app: Litestar = field(repr=False)
-    store: WebSocketConnectTokenStore
-    clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc), repr=False, compare=False)
-    ttl: timedelta = timedelta(seconds=30)
-    allowed_native_origins: frozenset[str] = frozenset()
+    _app_ref: Callable[[], Litestar | None] = field(repr=False, compare=False)
+    store: object
+    _store: _SecurityStore = field(repr=False, compare=False)
+    clock: Callable[[], datetime] = field(repr=False, compare=False)
+    ttl: timedelta
+    allowed_native_origins: frozenset[str]
 
-    def __post_init__(self) -> None:
-        """Normalize and validate configured native WebSocket origins."""
-        object.__setattr__(
-            self, "allowed_native_origins", normalize_allowed_origins(self.allowed_native_origins, native=True)
-        )
+    def __init__(
+        self,
+        app: Litestar,
+        store: Store | _SecurityStore,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        ttl: timedelta = timedelta(seconds=30),
+        allowed_native_origins: Collection[str] = frozenset(),
+    ) -> None:
+        """Initialize the issuer with a weak reference to the application when supported."""
+        if not callable(cast("object", clock)):
+            message = "WebSocket connect token issuer clock must be callable"
+            raise ImproperlyConfiguredException(detail=message)
+        coerced_store = coerce_store(store, clock=clock, label="WebSocket connect token store")
+        normalized_origins = normalize_allowed_origins(allowed_native_origins, native=True)
+        try:
+            app_ref: Callable[[], Litestar | None] = weakref.ref(app)
+        except TypeError:
+            app_ref = _strong_app_ref(app)
+        object.__setattr__(self, "_app_ref", app_ref)
+        object.__setattr__(self, "store", store)
+        object.__setattr__(self, "_store", coerced_store)
+        object.__setattr__(self, "clock", clock)
+        object.__setattr__(self, "ttl", ttl)
+        object.__setattr__(self, "allowed_native_origins", normalized_origins)
 
-    async def issue(  # noqa: PLR0913 - every security binding remains an explicit keyword
+    @property
+    def app(self) -> Litestar:
+        """Resolve the referenced Litestar application or fail if it was collected."""
+        resolved = self._app_ref()
+        if resolved is None:
+            message = "WebSocket connect token application reference is no longer available"
+            raise ImproperlyConfiguredException(detail=message)
+        return resolved
+
+    async def issue(
         self,
         route_name: str,
         *,
@@ -348,9 +369,11 @@ class WebSocketConnectTokenIssuer:
 
         Raises:
             ImproperlyConfiguredException: If the route name does not resolve to
-                a registered WebSocket handler with a compiled runtime plan.
+                a registered WebSocket handler with a compiled runtime plan, or
+                if the application reference is no longer available.
         """
-        index = self.app.get_handler_index_by_name(route_name)
+        app = self.app
+        index = app.get_handler_index_by_name(route_name)
         if index is None:
             message = f"WebSocket connect token route {route_name!r} does not resolve to a registered WebSocket handler"
             raise ImproperlyConfiguredException(detail=message)
@@ -361,11 +384,13 @@ class WebSocketConnectTokenIssuer:
         if handler.name != route_name:
             message = f"WebSocket connect token route {route_name!r} does not match its registered handler name"
             raise ImproperlyConfiguredException(detail=message)
-        plan = resolve_handler_plan(self.app, handler)
+        plan = resolve_handler_plan(app, handler)
         if plan is None:
             message = f"WebSocket connect token route {route_name!r} has no compiled security runtime plan"
             raise ImproperlyConfiguredException(detail=message)
-        runtime_plan_type = cast("type[object]", import_module("litestar_security.authentication").SecurityRuntimePlan)
+        runtime_plan_type = cast(
+            "type[SecurityRuntimePlan]", import_module("litestar_security.authentication").SecurityRuntimePlan
+        )
         if not isinstance(plan, runtime_plan_type):
             message = f"WebSocket connect token route {route_name!r} has an invalid compiled security runtime plan"
             raise ImproperlyConfiguredException(detail=message)
@@ -376,7 +401,7 @@ class WebSocketConnectTokenIssuer:
             message = "WebSocket connect token native origin must be allowed"
             raise ImproperlyConfiguredException(detail=message)
         service = WebSocketConnectTokenService(
-            store=self.store, clock=self.clock, ttl=ttl if ttl is not None else self.ttl
+            store=self._store, clock=self.clock, ttl=ttl if ttl is not None else self.ttl
         )
         return await service.issue(
             principal=principal,
@@ -389,7 +414,7 @@ class WebSocketConnectTokenIssuer:
         )
 
 
-async def issue_websocket_connect_token(  # noqa: PLR0913 - the helper makes every connect token binding explicit
+async def issue_websocket_connect_token(
     *,
     principal: Principal[Any],
     context: SecurityContext,
@@ -398,7 +423,7 @@ async def issue_websocket_connect_token(  # noqa: PLR0913 - the helper makes eve
     policy_fingerprint: str,
     security_epoch: int,
     restrictions: CredentialRestrictions,
-    store: WebSocketConnectTokenStore,
+    store: Store | _SecurityStore,
     clock: Callable[[], datetime],
     ttl: timedelta = timedelta(seconds=30),
 ) -> IssuedWebSocketConnectToken:
@@ -435,49 +460,129 @@ async def issue_websocket_connect_token(  # noqa: PLR0913 - the helper makes eve
     )
 
 
-def _encode_connect_token_segment(value: bytes) -> str:
-    if not exact_bytes(value):
-        message = "WebSocket connect token entropy is unavailable"
+def _serialize_restrictions(restrictions: CredentialRestrictions) -> dict[str, object]:
+    return {
+        "scopes": sorted(restrictions.scopes) if restrictions.scopes is not None else None,
+        "roles": sorted(restrictions.roles) if restrictions.roles is not None else None,
+        "capabilities": sorted(restrictions.capabilities) if restrictions.capabilities is not None else None,
+        "tenant_ids": sorted(restrictions.tenant_ids) if restrictions.tenant_ids is not None else None,
+        "resources": (
+            [
+                {"resource": permission.resource, "scopes": sorted(permission.scopes)}
+                for permission in sorted(
+                    restrictions.resources,
+                    key=lambda permission: (permission.resource, tuple(sorted(permission.scopes))),
+                )
+            ]
+            if restrictions.resources is not None
+            else None
+        ),
+    }
+
+
+def _serialize_record(record: WebSocketConnectAuthorization) -> bytes:
+    document = {
+        "connect_token_id": record.connect_token_id,
+        "subject_id": record.subject_id,
+        "security_epoch": record.security_epoch,
+        "route_name": record.route_name,
+        "origin": record.origin,
+        "restrictions": _serialize_restrictions(record.restrictions),
+        "policy_fingerprint": record.policy_fingerprint,
+        "issued_at": record.issued_at.isoformat(),
+        "expires_at": record.expires_at.isoformat(),
+        "credential_expires_at": (
+            record.credential_expires_at.isoformat() if record.credential_expires_at is not None else None
+        ),
+    }
+    return json.dumps(document, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _deserialize_str_set(value: object) -> frozenset[str] | None:
+    if value is None:
+        return None
+    if not exact_type(value, list):
+        message = "Invalid restriction string set"
         raise ValueError(message)
-    return encode_base64url(value)
+    items = cast("list[object]", value)
+    if any(not exact_str(item) for item in items):
+        message = "Invalid restriction string set"
+        raise ValueError(message)
+    return frozenset(cast("list[str]", items))
 
 
-def _decode_connect_token_segment(value: object, *, expected_bytes: int, expected_characters: int) -> bytes | None:
-    if (
-        not exact_str(value)
-        or len(value) != expected_characters
-        or any(character not in _BASE64URL_ALPHABET for character in value)
-    ):
+def _deserialize_resources(value: object) -> frozenset[ResourcePermission] | None:
+    if value is None:
         return None
-    try:
-        encoded = value.encode("ascii")
-        decoded = urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
-    except (BinasciiError, UnicodeError, ValueError):  # pragma: no cover - strict alphabet guards decoding
-        return None
-    return decoded if len(decoded) == expected_bytes and _encode_connect_token_segment(decoded) == value else None
+    if not exact_type(value, list):
+        message = "Invalid restriction resources"
+        raise ValueError(message)
+    entries = cast("list[object]", value)
+    permissions: list[ResourcePermission] = []
+    for entry in entries:
+        if not exact_type(entry, dict):
+            message = "Invalid restriction resource entry"
+            raise ValueError(message)
+        entry_map = cast("dict[object, object]", entry)
+        if frozenset(entry_map) != _EXPECTED_RESOURCE_KEYS:
+            message = "Invalid restriction resource entry"
+            raise ValueError(message)
+        resource = entry_map["resource"]
+        scopes = entry_map["scopes"]
+        if not exact_str(resource) or not exact_type(scopes, list):
+            message = "Invalid restriction resource fields"
+            raise ValueError(message)
+        scope_items = cast("list[object]", scopes)
+        if any(not exact_str(scope) for scope in scope_items):
+            message = "Invalid restriction resource fields"
+            raise ValueError(message)
+        permissions.append(ResourcePermission(resource=resource, scopes=frozenset(cast("list[str]", scope_items))))
+    return frozenset(permissions)
 
 
-def _connect_token_digest(connect_token_id: str, secret: str) -> bytes:
-    return sha256(_CONNECT_TOKEN_DOMAIN + connect_token_id.encode("ascii") + b"\x00" + secret.encode("ascii")).digest()
-
-
-def _connect_token_proof(value: object) -> tuple[str, bytes] | None:
+def _deserialize_datetime(value: object) -> datetime:
     if not exact_str(value):
-        return None
-    parts = value.split(".")
-    if len(parts) != _CONNECT_TOKEN_COMPONENTS:
-        return None
-    prefix, connect_token_id, secret = parts
-    if (
-        prefix != _CONNECT_TOKEN_PREFIX
-        or _decode_connect_token_segment(
-            connect_token_id, expected_bytes=_CONNECT_TOKEN_ID_BYTES, expected_characters=_CONNECT_TOKEN_ID_CHARACTERS
-        )
-        is None
-        or _decode_connect_token_segment(
-            secret, expected_bytes=_CONNECT_TOKEN_SECRET_BYTES, expected_characters=_CONNECT_TOKEN_SECRET_CHARACTERS
-        )
-        is None
-    ):
-        return None
-    return connect_token_id, _connect_token_digest(connect_token_id, secret)
+        message = "Invalid timestamp"
+        raise ValueError(message)
+    return datetime.fromisoformat(value)
+
+
+def _deserialize_record(raw: bytes, *, digest: bytes) -> WebSocketConnectAuthorization:
+    document = loads_bounded_json_object(
+        raw, maximum_bytes=_MAXIMUM_CONNECT_TOKEN_PAYLOAD_BYTES, maximum_depth=_MAXIMUM_CONNECT_TOKEN_PAYLOAD_DEPTH
+    )
+    if frozenset(document) != _EXPECTED_RECORD_KEYS:
+        message = "Unexpected connect token payload fields"
+        raise ValueError(message)
+    raw_restrictions = document["restrictions"]
+    if not exact_type(raw_restrictions, dict):
+        message = "Invalid connect token restrictions"
+        raise ValueError(message)
+    restriction_map = cast("dict[object, object]", raw_restrictions)
+    if frozenset(restriction_map) != _EXPECTED_RESTRICTION_KEYS:
+        message = "Invalid connect token restrictions"
+        raise ValueError(message)
+    restrictions = CredentialRestrictions(
+        scopes=_deserialize_str_set(restriction_map["scopes"]),
+        roles=_deserialize_str_set(restriction_map["roles"]),
+        capabilities=_deserialize_str_set(restriction_map["capabilities"]),
+        tenant_ids=_deserialize_str_set(restriction_map["tenant_ids"]),
+        resources=_deserialize_resources(restriction_map["resources"]),
+    )
+    raw_credential_expires_at = document["credential_expires_at"]
+    credential_expires_at = (
+        None if raw_credential_expires_at is None else _deserialize_datetime(raw_credential_expires_at)
+    )
+    return WebSocketConnectAuthorization(
+        connect_token_id=cast("str", document["connect_token_id"]),
+        digest=digest,
+        subject_id=cast("str", document["subject_id"]),
+        security_epoch=cast("int", document["security_epoch"]),
+        route_name=cast("str", document["route_name"]),
+        origin=cast("str", document["origin"]),
+        restrictions=restrictions,
+        policy_fingerprint=cast("str", document["policy_fingerprint"]),
+        issued_at=_deserialize_datetime(document["issued_at"]),
+        expires_at=_deserialize_datetime(document["expires_at"]),
+        credential_expires_at=credential_expires_at,
+    )

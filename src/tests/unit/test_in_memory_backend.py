@@ -5,39 +5,46 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from anyio import create_task_group
+from litestar.stores.base import Store
+from litestar.stores.memory import MemoryStore
 
-import litestar_security.testing as testing_module
 from litestar_security.accounts import (
+    VIABLE_LOGIN_KINDS,
+    AccountStore,
     CreateRefreshFamilyCommand,
     CreateSessionCommand,
-    LocalAccountCapabilities,
-    LoginMethod,
-    MFALoginChallenge,
-    NativeSessionStore,
-    NotificationCommand,
+    CredentialState,
+    CredentialStore,
+    InvitationStore,
+    LocalAccountState,
     PasswordChangeStatus,
-    PasswordResetStatus,
-    PurposeTokenCodec,
     RefreshPreflightOutcome,
     RefreshRotationStatus,
-    RefreshTokenFamilyStore,
+    RefreshStore,
     RefreshTokenProof,
     RegistrationCommand,
     RegistrationStatus,
-    RegistrationStore,
     RevokeLoginMethodStatus,
     RotateRefreshCommand,
     SecurityEvent,
-    StepUpGrantState,
-    TokenIssue,
-    TokenPurpose,
-    UserVerification,
+    SessionStore,
     VerificationStatus,
-    WebAuthnChallenge,
 )
+from litestar_security.providers import HTTPOutcome
 from litestar_security.providers.api_key import APIKeyState
-from litestar_security.providers.oauth import OAuthOperation, OAuthTransaction, SecretStr
-from litestar_security.testing import InMemorySecurityBackend
+from litestar_security.testing import (
+    FakeClock,
+    FakeOAuthHTTPTransport,
+    InMemoryInvitationStore,
+    InMemorySecurityBackend,
+    InMemorySessionStore,
+    assert_account_store_conformance,
+    assert_credential_store_conformance,
+    assert_invitation_store_conformance,
+    assert_refresh_store_conformance,
+    assert_security_store_conformance,
+    assert_session_store_conformance,
+)
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
 _INVITATION_ID = "invitation_aWlpaWlpaWlpaWlpaWlpaQ"
@@ -57,17 +64,30 @@ def _event(operation: str = "test") -> SecurityEvent:
 
 
 async def _register(backend: InMemorySecurityBackend, identifier: str = "user@example.com") -> str:
-    result = await backend.accounts.register(
-        RegistrationCommand(normalized_identifier=identifier),
-        "test-hash",
-        invitation_digest=None,
-        verification=None,
-        now=_NOW,
-        event=_event(),
+    result = await backend.accounts.create_account(
+        RegistrationCommand(normalized_identifier=identifier), verified=True, now=_NOW, event=_event()
     )
     assert result.status is RegistrationStatus.CREATED
     assert result.account is not None
     return result.account.account_id
+
+
+def _credential(
+    account_id: str,
+    kind: str,
+    credential_id: str,
+    *,
+    lookup_key: str | None = None,
+    data: dict[str, object] | None = None,
+) -> CredentialState:
+    return CredentialState(
+        credential_id=credential_id,
+        account_id=account_id,
+        kind=kind,  # type: ignore[arg-type]
+        data={"value": credential_id} if data is None else data,
+        created_at=_NOW,
+        lookup_key=lookup_key,
+    )
 
 
 def test_in_memory_backend_defaults_are_deterministic_and_isolated() -> None:
@@ -79,166 +99,272 @@ def test_in_memory_backend_defaults_are_deterministic_and_isolated() -> None:
     assert first.entropy(4) == second.entropy(4) == bytes(range(4))
     assert first.password_hash == second.password_hash
     assert first.api_keys is not second.api_keys
-    assert first.mfa is not second.mfa
+    assert first.credentials is not second.credentials
+    assert first.sessions is not second.sessions
+    assert first.refresh_tokens is not second.refresh_tokens
+    assert first.invitations is not second.invitations
+    assert first.store is not second.store
 
 
-def test_in_memory_backend_exposes_full_local_account_store() -> None:
-    backend = InMemorySecurityBackend()
-    store: LocalAccountCapabilities[object] = backend.accounts
-
-    assert isinstance(store, LocalAccountCapabilities)
-    assert isinstance(store, NativeSessionStore)
-    assert isinstance(store, RefreshTokenFamilyStore)
-    assert isinstance(store, RegistrationStore)
-
-
-async def test_local_account_store_consumes_invitations_only_with_successful_registration() -> None:
+def test_in_memory_backend_exposes_unified_stores_and_config_kwargs() -> None:
     backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    invitation = TokenIssue(
-        token_id=_INVITATION_ID,
-        digest=b"i" * 32,
-        purpose=TokenPurpose.INVITATION,
-        account_id="invitation",
-        expires_at=_NOW + timedelta(hours=1),
-        maximum_attempts=2,
-    )
-    notification = NotificationCommand("invite", "test@example.com", "secret", _NOW + timedelta(hours=1))
-    await backend.accounts.issue(invitation, notification, event=_event())
-    with pytest.raises(ValueError, match="purpose-token identifier collision"):
-        await backend.accounts.issue(replace(invitation, digest=b"z" * 32), notification, event=_event())
 
-    missing = await backend.accounts.register(
-        RegistrationCommand(normalized_identifier="missing@example.com"),
-        "test-hash",
-        invitation_digest=b"x" * 32,
-        verification=None,
-        now=_NOW,
-        event=_event(),
-    )
-    created = await backend.accounts.register(
-        RegistrationCommand(normalized_identifier="user@example.com"),
-        "test-hash",
-        invitation_digest=invitation.digest,
-        verification=None,
-        now=_NOW,
-        event=_event(),
-    )
+    assert isinstance(backend.accounts, AccountStore)
+    assert isinstance(backend.credentials, CredentialStore)
+    assert isinstance(backend.sessions, SessionStore)
+    assert isinstance(backend.refresh_tokens, RefreshStore)
+    assert isinstance(backend.invitations, InvitationStore)
+    assert isinstance(backend.store, Store)
+    assert isinstance(backend.store, MemoryStore)
+    assert backend.security_config_kwargs() == {
+        "accounts": backend.accounts,
+        "credentials": backend.credentials,
+        "sessions": backend.sessions,
+        "refresh_tokens": backend.refresh_tokens,
+        "invitations": backend.invitations,
+        "store": backend.store,
+    }
 
-    second_invitation = TokenIssue(
-        token_id=_SECOND_INVITATION_ID,
-        digest=b"j" * 32,
-        purpose=TokenPurpose.INVITATION,
-        account_id="invitation",
-        expires_at=_NOW + timedelta(hours=1),
-        maximum_attempts=2,
-    )
-    await backend.accounts.issue(second_invitation, notification, event=_event())
-    duplicate = await backend.accounts.register(
-        RegistrationCommand(normalized_identifier="user@example.com"),
-        "test-hash",
-        invitation_digest=second_invitation.digest,
-        verification=None,
-        now=_NOW,
-        event=_event(),
-    )
-    later = await backend.accounts.register(
-        RegistrationCommand(normalized_identifier="later@example.com"),
-        "test-hash",
-        invitation_digest=second_invitation.digest,
-        verification=None,
-        now=_NOW,
-        event=_event(),
-    )
 
-    assert missing.status is RegistrationStatus.INVALID_INVITATION
+async def test_in_memory_account_store_seed_and_lifecycle_outcomes() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    seeded = backend.accounts.seed_account(account_id="acct-seed", normalized_identifier="seed@example.com")
+    assert await backend.accounts.find_for_login("seed@example.com") == seeded
+    assert await backend.accounts.get_by_id("acct-seed") == seeded
+    assert await backend.accounts.current_epoch("acct-seed") == 1
+    with pytest.raises(ValueError, match="collision"):
+        backend.accounts.seed_account(account_id="acct-seed", normalized_identifier="other@example.com")
+    with pytest.raises(ValueError, match="already exists"):
+        backend.accounts.seed_account(account_id="acct-other", normalized_identifier="seed@example.com")
+
+    created = await backend.accounts.create_account(
+        RegistrationCommand(normalized_identifier="new@example.com", display_name="New"),
+        verified=False,
+        now=_NOW,
+        event=_event(),
+    )
     assert created.status is RegistrationStatus.CREATED
-    assert duplicate.status is RegistrationStatus.DUPLICATE
-    assert later.status is RegistrationStatus.CREATED
+    assert created.account is not None
+    assert not created.account.verified
+    assert (
+        await backend.accounts.mark_verified("missing", now=_NOW, event=_event())
+    ).status is VerificationStatus.INVALID
+    verified = await backend.accounts.mark_verified(created.account.account_id, now=_NOW, event=_event())
+    assert verified.status is VerificationStatus.CONSUMED
+    assert (
+        await backend.accounts.bump_epoch("missing", expected_epoch=1, event=_event())
+    ).status is PasswordChangeStatus.NOT_FOUND
+    assert (
+        await backend.accounts.bump_epoch(created.account.account_id, expected_epoch=9, event=_event())
+    ).status is PasswordChangeStatus.CONFLICT
+    bumped = await backend.accounts.bump_epoch(created.account.account_id, expected_epoch=1, event=_event())
+    assert bumped.status is PasswordChangeStatus.CHANGED
+    assert bumped.security_epoch == 2
 
-
-async def test_local_account_store_rejects_registration_verification_token_collisions_before_writes() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    delivery = PurposeTokenCodec(pepper=b"p" * 32, entropy=lambda length: b"v" * length).issue(
-        TokenPurpose.VERIFICATION,
-        now=_NOW,
-        lifetime=timedelta(hours=1),
-        template="verify",
-        destination="test@example.com",
+    fixed_backend = InMemorySecurityBackend(
+        clock=lambda: _NOW, identifiers=lambda _namespace, _sequence: "account-fixed"
     )
-    issue, notification = delivery.bind("existing-account")
-    await backend.accounts.issue(issue, notification, event=_event())
+    fixed_backend.accounts.seed_account(
+        LocalAccountState(
+            account_id="account-fixed",
+            normalized_identifier="first@example.com",
+            display_name=None,
+            active=True,
+            verified=True,
+            security_epoch=1,
+        )
+    )
+    with pytest.raises(ValueError, match="account identifier collision"):
+        await fixed_backend.accounts.create_account(
+            RegistrationCommand(normalized_identifier="second@example.com"), verified=True, now=_NOW, event=_event()
+        )
 
-    with pytest.raises(ValueError, match="purpose-token identifier collision"):
-        await backend.accounts.register(
-            RegistrationCommand(normalized_identifier="collision@example.com"),
-            "test-hash",
-            invitation_digest=None,
-            verification=delivery,
-            now=_NOW,
+
+async def test_in_memory_credential_store_final_method_password_and_totp() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    account_id = await _register(backend)
+    password = _credential(account_id, "password", "primary")
+    totp = _credential(account_id, "totp", "totp-1")
+    assert await backend.credentials.create(password, event=_event())
+    assert await backend.credentials.create(totp, event=_event())
+
+    assert (
+        await backend.credentials.remove(account_id, "totp", "totp-1", event=_event())
+    ).status is RevokeLoginMethodStatus.REVOKED
+    assert (
+        await backend.credentials.remove(account_id, "password", "primary", event=_event())
+    ).status is RevokeLoginMethodStatus.FINAL_METHOD
+    assert await backend.credentials.get(account_id, "password", "primary") == password
+
+
+async def test_in_memory_credential_store_final_method_passkey_and_oauth() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    account_id = await _register(backend)
+    passkey = _credential(account_id, "passkey", "pk-1", lookup_key="pk-lookup")
+    oauth = _credential(account_id, "oauth", "oauth-1", lookup_key="https://issuer.example|sub-1")
+    assert await backend.credentials.create(passkey, event=_event())
+    assert await backend.credentials.create(oauth, event=_event())
+
+    assert (
+        await backend.credentials.remove(account_id, "oauth", "oauth-1", event=_event())
+    ).status is RevokeLoginMethodStatus.REVOKED
+    assert (
+        await backend.credentials.remove(account_id, "passkey", "pk-1", event=_event())
+    ).status is RevokeLoginMethodStatus.FINAL_METHOD
+    assert await backend.credentials.get_by_id("oauth", "oauth-1") is None
+    assert await backend.credentials.get_by_id("passkey", "pk-1") == passkey
+
+
+async def test_in_memory_credential_store_concurrent_final_method_removal() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    account_id = await _register(backend)
+    assert await backend.credentials.create(_credential(account_id, "password", "primary"), event=_event())
+    assert await backend.credentials.create(
+        _credential(account_id, "passkey", "pk-1", lookup_key="pk-lookup"), event=_event()
+    )
+    outcomes: list[RevokeLoginMethodStatus] = []
+
+    async def remove(kind: str, credential_id: str) -> None:
+        result = await backend.credentials.remove(
+            account_id,
+            kind,  # type: ignore[arg-type]
+            credential_id,
+            event=_event(),
+        )
+        outcomes.append(result.status)
+
+    async with create_task_group() as task_group:
+        task_group.start_soon(remove, "password", "primary")
+        task_group.start_soon(remove, "passkey", "pk-1")
+
+    assert sorted(status.value for status in outcomes) == [
+        RevokeLoginMethodStatus.FINAL_METHOD.value,
+        RevokeLoginMethodStatus.REVOKED.value,
+    ]
+    surviving = [
+        item for item in await backend.credentials.list_for_account(account_id) if item.kind in VIABLE_LOGIN_KINDS
+    ]
+    assert len(surviving) == 1
+
+
+async def test_in_memory_credential_store_get_by_id_and_replace_additional() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    account_id = await _register(backend)
+    other_id = await _register(backend, "other@example.com")
+    oauth = _credential(account_id, "oauth", "oauth-1", lookup_key="issuer|sub-1")
+    passkey = _credential(account_id, "passkey", "pk-1", lookup_key="pk-lookup-1")
+    totp = _credential(account_id, "totp", "totp-1")
+    recovery = _credential(account_id, "recovery_set", "default", data={"codes": ("c1",)})
+    updated_recovery = replace(recovery, data={"codes": ("c2",)})
+    password = _credential(account_id, "password", "primary")
+    other_password = _credential(other_id, "password", "primary")
+
+    assert await backend.credentials.create(oauth, event=_event())
+    assert await backend.credentials.create(passkey, event=_event())
+    assert await backend.credentials.create(password, event=_event())
+    assert await backend.credentials.get_by_id("oauth", "oauth-1") == oauth
+    assert await backend.credentials.get_by_id("passkey", "pk-1") == passkey
+    assert await backend.credentials.get_by_id("oauth", "missing") is None
+    assert await backend.credentials.get_by_id("password", "primary") == password
+    assert await backend.credentials.create(other_password, event=_event())
+    assert await backend.credentials.get_by_id("password", "primary") is None
+
+    assert await backend.credentials.create(totp, additional=(recovery,), replace_additional=True, event=_event())
+    assert not await backend.credentials.create(
+        totp, replace_existing=False, additional=(updated_recovery,), replace_additional=True, event=_event()
+    )
+    assert await backend.credentials.get(account_id, "recovery_set", "default") == recovery
+    assert await backend.credentials.create(
+        totp, replace_existing=True, additional=(updated_recovery,), replace_additional=True, event=_event()
+    )
+    assert await backend.credentials.get(account_id, "recovery_set", "default") == updated_recovery
+
+
+async def test_in_memory_credential_store_compare_and_update_and_global_indexes() -> None:
+    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+    account_id = await _register(backend)
+    other_id = await _register(backend, "other@example.com")
+    first = _credential(account_id, "passkey", "pk-1", lookup_key="lookup-a")
+    second = _credential(other_id, "passkey", "pk-2", lookup_key="lookup-b")
+    assert await backend.credentials.create(first, event=_event())
+    assert await backend.credentials.create(second, event=_event())
+    assert not await backend.credentials.create(
+        _credential(other_id, "passkey", "pk-3", lookup_key="lookup-a"), event=_event()
+    )
+    assert not await backend.credentials.create(
+        _credential(other_id, "passkey", "pk-1", lookup_key="lookup-c"), event=_event()
+    )
+    assert not await backend.credentials.compare_and_update(
+        account_id,
+        "passkey",
+        "pk-1",
+        expected_version=0,
+        updated=replace(first, version=1, lookup_key="lookup-b"),
+        event=_event(),
+    )
+    updated = replace(first, version=1, lookup_key="lookup-a2")
+    assert await backend.credentials.compare_and_update(
+        account_id, "passkey", "pk-1", expected_version=0, updated=updated, event=_event()
+    )
+    assert await backend.credentials.get_by_lookup("passkey", "lookup-a") is None
+    assert await backend.credentials.get_by_lookup("passkey", "lookup-a2") == updated
+    with pytest.raises(ValueError, match="target account_id"):
+        await backend.credentials.compare_and_update(
+            account_id,
+            "passkey",
+            "pk-1",
+            expected_version=1,
+            updated=replace(updated, account_id=other_id),
             event=_event(),
         )
 
-    assert await backend.accounts.find_for_login("collision@example.com") is None
 
-
-@pytest.mark.parametrize(
-    ("purpose", "result_status"),
-    [(TokenPurpose.VERIFICATION, VerificationStatus.USED), (TokenPurpose.RECOVERY, PasswordResetStatus.USED)],
-)
-async def test_local_account_store_burns_purpose_tokens_after_failed_attempt_limit(
-    purpose: TokenPurpose, result_status: VerificationStatus | PasswordResetStatus
-) -> None:
+async def test_in_memory_session_store_external_sid_revocation_and_resolver() -> None:
     backend = InMemorySecurityBackend(clock=lambda: _NOW)
     account_id = await _register(backend)
-    issue = TokenIssue(
-        token_id=("verification" if purpose is TokenPurpose.VERIFICATION else "recovery") + "_aWlpaWlpaWlpaWlpaWlpaQ",
-        digest=b"t" * 32,
-        purpose=purpose,
-        account_id=account_id,
-        expires_at=_NOW + timedelta(hours=1),
-        maximum_attempts=2,
-        issued_security_epoch=1 if purpose is TokenPurpose.RECOVERY else None,
-    )
-    notification = NotificationCommand("token", "test@example.com", "secret", _NOW + timedelta(hours=1))
-    await backend.accounts.issue(issue, notification, event=_event())
-
-    if purpose is TokenPurpose.VERIFICATION:
-        await backend.accounts.consume_and_verify(issue.token_id, b"x" * 32, now=_NOW, event=_event())
-        await backend.accounts.consume_and_verify(issue.token_id, b"x" * 32, now=_NOW, event=_event())
-        result = await backend.accounts.consume_and_verify(issue.token_id, issue.digest, now=_NOW, event=_event())
-    else:
-        await backend.accounts.consume_and_reset(issue.token_id, b"x" * 32, "new", now=_NOW, event=_event())
-        await backend.accounts.consume_and_reset(issue.token_id, b"x" * 32, "new", now=_NOW, event=_event())
-        result = await backend.accounts.consume_and_reset(issue.token_id, issue.digest, "new", now=_NOW, event=_event())
-
-    assert result.status is result_status
-
-
-async def test_local_account_store_filters_expired_sessions_using_its_clock() -> None:
-    current = [_NOW]
-    backend = InMemorySecurityBackend(clock=lambda: current[0])
-    account_id = await _register(backend)
-    command = CreateSessionCommand(
-        session_id="c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M",
+    first = CreateSessionCommand(
+        session_id=_SESSION_ID,
         binding_id="sb_aWlpaWlpaWlpaWlpaWlpaQ",
         binding_digest=b"b" * 32,
         account_id=account_id,
         security_epoch=1,
         created_at=_NOW,
         authenticated_at=_NOW,
-        expires_at=_NOW + timedelta(minutes=1),
+        expires_at=_NOW + timedelta(hours=1),
+        external_provider="oidc",
+        external_issuer="https://issuer.example",
+        external_subject="sub-1",
+        external_sid="sid-1",
     )
-    await backend.accounts.create(command, event=_event())
-    assert await backend.accounts.touch(command.session_id, now=command.expires_at) is None
-    current[0] = command.expires_at
+    second = replace(first, session_id=_SECOND_SESSION_ID, external_subject="sub-2", external_sid="sid-2")
+    await backend.sessions.create(first, event=_event())
+    await backend.sessions.create(second, event=_event())
 
-    assert await backend.accounts.get(command.session_id) is None
-    assert await backend.accounts.list_for_account(account_id) == ()
-    assert await backend.accounts.touch(command.session_id, now=_NOW) is None
+    resolved = await backend.sessions.resolve_user_auth_session(first.session_id, account_id, now=_NOW)
+    assert resolved is not None
+    assert resolved.session.external_sid == "sid-1"
+    assert resolved.account.account_id == account_id
+    assert (
+        await backend.sessions.revoke_by_external_sid(provider="oidc", issuer="https://issuer.example", event=_event())
+        == 0
+    )
+    assert (
+        await backend.sessions.revoke_by_external_sid(
+            provider="oidc", issuer="https://issuer.example", external_sid="sid-1", event=_event()
+        )
+        == 1
+    )
+    assert await backend.sessions.get(first.session_id) is None
+    assert await backend.sessions.get(second.session_id) is not None
+
+    unpaired = InMemorySessionStore(clock=lambda: _NOW)
+    with pytest.raises(RuntimeError, match="InMemoryAccountStore"):
+        await unpaired.resolve_user_auth_session(second.session_id, account_id, now=_NOW)
 
 
-async def test_local_account_store_rejects_session_identifier_collisions_before_mutation() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW)
+async def test_in_memory_session_store_filters_expired_and_rejects_collisions() -> None:
+    current = [_NOW]
+    backend = InMemorySecurityBackend(clock=lambda: current[0])
     account_id = await _register(backend)
     existing = CreateSessionCommand(
         session_id=_SESSION_ID,
@@ -248,153 +374,39 @@ async def test_local_account_store_rejects_session_identifier_collisions_before_
         security_epoch=1,
         created_at=_NOW,
         authenticated_at=_NOW,
-        expires_at=_NOW + timedelta(hours=1),
+        expires_at=_NOW + timedelta(minutes=1),
     )
     prior = replace(existing, session_id=_SECOND_SESSION_ID)
-    await backend.accounts.create(existing, event=_event())
-    await backend.accounts.create(prior, event=_event())
-
+    await backend.sessions.create(existing, event=_event())
+    await backend.sessions.create(prior, event=_event())
     with pytest.raises(ValueError, match="session identifier collision"):
-        await backend.accounts.create(existing, event=_event())
+        await backend.sessions.create(existing, event=_event())
     with pytest.raises(ValueError, match="session identifier collision"):
-        await backend.accounts.rebind(prior.session_id, existing, event=_event())
+        await backend.sessions.rebind(prior.session_id, existing, event=_event())
 
-    assert await backend.accounts.get(existing.session_id) is not None
-    assert await backend.accounts.get(prior.session_id) is not None
+    assert await backend.sessions.touch(existing.session_id, now=existing.expires_at) is None
+    current[0] = existing.expires_at
+    assert await backend.sessions.get(existing.session_id) is None
+    assert await backend.sessions.list_for_account(account_id) == ()
+    assert await backend.sessions.touch(existing.session_id, now=_NOW) is None
 
 
-async def test_local_account_store_reports_missing_conflicting_and_final_method_transitions() -> None:
+async def test_in_memory_invitation_store_consume_and_release() -> None:
     backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    missing = "account-missing"
+    digest = b"i" * 32
+    backend.invitations.seed(digest, expires_at=_NOW + timedelta(hours=1))
+    assert await backend.invitations.consume(digest, now=_NOW, event=_event())
+    assert not await backend.invitations.consume(digest, now=_NOW, event=_event())
 
-    assert await backend.accounts.get_password_state(missing) is None
-    assert not await backend.accounts.compare_and_replace_password(missing, "old", "test-hash-2", event=_event())
-    assert (
-        await backend.accounts.replace_password_and_bump_epoch(missing, "test-hash-2", expected_epoch=1, event=_event())
-    ).status is PasswordChangeStatus.NOT_FOUND
+    await backend.invitations.release(digest)
+    assert await backend.invitations.consume(digest, now=_NOW, event=_event())
 
-    account_id = await _register(backend)
-    assert not await backend.accounts.compare_and_replace_password(account_id, "wrong", "new", event=_event())
-    conflict = await backend.accounts.replace_password_and_bump_epoch(
-        account_id, "test-hash-2", expected_epoch=2, event=_event()
-    )
-    changed = await backend.accounts.replace_password_and_bump_epoch(
-        account_id, "test-hash-2", expected_epoch=1, event=_event()
-    )
-    assert conflict.status is PasswordChangeStatus.CONFLICT
-    assert changed.status is PasswordChangeStatus.CHANGED
-    state = await backend.accounts.get_password_state(account_id)
-    assert state is not None
-    assert state.security_epoch == 2
-
-    primary = LoginMethod("password", "password", _NOW)
-    secondary = LoginMethod("passkey", "passkey", _NOW)
-    await backend.accounts.register_login_method(account_id, primary, event=_event())
-    assert (
-        await backend.accounts.revoke_login_method(account_id, "missing", event=_event())
-    ).status is RevokeLoginMethodStatus.NOT_FOUND
-    assert (
-        await backend.accounts.revoke_login_method(account_id, primary.method_id, event=_event())
-    ).status is RevokeLoginMethodStatus.FINAL_METHOD
-    await backend.accounts.register_login_method(account_id, secondary, event=_event())
-    assert (
-        await backend.accounts.revoke_login_method(account_id, primary.method_id, event=_event())
-    ).status is RevokeLoginMethodStatus.REVOKED
+    expired_digest = b"e" * 32
+    backend.invitations.seed(expired_digest, expires_at=_NOW)
+    assert not await backend.invitations.consume(expired_digest, now=_NOW, event=_event())
 
 
-async def test_local_account_store_rejects_duplicate_generated_account_identifiers_and_binds_verification() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW, identifiers=lambda _namespace, _sequence: "account-fixed")
-    delivery = PurposeTokenCodec(pepper=b"p" * 32, entropy=lambda length: b"v" * length).issue(
-        TokenPurpose.VERIFICATION,
-        now=_NOW,
-        lifetime=timedelta(hours=1),
-        template="verify",
-        destination="test@example.com",
-    )
-    created = await backend.accounts.register(
-        RegistrationCommand(normalized_identifier="first@example.com"),
-        "test-hash",
-        invitation_digest=None,
-        verification=delivery,
-        now=_NOW,
-        event=_event(),
-    )
-
-    assert created.account is not None
-    assert not created.account.verified
-    with pytest.raises(ValueError, match="account identifier collision"):
-        await backend.accounts.register(
-            RegistrationCommand(normalized_identifier="second@example.com"),
-            "test-hash",
-            invitation_digest=None,
-            verification=None,
-            now=_NOW,
-            event=_event(),
-        )
-
-
-async def test_in_memory_one_time_challenge_stores_burn_invalid_presentations() -> None:
-    expires_at = _NOW + timedelta(minutes=1)
-    webauthn = WebAuthnChallenge(
-        challenge_digest=b"c" * 32,
-        binding_digest=b"b" * 32,
-        purpose="register",
-        account_id="account-1",
-        rp_id="example.test",
-        origins=("https://example.test",),
-        user_verification=UserVerification.REQUIRED,
-        algorithms=(-7,),
-        expires_at=expires_at,
-    )
-    backend = InMemorySecurityBackend()
-    await backend.challenges.put(webauthn)
-    assert (
-        await backend.challenges.consume(b"c" * 32, binding_digest=b"wrong" * 7 + b"!", purpose="register", now=_NOW)
-    ) is None
-
-    mfa = MFALoginChallenge(
-        challenge_digest=b"m" * 32,
-        account_id="account-1",
-        security_epoch=1,
-        client_key=None,
-        issued_at=_NOW,
-        expires_at=expires_at,
-    )
-    await backend.mfa_login.put(mfa)
-    assert await backend.mfa_login.consume(b"m" * 32, account_id="other", security_epoch=1, now=_NOW) is None
-
-    step_up = StepUpGrantState(
-        grant_digest=b"g" * 32,
-        transport_digest=b"t" * 32,
-        principal_id="account-1",
-        security_epoch=1,
-        purpose="transfer",
-        methods=frozenset({"totp"}),
-        traits=frozenset(),
-        authenticated_at=_NOW,
-        expires_at=expires_at,
-    )
-    await backend.step_up.put(step_up)
-    assert (
-        await backend.step_up.consume(
-            b"g" * 32, principal_id="account-1", security_epoch=1, purpose="other", transport_digest=b"t" * 32, now=_NOW
-        )
-    ) is None
-
-
-async def test_in_memory_oidc_logout_reference_rejects_missing_and_replayed_mappings() -> None:
-    store = testing_module.InMemoryOIDCSessionLogoutStore(
-        session_mappings=(("provider", "issuer", "subject", "sid"),),
-        frontchannel_bindings={("provider", "issuer", "sid"): "binding"},
-    )
-
-    assert await store.revoke_frontchannel("provider", "issuer", "missing", binding="binding", now=_NOW) is None
-    assert await store.revoke_frontchannel("provider", "issuer", "sid", binding="wrong", now=_NOW) is None
-    assert await store.revoke_frontchannel("provider", "issuer", "sid", binding="binding", now=_NOW) == 1
-    assert await store.revoke_frontchannel("provider", "issuer", "sid", binding="binding", now=_NOW) is None
-
-
-async def test_local_account_store_keeps_refresh_families_revoked_and_does_not_rotate_expired_tokens() -> None:
+async def test_in_memory_refresh_store_rotation_replay_and_epoch_checks() -> None:
     backend = InMemorySecurityBackend(clock=lambda: _NOW)
     account_id = await _register(backend)
     create = CreateRefreshFamilyCommand(
@@ -413,7 +425,7 @@ async def test_local_account_store_keeps_refresh_families_revoked_and_does_not_r
         account_id=account_id,
         family_id=create.family_id,
         security_epoch=1,
-        successor_id="rt_ampqampqampqampqampqag",
+        successor_id=_REFRESH_SUCCESSOR_ID,
         successor_digest=b"s" * 32,
         successor_expires_at=_NOW + timedelta(minutes=2),
         family_expires_at=create.family_expires_at,
@@ -421,12 +433,14 @@ async def test_local_account_store_keeps_refresh_families_revoked_and_does_not_r
         receipt_expires_at=_NOW + timedelta(seconds=30),
         idempotency_digest=b"k" * 32,
     )
-    assert await backend.accounts.create_family(create, event=_event())
-    assert (await backend.accounts.rotate(rotate, now=_NOW, event=_event())).status is RefreshRotationStatus.ROTATED
-    replay = await backend.accounts.prepare_rotation(
+    assert await backend.refresh_tokens.create_family(create, event=_event())
+    assert (
+        await backend.refresh_tokens.rotate(rotate, now=_NOW, event=_event())
+    ).status is RefreshRotationStatus.ROTATED
+    replay = await backend.refresh_tokens.prepare_rotation(
         RefreshTokenProof(create.token_id, create.token_digest), b"x" * 32, now=_NOW, event=_event()
     )
-    after_revoke = await backend.accounts.prepare_rotation(
+    after_revoke = await backend.refresh_tokens.prepare_rotation(
         RefreshTokenProof(create.token_id, create.token_digest), rotate.idempotency_digest, now=_NOW, event=_event()
     )
 
@@ -435,235 +449,43 @@ async def test_local_account_store_keeps_refresh_families_revoked_and_does_not_r
     assert isinstance(after_revoke, RefreshPreflightOutcome)
     assert after_revoke.status is RefreshRotationStatus.REVOKED
 
-    expired_backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    expired_account_id = await _register(expired_backend)
-    expired_create = replace(create, account_id=expired_account_id)
-    expired_rotate = replace(rotate, account_id=expired_account_id)
-    assert await expired_backend.accounts.create_family(expired_create, event=_event())
-    expired = await expired_backend.accounts.rotate(expired_rotate, now=_NOW + timedelta(hours=2), event=_event())
-
-    assert expired.status is RefreshRotationStatus.EXPIRED
-    assert not isinstance(
-        await expired_backend.accounts.prepare_rotation(
-            RefreshTokenProof(expired_create.token_id, expired_create.token_digest), None, now=_NOW, event=_event()
-        ),
-        RefreshPreflightOutcome,
-    )
-
-
-async def test_local_account_store_rejects_refresh_identifier_collisions_before_mutation() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    account_id = await _register(backend)
-    create = CreateRefreshFamilyCommand(
-        token_id=_REFRESH_ID,
-        token_digest=b"d" * 32,
-        account_id=account_id,
-        family_id="rf_a2tra2tra2tra2tra2traw",
-        security_epoch=1,
-        created_at=_NOW,
-        token_expires_at=_NOW + timedelta(hours=1),
-        family_expires_at=_NOW + timedelta(hours=2),
-    )
-    assert await backend.accounts.create_family(create, event=_event())
-    assert not await backend.accounts.create_family(
-        replace(create, family_id="rf_bm5ubm5ubm5ubm5ubm5ubg"), event=_event()
-    )
-    assert not await backend.accounts.create_family(replace(create, token_id=_REFRESH_SUCCESSOR_ID), event=_event())
-
-    successor = replace(
-        create, token_id=_REFRESH_SUCCESSOR_ID, token_digest=b"s" * 32, family_id="rf_bm5ubm5ubm5ubm5ubm5ubg"
-    )
-    assert await backend.accounts.create_family(successor, event=_event())
-    rotation = RotateRefreshCommand(
-        token_id=create.token_id,
-        token_digest=create.token_digest,
-        account_id=account_id,
-        family_id=create.family_id,
-        security_epoch=1,
-        successor_id=successor.token_id,
-        successor_digest=b"x" * 32,
-        successor_expires_at=_NOW + timedelta(hours=1),
-        family_expires_at=create.family_expires_at,
-        sealed_receipt=b"receipt",
-        receipt_expires_at=_NOW + timedelta(seconds=30),
-    )
-
-    assert (await backend.accounts.rotate(rotation, now=_NOW, event=_event())).status is RefreshRotationStatus.INVALID
-    assert not isinstance(
-        await backend.accounts.prepare_rotation(
-            RefreshTokenProof(create.token_id, create.token_digest), None, now=_NOW, event=_event()
-        ),
-        RefreshPreflightOutcome,
-    )
-
-
-async def test_local_account_store_preserves_purpose_token_terminal_outcomes() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    account_id = await _register(backend)
-    notification = NotificationCommand("token", "test@example.com", "secret", _NOW + timedelta(hours=1))
-    verification = TokenIssue(
-        token_id="verification_aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106 - non-secret lookup ID
-        digest=b"v" * 32,
-        purpose=TokenPurpose.VERIFICATION,
-        account_id=account_id,
-        expires_at=_NOW + timedelta(hours=1),
-        maximum_attempts=2,
-    )
-    expired = replace(
-        verification,
-        token_id="verification_ampqampqampqampqampqag",  # noqa: S106 - non-secret lookup ID
-        expires_at=_NOW,
-    )
-    await backend.accounts.issue(verification, notification, event=_event())
-    await backend.accounts.issue(expired, notification, event=_event())
-    await backend.accounts.issue_absent()
-
-    missing = await backend.accounts.consume_and_verify("missing", b"x", now=_NOW, event=_event())
-    expired_result = await backend.accounts.consume_and_verify(
-        expired.token_id, expired.digest, now=_NOW, event=_event()
-    )
-    consumed = await backend.accounts.consume_and_verify(
-        verification.token_id, verification.digest, now=_NOW, event=_event()
-    )
-    replayed = await backend.accounts.consume_and_verify(
-        verification.token_id, verification.digest, now=_NOW, event=_event()
-    )
-    assert missing.status is VerificationStatus.INVALID
-    assert expired_result.status is VerificationStatus.EXPIRED
-    assert consumed.status is VerificationStatus.CONSUMED
-    assert replayed.status is VerificationStatus.USED
-
-    recovery = TokenIssue(
-        token_id="recovery_aWlpaWlpaWlpaWlpaWlpaQ",  # noqa: S106 - non-secret lookup ID
-        digest=b"r" * 32,
-        purpose=TokenPurpose.RECOVERY,
-        account_id=account_id,
-        expires_at=_NOW + timedelta(hours=1),
-        maximum_attempts=2,
-        issued_security_epoch=1,
-    )
-    await backend.accounts.issue(recovery, notification, event=_event())
-    reset = await backend.accounts.consume_and_reset(
-        recovery.token_id, recovery.digest, "new-hash", now=_NOW, event=_event()
-    )
-
-    assert reset.status is PasswordResetStatus.RESET
-    assert reset.security_epoch == 2
-    replayed_reset = await backend.accounts.consume_and_reset(
-        recovery.token_id, recovery.digest, "new-hash", now=_NOW, event=_event()
-    )
-    assert replayed_reset.status is PasswordResetStatus.USED
-
-    expired_recovery = replace(
-        recovery,
-        token_id="recovery_ampqampqampqampqampqag",  # noqa: S106 - non-secret lookup ID
-        digest=b"e" * 32,
-        expires_at=_NOW,
-    )
-    stale_recovery = replace(
-        recovery,
-        token_id="recovery_bm5ubm5ubm5ubm5ubm5ubg",  # noqa: S106 - non-secret lookup ID
-        digest=b"s" * 32,
-    )
-    orphaned_verification = replace(
-        verification,
-        token_id="verification_bm5ubm5ubm5ubm5ubm5ubg",  # noqa: S106 - non-secret lookup ID
-        digest=b"o" * 32,
-        account_id="missing-account",
-    )
-    await backend.accounts.issue(expired_recovery, notification, event=_event())
-    await backend.accounts.issue(stale_recovery, notification, event=_event())
-    await backend.accounts.issue(orphaned_verification, notification, event=_event())
-
-    assert (
-        await backend.accounts.consume_and_reset(
-            expired_recovery.token_id, expired_recovery.digest, "new-hash", now=_NOW, event=_event()
-        )
-    ).status is PasswordResetStatus.EXPIRED
-    assert (
-        await backend.accounts.consume_and_reset(
-            stale_recovery.token_id, stale_recovery.digest, "new-hash", now=_NOW, event=_event()
-        )
-    ).status is PasswordResetStatus.CONFLICT
-    assert (
-        await backend.accounts.consume_and_verify(
-            orphaned_verification.token_id, orphaned_verification.digest, now=_NOW, event=_event()
-        )
-    ).status is VerificationStatus.INVALID
-
-
-async def test_local_account_store_updates_and_revokes_owned_sessions() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    account_id = await _register(backend)
-    command = CreateSessionCommand(
-        session_id=_SESSION_ID,
-        binding_id="sb_aWlpaWlpaWlpaWlpaWlpaQ",
-        binding_digest=b"b" * 32,
-        account_id=account_id,
-        security_epoch=1,
-        created_at=_NOW,
-        authenticated_at=_NOW,
-        expires_at=_NOW + timedelta(hours=1),
-    )
-    successor = replace(command, session_id=_SECOND_SESSION_ID)
-    await backend.accounts.create(command, event=_event())
-    await backend.accounts.create(successor, event=_event())
-
-    touched = await backend.accounts.touch(command.session_id, now=_NOW + timedelta(minutes=1))
-    assert touched is not None
-    assert touched.last_seen_at == _NOW + timedelta(minutes=1)
-    assert not await backend.accounts.revoke_session_for_account("other", command.session_id, event=_event())
-    assert await backend.accounts.revoke_session_for_account(account_id, command.session_id, event=_event())
-    await backend.accounts.create(command, event=_event())
-    assert await backend.accounts.revoke_other_sessions(account_id, successor.session_id, event=_event()) == 1
-    assert await backend.accounts.revoke_sessions_for_account(account_id, event=_event()) == 1
-    assert await backend.accounts.rebind("missing", command, event=_event()) is None
-    await backend.accounts.create(command, event=_event())
-    rebound = await backend.accounts.rebind(command.session_id, successor, event=_event())
-    assert rebound is not None
-    assert rebound.session_id == successor.session_id
-
-
-async def test_local_account_store_refresh_revocation_and_epoch_outcomes() -> None:
-    backend = InMemorySecurityBackend(clock=lambda: _NOW)
-    account_id = await _register(backend)
-    command = CreateRefreshFamilyCommand(
-        token_id=_REFRESH_ID,
-        token_digest=b"d" * 32,
-        account_id=account_id,
-        family_id="rf_a2tra2tra2tra2tra2traw",
-        security_epoch=1,
-        created_at=_NOW,
-        token_expires_at=_NOW + timedelta(hours=1),
-        family_expires_at=_NOW + timedelta(hours=2),
-    )
-    second = replace(
-        command, token_id=_REFRESH_SUCCESSOR_ID, token_digest=b"s" * 32, family_id="rf_bm5ubm5ubm5ubm5ubm5ubg"
-    )
-    assert await backend.accounts.create_family(command, event=_event())
-    assert await backend.accounts.create_family(second, event=_event())
-    assert not await backend.accounts.revoke_token_for_account(
-        "other", command.token_id, command.token_digest, event=_event()
-    )
-    assert await backend.accounts.revoke_token(command.token_id, command.token_digest, event=_event())
-    assert not await backend.accounts.revoke_family(command.family_id, event=_event())
-    assert await backend.accounts.revoke_for_account(account_id, event=_event()) == 1
-
     epoch_backend = InMemorySecurityBackend(clock=lambda: _NOW)
     epoch_account_id = await _register(epoch_backend, "epoch@example.com")
-    current = replace(command, account_id=epoch_account_id)
-    assert await epoch_backend.accounts.create_family(current, event=_event())
+    current = replace(create, account_id=epoch_account_id)
+    assert await epoch_backend.refresh_tokens.create_family(current, event=_event())
     assert (
-        await epoch_backend.accounts.replace_password_and_bump_epoch(
-            epoch_account_id, "later-hash", expected_epoch=1, event=_event()
-        )
+        await epoch_backend.accounts.bump_epoch(epoch_account_id, expected_epoch=1, event=_event())
     ).status is PasswordChangeStatus.CHANGED
-    prepared = await epoch_backend.accounts.prepare_rotation(
+    prepared = await epoch_backend.refresh_tokens.prepare_rotation(
         RefreshTokenProof(current.token_id, current.token_digest), None, now=_NOW, event=_event()
     )
-
     assert isinstance(prepared, RefreshPreflightOutcome)
     assert prepared.status is RefreshRotationStatus.EPOCH_MISMATCH
+
+
+async def test_unified_store_conformance_suites() -> None:
+    clock = FakeClock(_NOW)
+
+    def seeded_refresh_store() -> RefreshStore:
+        backend = InMemorySecurityBackend(clock=clock)
+        backend.accounts.seed_account(account_id="conformance-account", normalized_identifier="c1@example.com")
+        backend.accounts.seed_account(account_id="conformance-other", normalized_identifier="c2@example.com")
+        return backend.refresh_tokens
+
+    async def seed_invitation(store: InvitationStore, digest: bytes, expires_at: datetime) -> None:
+        assert isinstance(store, InMemoryInvitationStore)
+        store.seed(digest, expires_at=expires_at)
+
+    await assert_security_store_conformance(lambda: InMemorySecurityBackend(clock=clock).store, clock=clock)
+    await assert_security_store_conformance(lambda: InMemorySecurityBackend(clock=clock).store)
+    await assert_security_store_conformance(MemoryStore)
+    await assert_account_store_conformance(lambda: InMemorySecurityBackend(clock=clock).accounts, now=_NOW)
+    await assert_credential_store_conformance(lambda: InMemorySecurityBackend(clock=clock).credentials, now=_NOW)
+    await assert_session_store_conformance(lambda: InMemorySecurityBackend(clock=clock).sessions, now=_NOW)
+    await assert_refresh_store_conformance(seeded_refresh_store, now=_NOW)
+    await assert_invitation_store_conformance(
+        lambda: InMemorySecurityBackend(clock=clock).invitations, seed=seed_invitation, now=_NOW
+    )
 
 
 def test_in_memory_backend_accepts_injected_deterministic_sources() -> None:
@@ -718,7 +540,8 @@ async def test_in_memory_backend_barrier_and_failpoint_are_deterministic() -> No
     completed: list[None] = []
 
     async def create() -> None:
-        completed.append(await backend.api_keys.create(record))
+        await backend.api_keys.create(record)
+        completed.append(None)
 
     async with create_task_group() as task_group:
         task_group.start_soon(create)
@@ -760,11 +583,11 @@ def test_in_memory_backend_rejects_blank_encoded_hash(password_hash: str) -> Non
 
 def test_in_memory_backend_rejects_invalid_source_results() -> None:
     with pytest.raises(ValueError, match="naive"):
-        InMemorySecurityBackend(clock=lambda: datetime(2026, 1, 1)).clock()  # noqa: DTZ001 - invalid clock fixture
+        InMemorySecurityBackend(clock=lambda: datetime(2026, 1, 1)).clock()  # noqa: DTZ001
     with pytest.raises(ValueError, match="identifier factory"):
         InMemorySecurityBackend(identifiers=lambda _namespace, _sequence: "").next_identifier("account")
     with pytest.raises(ValueError, match="identifier factory"):
-        InMemorySecurityBackend(identifiers=lambda _namespace, _sequence: 1).next_identifier(  # type: ignore[arg-type]
+        InMemorySecurityBackend(identifiers=lambda _namespace, _sequence: 1).next_identifier(  # type: ignore[arg-type, return-value]
             "account"
         )
     with pytest.raises(ValueError, match="length"):
@@ -772,7 +595,7 @@ def test_in_memory_backend_rejects_invalid_source_results() -> None:
     with pytest.raises(ValueError, match="entropy factory"):
         InMemorySecurityBackend(entropy=lambda _length: b"").entropy(4)
     with pytest.raises(ValueError, match="entropy factory"):
-        InMemorySecurityBackend(entropy=lambda _length: "bad").entropy(4)  # type: ignore[arg-type]
+        InMemorySecurityBackend(entropy=lambda _length: "bad").entropy(4)  # type: ignore[arg-type, return-value]
 
 
 async def test_in_memory_api_key_store_covers_duplicates_bounded_overlap_and_revoke() -> None:
@@ -808,28 +631,23 @@ async def test_in_memory_backend_controls_can_be_cleared() -> None:
         backend.set_failpoint("api_key.get", object())  # type: ignore[arg-type]
 
 
-async def test_in_memory_backend_default_oauth_protector_round_trips() -> None:
-    backend = InMemorySecurityBackend()
-    transaction = OAuthTransaction(
-        state_digest=b"s" * 32,
-        binding_digest=b"b" * 32,
-        operation=OAuthOperation.LOGIN,
-        provider="example",
-        expected_issuer="https://issuer.example",
-        redirect_uri="https://app.example/callback",
-        return_to="/",
-        requested_scopes=frozenset({"openid"}),
-        pkce_verifier=SecretStr("v" * 43),
-        nonce=SecretStr("n" * 43),
-        expires_at=_NOW + timedelta(minutes=5),
-    )
-    await backend.oauth_transactions.create(transaction)
-
-    consumed = await backend.oauth_transactions.consume(
-        state_digest=transaction.state_digest,
-        binding_digest=transaction.binding_digest,
-        provider=transaction.provider,
-        now=_NOW,
+async def test_fake_oauth_http_transport_records_redacted_requests_and_exhaustion() -> None:
+    transport = FakeOAuthHTTPTransport((HTTPOutcome(status_code=200, body=b"ok"),))
+    outcome = await transport.send(
+        "POST",
+        "https://provider.example/token",
+        headers={"Authorization": "Bearer test-token-placeholder", "Content-Type": "application/x-www-form-urlencoded"},
+        data={"grant_type": "authorization_code", "code": "test-token-placeholder"},
+        maximum_bytes=1024,
     )
 
-    assert consumed == transaction
+    assert outcome.status_code == 200
+    assert outcome.body == b"ok"
+    assert len(transport.requests) == 1
+    assert transport.requests[0].method == "POST"
+    assert transport.requests[0].header_names == frozenset({"content-type"})
+    assert transport.requests[0].form_fields == frozenset({"grant_type", "code"})
+    with pytest.raises(AssertionError, match="exhausted"):
+        await transport.send("GET", "https://provider.example/userinfo", headers={}, maximum_bytes=1024)
+    await transport.aclose()
+    assert transport.closed is True

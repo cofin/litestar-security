@@ -3,14 +3,12 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
-from hmac import compare_digest
 from typing import cast
 
 from litestar_security._internal import exact_bool, strict_trimmed_text
 from litestar_security.authentication import Authenticated
-from litestar_security.config import WorkerLimits
-from litestar_security.providers._internal import raise_config
+from litestar_security.providers._http import HTTPBackend, HTTPTransport, HTTPTransportInput, _bind_default_transport
+from litestar_security.providers._internal import AddressResolver, raise_config
 from litestar_security.providers.jwks import JWKSJWTVerifier, JWKSProvider
 from litestar_security.providers.jwt import JWTClaims, JWTValidationConfig, JWTVerifier
 from litestar_security.providers.oauth import (
@@ -24,8 +22,15 @@ from litestar_security.providers.oauth import (
     ProviderTokenSet,
     SecretStr,
 )
-from litestar_security.providers.oauth._provider import raise_provider
+from litestar_security.providers.oauth._provider import (
+    parse_authentication_methods,
+    parse_authentication_time,
+    raise_provider,
+    validate_authorized_party,
+    validate_nonce,
+)
 from litestar_security.providers.oidc._discovery import OIDCDiscoveryClient, OIDCMetadata
+from litestar_security.workers import WorkerLimits
 
 __all__ = (
     "OIDCProvider",
@@ -41,7 +46,6 @@ _GOOGLE_ISSUER = "https://accounts.google.com"
 _DEFAULT_SCOPES = frozenset({"openid", "email", "profile"})
 _ID_TOKEN_TYPES = frozenset({"jwt"})
 _MAXIMUM_REAUTHENTICATION_AGE = 600
-_MAXIMUM_TIMESTAMP = 253_402_300_799
 _MAXIMUM_TOKEN_BYTES = 16_384
 
 
@@ -173,10 +177,10 @@ class OIDCProvider:
             or self.oauth.config.client_id not in claims.audiences
         ):
             raise_provider()
-        self._validate_authorized_party(
-            raw.get("azp"), audiences=claims.audiences, client_id=self.oauth.config.client_id
+        validate_authorized_party(
+            raw.get("azp"), audiences=claims.audiences, accepted=frozenset({self.oauth.config.client_id})
         )
-        self._validate_nonce(raw.get("nonce"), transaction.nonce)
+        validate_nonce(raw.get("nonce"), transaction.nonce)
         display_name = self._optional_text(raw.get("name"))
         if display_name is None:
             display_name = self._optional_text(raw.get("preferred_username"))
@@ -185,8 +189,8 @@ class OIDCProvider:
         if email_verified and email is None:
             raise_provider()
         acr = self._optional_text(raw.get("acr"))
-        amr = self._authentication_methods(raw.get("amr"))
-        authenticated_at = self._authentication_time(raw.get("auth_time"))
+        amr = parse_authentication_methods(raw.get("amr"))
+        authenticated_at = parse_authentication_time(raw.get("auth_time"))
         return ProviderIdentity(
             provider=self.name,
             issuer=claims.issuer,
@@ -224,50 +228,16 @@ class OIDCProvider:
         """
         await self.oauth.revoke(token, token_type_hint=token_type_hint)
 
+    def _bind_default_transport(self, transport: HTTPTransport) -> None:
+        self.oauth._bind_default_transport(transport)  # noqa: SLF001
+        _bind_default_transport(self.verifier, transport)
+        jwks = getattr(self.verifier, "jwks", None)
+        if jwks is not None:
+            _bind_default_transport(jwks, transport)
+
     async def aclose(self) -> None:
         """Close the owned OAuth transport."""
         await self.oauth.aclose()
-
-    @staticmethod
-    def _validate_authorized_party(value: object, *, audiences: frozenset[str], client_id: str) -> None:
-        if (len(audiences) > 1 and value != client_id) or (value is not None and value != client_id):
-            raise_provider()
-
-    @staticmethod
-    def _validate_nonce(value: object, expected: SecretStr) -> None:
-        if not strict_trimmed_text(value, reject_controls=False):
-            raise_provider()
-        actual_digest = sha256(value.encode()).digest()
-        expected_digest = sha256(expected.get_secret_value().encode()).digest()
-        if not compare_digest(actual_digest, expected_digest):
-            raise_provider()
-
-    @staticmethod
-    def _authentication_methods(value: object) -> tuple[str, ...]:
-        if value is None:
-            return ()
-        methods = cast("list[object] | tuple[object, ...]", value)
-        if (
-            not isinstance(value, (list, tuple))
-            or any(not strict_trimmed_text(method, reject_controls=False) for method in methods)
-            or len(methods) != len(set(cast("list[str] | tuple[str, ...]", methods)))
-        ):
-            raise_provider()
-        return tuple(cast("list[str] | tuple[str, ...]", methods))
-
-    @staticmethod
-    def _authentication_time(value: object) -> datetime | None:
-        if value is None:
-            return None
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise_provider()
-        timestamp = value
-        if not 0 <= timestamp <= _MAXIMUM_TIMESTAMP:
-            raise_provider()
-        try:
-            return datetime.fromtimestamp(timestamp, timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            raise_provider()
 
     @staticmethod
     def _boolean(value: object) -> bool:
@@ -291,7 +261,7 @@ class OIDCProvider:
         return now.astimezone(timezone.utc)
 
 
-async def discover_oidc_provider(  # noqa: PLR0913 - discovery trust inputs remain explicit
+async def discover_oidc_provider(
     *,
     name: str,
     issuer: str,
@@ -303,6 +273,9 @@ async def discover_oidc_provider(  # noqa: PLR0913 - discovery trust inputs rema
     client_auth: OAuthClientAuth = OAuthClientAuth.CLIENT_SECRET_BASIC,
     worker_limits: WorkerLimits | None = None,
     http_policy: OAuthHTTPPolicy | None = None,
+    transport: HTTPTransportInput | None = None,
+    resolver: AddressResolver | None = None,
+    http_backend: HTTPBackend | None = None,
 ) -> OIDCProvider:
     """Discover and construct OIDC over application-owned shared resources.
 
@@ -317,6 +290,9 @@ async def discover_oidc_provider(  # noqa: PLR0913 - discovery trust inputs rema
         client_auth: Token endpoint client authentication method.
         worker_limits: Shared bounded crypto-worker budget.
         http_policy: Bounded OAuth transport policy.
+        transport: Optional test or application transport for the OAuth client.
+        resolver: Optional asynchronous endpoint address resolver for the OAuth client.
+        http_backend: Optional HTTP client backend selector for the OAuth client.
 
     Returns:
         A discovered provider whose OAuth client is owned by the result.
@@ -337,10 +313,13 @@ async def discover_oidc_provider(  # noqa: PLR0913 - discovery trust inputs rema
         scopes=scopes,
         client_auth=client_auth,
         http_policy=http_policy,
+        transport=transport,
+        resolver=resolver,
+        http_backend=http_backend,
     )
 
 
-async def discover_google_oidc_provider(  # noqa: PLR0913 - discovery trust inputs remain explicit
+async def discover_google_oidc_provider(
     *,
     client_id: str,
     client_secret: SecretStr,
@@ -350,6 +329,9 @@ async def discover_google_oidc_provider(  # noqa: PLR0913 - discovery trust inpu
     offline_access: bool = False,
     worker_limits: WorkerLimits | None = None,
     http_policy: OAuthHTTPPolicy | None = None,
+    transport: HTTPTransportInput | None = None,
+    resolver: AddressResolver | None = None,
+    http_backend: HTTPBackend | None = None,
 ) -> OIDCProvider:
     """Discover Google's exact issuer using caller-owned shared resources."""
     metadata, verifier = await _discover_verifier(
@@ -363,10 +345,13 @@ async def discover_google_oidc_provider(  # noqa: PLR0913 - discovery trust inpu
         scopes=scopes,
         offline_access=offline_access,
         http_policy=http_policy,
+        transport=transport,
+        resolver=resolver,
+        http_backend=http_backend,
     )
 
 
-def oidc_provider(  # noqa: PLR0913 - constructor keeps every trust and transport input explicit
+def oidc_provider(
     *,
     name: str,
     client_id: str,
@@ -380,6 +365,9 @@ def oidc_provider(  # noqa: PLR0913 - constructor keeps every trust and transpor
     revocation_endpoint: str | None = None,
     extra_authorization_parameters: Mapping[str, str] | None = None,
     http_policy: OAuthHTTPPolicy | None = None,
+    transport: HTTPTransportInput | None = None,
+    resolver: AddressResolver | None = None,
+    http_backend: HTTPBackend | None = None,
 ) -> OIDCProvider:
     """Construct a generic OIDC provider from validated discovery metadata.
 
@@ -396,6 +384,9 @@ def oidc_provider(  # noqa: PLR0913 - constructor keeps every trust and transpor
         revocation_endpoint: Optional fixed revocation endpoint.
         extra_authorization_parameters: Optional fixed authorization parameters.
         http_policy: Bounded OAuth transport policy.
+        transport: Optional test or application transport for the OAuth client.
+        resolver: Optional asynchronous endpoint address resolver for the OAuth client.
+        http_backend: Optional HTTP client backend selector for the OAuth client.
 
     Returns:
         A configured OIDC lifecycle provider.
@@ -425,11 +416,14 @@ def oidc_provider(  # noqa: PLR0913 - constructor keeps every trust and transpor
             extra_authorization_parameters=extra_authorization_parameters or {},
         ),
         policy=http_policy,
+        transport=transport,
+        resolver=resolver,
+        http_backend=http_backend,
     )
     return OIDCProvider(oauth=oauth, metadata=metadata, verifier=resolved_verifier)
 
 
-def google_oidc_provider(  # noqa: PLR0913 - constructor keeps the provider trust inputs explicit
+def google_oidc_provider(
     *,
     client_id: str,
     client_secret: SecretStr,
@@ -440,6 +434,9 @@ def google_oidc_provider(  # noqa: PLR0913 - constructor keeps the provider trus
     scopes: frozenset[str] = _DEFAULT_SCOPES,
     offline_access: bool = False,
     http_policy: OAuthHTTPPolicy | None = None,
+    transport: HTTPTransportInput | None = None,
+    resolver: AddressResolver | None = None,
+    http_backend: HTTPBackend | None = None,
 ) -> OIDCProvider:
     """Construct Google's pinned OIDC profile.
 
@@ -453,6 +450,9 @@ def google_oidc_provider(  # noqa: PLR0913 - constructor keeps the provider trus
         scopes: Allowed Google scopes.
         offline_access: Request refresh access while the user is absent.
         http_policy: Bounded OAuth transport policy.
+        transport: Optional test or application transport for the OAuth client.
+        resolver: Optional asynchronous endpoint address resolver for the OAuth client.
+        http_backend: Optional HTTP client backend selector for the OAuth client.
 
     Returns:
         The Google OIDC provider.
@@ -474,6 +474,9 @@ def google_oidc_provider(  # noqa: PLR0913 - constructor keeps the provider trus
         revocation_endpoint=metadata.revocation_endpoint,
         extra_authorization_parameters={"access_type": "offline"} if offline_access else None,
         http_policy=http_policy,
+        transport=transport,
+        resolver=resolver,
+        http_backend=http_backend,
     )
     return OIDCProvider(
         oauth=configured.oauth,
@@ -483,7 +486,7 @@ def google_oidc_provider(  # noqa: PLR0913 - constructor keeps the provider trus
     )
 
 
-def keycloak_oidc_provider(  # noqa: PLR0913 - constructor keeps realm trust and client inputs explicit
+def keycloak_oidc_provider(
     *,
     base_url: str,
     realm: str,
@@ -496,6 +499,9 @@ def keycloak_oidc_provider(  # noqa: PLR0913 - constructor keeps realm trust and
     scopes: frozenset[str] = _DEFAULT_SCOPES,
     client_auth: OAuthClientAuth = OAuthClientAuth.CLIENT_SECRET_BASIC,
     http_policy: OAuthHTTPPolicy | None = None,
+    transport: HTTPTransportInput | None = None,
+    resolver: AddressResolver | None = None,
+    http_backend: HTTPBackend | None = None,
 ) -> OIDCProvider:
     """Construct a Keycloak provider pinned to one exact realm issuer.
 
@@ -511,6 +517,9 @@ def keycloak_oidc_provider(  # noqa: PLR0913 - constructor keeps realm trust and
         scopes: Allowed Keycloak scopes.
         client_auth: Token-endpoint client authentication method.
         http_policy: Bounded OAuth transport policy.
+        transport: Optional test or application transport for the OAuth client.
+        resolver: Optional asynchronous endpoint address resolver for the OAuth client.
+        http_backend: Optional HTTP client backend selector for the OAuth client.
 
     Returns:
         The realm-pinned Keycloak OIDC provider.
@@ -537,6 +546,9 @@ def keycloak_oidc_provider(  # noqa: PLR0913 - constructor keeps realm trust and
         scopes=scopes,
         client_auth=client_auth,
         http_policy=http_policy,
+        transport=transport,
+        resolver=resolver,
+        http_backend=http_backend,
     )
 
 

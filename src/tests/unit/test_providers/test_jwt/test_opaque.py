@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -9,6 +10,7 @@ from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
 from litestar_security.context import AuthenticationEvidence
+from litestar_security.providers import _internal as providers_internal
 from litestar_security.providers._internal import JSONValue
 from litestar_security.providers.jwt import (
     OpaqueTokenClaims,
@@ -184,7 +186,7 @@ def test_normalize_opaque_claims_accepts_full_payload_and_userinfo() -> None:
     assert claims.subject == "user-123"
     assert claims.audiences == frozenset({_AUDIENCE})
     assert claims.client_id == _AUDIENCE
-    assert claims.token_id == "tok-1"  # noqa: S105 - test claim identifier, not a secret
+    assert claims.token_id == "tok-1"  # noqa: S105
     assert claims.email == "ada@example.com"
     assert claims.email_verified is True
     assert claims.scopes == frozenset({"openid", "https://www.googleapis.com/auth/userinfo.email"})
@@ -380,3 +382,41 @@ async def test_normalize_opaque_verifier_handles_async_sync_errors_and_close() -
         normalize_opaque_verifier(cast("Any", object()))
     with pytest.raises(ImproperlyConfiguredException, match="WorkerLimits"):
         normalize_opaque_verifier(async_verifier, worker_limits=cast("Any", object()))
+
+
+async def test_normalize_opaque_verifier_uses_network_limiter_and_records_metric() -> None:
+    expected_outcome = InvalidCredentials()
+    workers = WorkerLimits(network_tokens=2, crypto_tokens=1)
+    observations: list[tuple[str, float]] = []
+    borrowed: dict[str, tuple[int, int]] = {}
+
+    class RecordingMetrics:
+        def increment(self, name: str, *, attributes: Mapping[str, str] | None = None) -> None:
+            del name, attributes
+
+        def observe(self, name: str, value: float, *, attributes: Mapping[str, str] | None = None) -> None:
+            del attributes
+            observations.append((name, value))
+
+    class SyncVerifier:
+        def verify(self, token: str, *, now: datetime) -> InvalidCredentials:
+            del token, now
+            borrowed["verify"] = (workers.network_limiter.borrowed_tokens, workers.crypto_limiter.borrowed_tokens)
+            return expected_outcome
+
+        def close(self) -> None:
+            borrowed["close"] = (workers.network_limiter.borrowed_tokens, workers.crypto_limiter.borrowed_tokens)
+
+    wrapped = normalize_opaque_verifier(SyncVerifier(), worker_limits=workers, metrics=RecordingMetrics())
+    assert await wrapped.verify("opaque.token", now=_NOW) == expected_outcome
+    await cast("Any", wrapped).aclose()
+
+    assert borrowed == {"verify": (1, 0), "close": (1, 0)}
+    observed_names = [name for name, _ in observations]
+    assert "security.opaque.verify_duration" in observed_names
+    assert "security.jwt.verify_duration" not in observed_names
+
+
+def test_obsolete_workers_module_and_dynamic_verifier_cache_removed() -> None:
+    assert not hasattr(providers_internal, "DynamicVerifierCache")
+    assert not (Path(providers_internal.__file__).parent / "jwt" / "_workers.py").exists()

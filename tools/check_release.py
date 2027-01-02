@@ -2,25 +2,51 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 from email.parser import BytesParser
 from email.policy import compat32
 from pathlib import Path
 from zipfile import ZipFile
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 ROOT = Path(__file__).parents[1]
-EXPECTED_VERSION = "0.13.0"
+EXPECTED_VERSION = "0.14.0"
 SUPPORTED_PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14")
-DIRECT_DEPENDENCIES = frozenset({
-    "argon2-cffi",
-    "click",
-    "httpx2",
-    "litestar",
-    "pyjwt",
-    "pyotp",
-    "typing-extensions",
-    "webauthn",
-})
+
+
+def dependency_name(requirement: str) -> str:
+    """Extract a normalized distribution name from one metadata requirement.
+
+    Args:
+        requirement: One ``Requires-Dist`` metadata value.
+
+    Returns:
+        The normalized distribution name.
+    """
+    head = requirement.split(";", 1)[0].strip()
+    name = head.split("[", 1)[0].split(" ", 1)[0]
+    for operator in ("<", ">", "=", "!", "~"):
+        name = name.split(operator, 1)[0]
+    return name.lower().replace("_", "-")
+
+
+def _load_direct_dependencies() -> frozenset[str]:
+    """Derive expected distribution dependencies from ``pyproject.toml``."""
+    with (ROOT / "pyproject.toml").open("rb") as handle:
+        data = tomllib.load(handle)
+    project = data["project"]
+    requirements = list(project["dependencies"])
+    for extra_requirements in project.get("optional-dependencies", {}).values():
+        requirements.extend(extra_requirements)
+    return frozenset(dependency_name(requirement) for requirement in requirements)
+
+
+DIRECT_DEPENDENCIES = _load_direct_dependencies()
 SMOKE_SCRIPT = r"""
 import asyncio
 import importlib
@@ -28,13 +54,14 @@ import sys
 from importlib.resources import files
 from pkgutil import walk_packages
 
-from litestar import Litestar, get
+from litestar import Litestar, WebSocket, get, websocket
 from litestar.di import NamedDependency
+from litestar.exceptions import WebSocketDisconnect
 from litestar.openapi.config import OpenAPIConfig
 from litestar.testing import TestClient
 
 import litestar_security
-from litestar_security import Principal, SecurityConfig, SecurityPlugin
+from litestar_security import Principal, SecurityConfig, SecurityPlugin, required
 from litestar_security.providers.api_key import APIKeyClaims, APIKeyConfig
 from litestar_security.testing import (
     InMemorySecurityBackend,
@@ -47,10 +74,19 @@ for module in walk_packages(litestar_security.__path__, "litestar_security."):
         importlib.import_module(module.name)
 
 assert "pytest" not in sys.modules
-assert litestar_security.__version__ == "0.13.0"
+assert "httpx2" not in sys.modules
+assert litestar_security.__version__ == "0.14.0"
 assert files("litestar_security").joinpath("py.typed").is_file()
 assert StoreConformanceFactories is not None
 assert assert_security_backend_conformance is not None
+
+def _unwrap_disconnect(exc: BaseException) -> WebSocketDisconnect:
+    children = getattr(exc, "exceptions", None)
+    if children is not None:
+        assert len(children) == 1, children
+        return _unwrap_disconnect(children[0])
+    assert isinstance(exc, WebSocketDisconnect), exc
+    return exc
 
 class Resolver:
     async def resolve(self, claims: APIKeyClaims) -> Principal[object]:
@@ -64,16 +100,33 @@ issued = asyncio.run(api_key.build()[2].issue(subject_id="release-actor"))
 async def protected(principal: NamedDependency[Principal[object]]) -> dict[str, str]:
     return {"principal": principal.id or ""}
 
+@websocket("/ws", auth=required())
+async def ws_protected(socket: WebSocket, principal: NamedDependency[Principal[object]]) -> None:
+    await socket.accept()
+    await socket.send_json({"principal": principal.id or ""})
+    await socket.close()
+
 app = Litestar(
-    route_handlers=[protected],
-    openapi_config=OpenAPIConfig(title="Release smoke", version="0.13.0"),
+    route_handlers=[protected, ws_protected],
+    openapi_config=OpenAPIConfig(title="Release smoke", version="0.14.0"),
     plugins=[SecurityPlugin(SecurityConfig(api_key=api_key))],
 )
 with TestClient(app) as client:
     response = client.get("/protected", headers={"X-API-Key": issued.value})
+    with client.websocket_connect("/ws", headers={"X-API-Key": issued.value}) as socket:
+        ws_payload = socket.receive_json()
+    disconnect = None
+    try:
+        with client.websocket_connect("/ws"):
+            pass
+    except BaseException as exc:
+        disconnect = _unwrap_disconnect(exc)
 
 assert response.status_code == 200, response.text
 assert response.json() == {"principal": "release-actor"}
+assert ws_payload == {"principal": "release-actor"}
+assert disconnect is not None
+assert disconnect.code == 4401, disconnect.code
 assert app.openapi_schema.paths["/protected"].get.security == [{"APIKey": []}]
 """
 
@@ -101,28 +154,12 @@ def run(*command: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> s
         The completed process.
     """
     try:
-        return subprocess.run(  # noqa: S603 - every executable and argument is repository-controlled
+        return subprocess.run(  # noqa: S603
             command, cwd=cwd, env=env, check=True, text=True, capture_output=True
         )
     except subprocess.CalledProcessError as error:
         message = f"Command failed: {' '.join(command)}\n{error.stdout}\n{error.stderr}"
         raise RuntimeError(message) from error
-
-
-def dependency_name(requirement: str) -> str:
-    """Extract a normalized distribution name from one metadata requirement.
-
-    Args:
-        requirement: One ``Requires-Dist`` metadata value.
-
-    Returns:
-        The normalized distribution name.
-    """
-    head = requirement.split(";", 1)[0].strip()
-    name = head.split("[", 1)[0].split(" ", 1)[0]
-    for operator in ("<", ">", "=", "!", "~"):
-        name = name.split(operator, 1)[0]
-    return name.lower().replace("_", "-")
 
 
 def inspect_wheel(wheel: Path) -> None:
@@ -167,7 +204,7 @@ def smoke_wheel(
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if lower_bound:
         run("uv", "pip", "install", "--python", str(python), "litestar==2.25.0")
-    run("uv", "pip", "install", "--python", str(python), f"{wheel}[argon2,cli,mfa,oauth,passkeys]", "litestar[cli]")
+    run("uv", "pip", "install", "--python", str(python), f"{wheel}[argon2,cli,httpx,mfa,passkeys]", "litestar[cli]")
     run(str(python), "-I", "-c", SMOKE_SCRIPT, cwd=workspace, env=clean_environment)
     cli = environment / ("Scripts/litestar.exe" if os.name == "nt" else "bin/litestar")
     result = run(str(cli), "security", "--version", cwd=workspace, env=clean_environment)

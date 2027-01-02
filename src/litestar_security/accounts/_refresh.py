@@ -60,13 +60,20 @@ from litestar_security.context import AuthenticationEvidence
 
 if TYPE_CHECKING:
     from litestar_security.accounts._access_tokens import LocalAccessTokenIssuer
+    from litestar_security.accounts._stores import AccountStore
+
+    class _RefreshAccountLookup(Protocol["UserT"]):
+        async def get_by_id(self, account_id: str) -> "LocalAccountState[UserT] | None": ...
+
+        async def current_epoch(self, account_id: str) -> int | None: ...
+
 
 __all__ = (
     "REFRESH_RESPONSE_HEADERS",
     "CreateRefreshFamilyCommand",
     "RefreshPreflightOutcome",
     "RefreshRotationOutcome",
-    "RefreshTokenFamilyStore",
+    "RefreshStore",
     "RefreshTokenService",
     "RotateRefreshCommand",
 )
@@ -112,12 +119,7 @@ class CreateRefreshFamilyCommand:
             or not valid_security_epoch(self.security_epoch)
             or not created_at < token_expires_at <= family_expires_at
             or any(not valid_refresh_scope(scope) for scope in self.scopes)
-            or (
-                self.evidence is not None
-                and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime store boundary
-                    self.evidence, AuthenticationEvidence
-                )
-            )
+            or (self.evidence is not None and not isinstance(self.evidence, AuthenticationEvidence))
         ):
             msg = "Refresh family creation command is invalid"
             raise ValueError(msg)
@@ -176,12 +178,7 @@ class RotateRefreshCommand:
                 and (self.idempotency_digest.__class__ is not bytes or len(self.idempotency_digest) != DIGEST_BYTES)
             )
             or any(not valid_refresh_scope(scope) for scope in self.scopes)
-            or (
-                self.evidence is not None
-                and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime store boundary
-                    self.evidence, AuthenticationEvidence
-                )
-            )
+            or (self.evidence is not None and not isinstance(self.evidence, AuthenticationEvidence))
         ):
             msg = "Refresh rotation command or security epoch is invalid"
             raise ValueError(msg)
@@ -251,7 +248,7 @@ class RefreshPreflightOutcome:
 
 
 @runtime_checkable
-class RefreshTokenFamilyStore(Protocol):
+class RefreshStore(Protocol):
     """Atomic strict refresh-family rotation and revocation boundary."""
 
     async def create_family(self, command: CreateRefreshFamilyCommand, *, event: "SecurityEvent") -> bool:
@@ -376,8 +373,8 @@ class RefreshTokenFamilyStore(Protocol):
 class RefreshTokenService(Generic[UserT]):
     """Issue, strictly rotate, and revoke opaque local refresh families."""
 
-    accounts: object = field(repr=False)
-    store: RefreshTokenFamilyStore = field(repr=False)
+    accounts: "AccountStore[UserT] | _RefreshAccountLookup[UserT]" = field(repr=False)
+    store: RefreshStore = field(repr=False)
     codec: RefreshTokenCodec = field(repr=False)
     receipts: RefreshReceiptSealer = field(repr=False)
     access_tokens: "LocalAccessTokenIssuer[UserT]" = field(repr=False)
@@ -403,8 +400,8 @@ class RefreshTokenService(Generic[UserT]):
         ):
             msg = "Refresh token accounts must provide account and epoch lookup"
             raise ImproperlyConfiguredException(detail=msg)
-        if not isinstance(object.__getattribute__(self, "store"), RefreshTokenFamilyStore):
-            msg = "Refresh token store must implement RefreshTokenFamilyStore"
+        if not isinstance(object.__getattribute__(self, "store"), RefreshStore):
+            msg = "Refresh token store must implement RefreshStore"
             raise ImproperlyConfiguredException(detail=msg)
         if self.codec.__class__ is not RefreshTokenCodec:
             msg = "Refresh token codec must be RefreshTokenCodec"
@@ -429,7 +426,7 @@ class RefreshTokenService(Generic[UserT]):
             msg = "Refresh token clock and ID factories must be callable"
             raise ImproperlyConfiguredException(detail=msg)
 
-    async def issue(  # noqa: PLR0911 - preserve explicit sanitized outcomes
+    async def issue(  # noqa: PLR0911
         self,
         account: "LocalAccountState[UserT]",
         *,
@@ -450,16 +447,12 @@ class RefreshTokenService(Generic[UserT]):
             issued for, or ``VerificationUnavailable`` when a dependency failed.
         """
         account_value: object = account
-        if (
-            not isinstance(account_value, LocalAccountState)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            or not account_value.active
-            or not account_value.verified
-        ):
+        if not isinstance(account_value, LocalAccountState) or not account_value.active or not account_value.verified:
             return InvalidCredentials()
         try:
             issued_at = aware_utc_time(self.clock() if now is None else now)
             current_epoch = await cast("Any", self.accounts).current_epoch(account_value.account_id)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not valid_security_epoch(current_epoch) or current_epoch != account_value.security_epoch:
             return InvalidCredentials()
@@ -470,7 +463,7 @@ class RefreshTokenService(Generic[UserT]):
             access: object = await self.access_tokens.issue(
                 account_value, scopes=normalized_scopes, evidence=evidence, now=issued_at
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not isinstance(access, LocalAccessToken):
             return self._narrow_access_token_failure(access)
@@ -478,7 +471,7 @@ class RefreshTokenService(Generic[UserT]):
             refresh = self.codec.issue()
             family_id = self.family_ids()
             if not valid_identifier(family_id, prefix=REFRESH_FAMILY_PREFIX):
-                raise ValueError  # noqa: TRY301 - customization failure is sanitized below
+                raise ValueError  # noqa: TRY301
             family_expires_at = issued_at + self.absolute_lifetime
             token_expires_at = min(issued_at + self.idle_lifetime, family_expires_at)
             command = CreateRefreshFamilyCommand(
@@ -503,7 +496,7 @@ class RefreshTokenService(Generic[UserT]):
                     family_id=family_id,
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if created is not True:
             return VerificationUnavailable()
@@ -511,7 +504,7 @@ class RefreshTokenService(Generic[UserT]):
             access_token=access.access_token, refresh_token=refresh.refresh_token, expires_in=access.expires_in
         )
 
-    async def rotate(  # noqa: C901, PLR0911, PLR0912 - security state machine remains explicit
+    async def rotate(  # noqa: C901, PLR0911, PLR0912
         self,
         refresh_token: str,
         *,
@@ -563,7 +556,7 @@ class RefreshTokenService(Generic[UserT]):
                     rotated_at, operation=REFRESH_PREPARE, outcome=OUTCOME_ATTEMPTED, account_id=None, family_id=None
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if isinstance(prepared, RefreshReceiptReplay):
             account_result = await self._resolve_account(prepared.context)
@@ -578,9 +571,7 @@ class RefreshTokenService(Generic[UserT]):
             )
         if isinstance(prepared, RefreshPreflightOutcome):
             return InvalidCredentials()
-        if not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            prepared, RefreshFamilyContext
-        ):
+        if not isinstance(prepared, RefreshFamilyContext):
             return VerificationUnavailable()
         if invalid_idempotency:
             return InvalidCredentials()
@@ -595,7 +586,7 @@ class RefreshTokenService(Generic[UserT]):
             access: object = await self.access_tokens.issue(
                 account, scopes=prepared.scopes, evidence=prepared.evidence, now=rotated_at
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not isinstance(access, LocalAccessToken):
             return self._narrow_access_token_failure(access)
@@ -640,9 +631,9 @@ class RefreshTokenService(Generic[UserT]):
                     family_id=prepared.family_id,
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
-        if not isinstance(result_value, RefreshRotationOutcome):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+        if not isinstance(result_value, RefreshRotationOutcome):
             return VerificationUnavailable()
         result = result_value
         if result.status not in {RefreshRotationStatus.ROTATED, RefreshRotationStatus.IDEMPOTENT_REPLAY}:
@@ -680,7 +671,7 @@ class RefreshTokenService(Generic[UserT]):
                     occurred_at, operation=REFRESH_REVOKE, outcome=OUTCOME_REVOKED, account_id=None, family_id=None
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return revoked if revoked.__class__ is bool else VerificationUnavailable()
 
@@ -717,7 +708,7 @@ class RefreshTokenService(Generic[UserT]):
                     family_id=None,
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return revoked if revoked.__class__ is bool else VerificationUnavailable()
 
@@ -727,7 +718,7 @@ class RefreshTokenService(Generic[UserT]):
         try:
             account = await cast("Any", self.accounts).get_by_id(context.account_id)
             current_epoch = await cast("Any", self.accounts).current_epoch(context.account_id)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if (
             not isinstance(account, LocalAccountState)
@@ -755,7 +746,7 @@ class RefreshTokenService(Generic[UserT]):
                     family_id=context.family_id,
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         return InvalidCredentials() if revoked is True else VerificationUnavailable()
 

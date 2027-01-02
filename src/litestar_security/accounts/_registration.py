@@ -6,15 +6,15 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.base import Store
 
+from litestar_security._store import _SecurityStore, coerce_store
 from litestar_security.accounts._internal import aware_utc_time, new_event_id, strict_text, utc_now
 from litestar_security.accounts._operations import (
     OUTCOME_CREATED,
-    OUTCOME_ISSUED,
     OUTCOME_VERIFIED,
     REGISTRATION,
     VERIFICATION_CONSUME,
-    VERIFICATION_ISSUE,
     VERIFICATION_RESEND,
 )
 from litestar_security.accounts._passwords import PasswordHasher, PasswordPolicy, PasswordPolicyDecision
@@ -37,14 +37,25 @@ from litestar_security.accounts._records import (
     lifecycle_event,
     normalize_identifier,
 )
-from litestar_security.accounts._recovery import check_identifier_rate_limit, validate_lifecycle_configuration
+from litestar_security.accounts._recovery import (
+    VerificationTokenRecord,
+    build_password_credential,
+    check_identifier_rate_limit,
+    consume_store_token,
+    encode_verification_record,
+    safe_notify,
+    validate_lifecycle_configuration,
+)
 from litestar_security.accounts._stores import (
-    AccountLookup,
+    AccountStore,
+    CredentialStore,
+    InvitationStore,
+    NotifyCallback,
     RegistrationPolicy,
-    RegistrationStore,
-    VerificationTokenStore,
+    is_async_callback,
 )
 from litestar_security.authentication import VerificationUnavailable
+from litestar_security.workers import run_shielded
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,17 +65,22 @@ __all__ = ("RegistrationService", "VerificationTokenService")
 
 UserT = TypeVar("UserT")
 _VERIFICATION_TOKEN_LIFETIME = timedelta(hours=24)
+_VERIFY_NAMESPACE = "verify"
 _LOGGER = getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
 class RegistrationService(Generic[UserT]):
-    """Apply policy and commit one atomic enumeration-resistant registration."""
+    """Apply policy and commit one enumeration-resistant registration."""
 
-    accounts: RegistrationStore[UserT] = field(repr=False)
-    hasher: PasswordHasher = field(repr=False)
+    accounts: AccountStore[UserT] = field(repr=False)
+    credentials: CredentialStore = field(repr=False)
+    store: Store | _SecurityStore = field(repr=False)
     tokens: PurposeTokenCodec = field(repr=False)
+    hasher: PasswordHasher = field(repr=False)
     registration: RegistrationPolicy
+    invitations: InvitationStore | None = field(default=None, repr=False)
+    on_notify: NotifyCallback | None = field(default=None, repr=False)
     password_policy: PasswordPolicy = field(default_factory=PasswordPolicy)
     verification_lifetime: timedelta = _VERIFICATION_TOKEN_LIFETIME
     verification_attempts: int = DEFAULT_TOKEN_ATTEMPTS
@@ -73,24 +89,38 @@ class RegistrationService(Generic[UserT]):
     normalizer: "Callable[[str], str]" = field(default=normalize_identifier, repr=False, compare=False)
     event_ids: "Callable[[], str]" = field(default=new_event_id, repr=False, compare=False)
     rate_limits: RateLimitGuard | None = field(default=None, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate the selected registration policy and injected boundaries."""
         validate_rate_limits(self.rate_limits, name="Registration service")
-        accounts_value: object = object.__getattribute__(self, "accounts")
-        hasher_value: object = object.__getattribute__(self, "hasher")
-        tokens_value: object = object.__getattribute__(self, "tokens")
-        if not isinstance(accounts_value, RegistrationStore):
-            msg = "Registration service accounts must implement RegistrationStore"
+        if not isinstance(object.__getattribute__(self, "accounts"), AccountStore):
+            msg = "Registration service accounts must implement AccountStore"
             raise ImproperlyConfiguredException(detail=msg)
-        if not isinstance(hasher_value, PasswordHasher):
-            msg = "Registration service hasher must implement PasswordHasher"
+        if not isinstance(object.__getattribute__(self, "credentials"), CredentialStore):
+            msg = "Registration service credentials must implement CredentialStore"
             raise ImproperlyConfiguredException(detail=msg)
-        if tokens_value.__class__ is not PurposeTokenCodec:
+        if object.__getattribute__(self, "tokens").__class__ is not PurposeTokenCodec:
             msg = "Registration service tokens must be PurposeTokenCodec"
+            raise ImproperlyConfiguredException(detail=msg)
+        if not isinstance(object.__getattribute__(self, "hasher"), PasswordHasher):
+            msg = "Registration service hasher must implement PasswordHasher"
             raise ImproperlyConfiguredException(detail=msg)
         if self.registration.__class__ is not RegistrationPolicy or self.registration.mode is RegistrationMode.DISABLED:
             msg = "Registration service requires an enabled RegistrationPolicy"
+            raise ImproperlyConfiguredException(detail=msg)
+        invitations_value: object = object.__getattribute__(self, "invitations")
+        if self.registration.mode is RegistrationMode.INVITE_ONLY and not isinstance(
+            invitations_value, InvitationStore
+        ):
+            msg = "Invite-only registration service requires an InvitationStore"
+            raise ImproperlyConfiguredException(detail=msg)
+        if invitations_value is not None and not isinstance(invitations_value, InvitationStore):
+            msg = "Registration service invitations must implement InvitationStore"
+            raise ImproperlyConfiguredException(detail=msg)
+        on_notify_value: object = object.__getattribute__(self, "on_notify")
+        if on_notify_value is not None and not is_async_callback(on_notify_value):
+            msg = "Registration service on_notify must be an async callback"
             raise ImproperlyConfiguredException(detail=msg)
         validate_lifecycle_configuration(
             lifetime=self.verification_lifetime,
@@ -101,8 +131,11 @@ class RegistrationService(Generic[UserT]):
             event_ids=self.event_ids,
             name="Registration service",
         )
+        object.__setattr__(
+            self, "_store", coerce_store(self.store, clock=self.clock, label="Registration service store")
+        )
 
-    async def register(  # noqa: PLR0911, PLR0913 - one named input per registration policy input; explicit outcomes
+    async def register(  # noqa: C901, PLR0911, PLR0912
         self,
         identifier: str,
         password: str,
@@ -119,11 +152,11 @@ class RegistrationService(Generic[UserT]):
         | RateLimited
         | VerificationUnavailable
     ):
-        """Hash and pass one complete candidate registration to the atomic store.
+        """Hash and commit one candidate registration across unified durable stores.
 
-        The hash and the atomic ``register`` call both run unconditionally, so
-        the constant-time obligation for a taken versus a new identifier lives
-        in the application's :meth:`RegistrationStore.register` implementation.
+        Under ``INVITE_ONLY``, a duplicate signup releases the claimed invitation
+        under a shielded cancel scope so the invitation remains usable by another
+        identifier without creating credentials or notifying.
 
         Args:
             identifier: The submitted identifier, normalized before use.
@@ -151,11 +184,13 @@ class RegistrationService(Generic[UserT]):
             return limited
         try:
             password_result = self.password_policy.check(password, normalized_identifier=normalized_identifier)
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
         if not password_result.accepted:
             return password_result
         invitation_digest: bytes | None = None
+        invitation_claimed = False
+        invitations = self.invitations
         if self.registration.mode is RegistrationMode.INVITE_ONLY:
             invitation = self.tokens.proof(invitation_token, expected_purpose=TokenPurpose.INVITATION)
             if invitation is None:
@@ -163,21 +198,72 @@ class RegistrationService(Generic[UserT]):
             invitation_digest = invitation.digest
         try:
             password_hash = await self.hasher.hash(password)
-            verification = self._verification_plan(normalized_identifier, occurred_at)
-            event = lifecycle_event(self.event_ids, occurred_at, operation=REGISTRATION, outcome=OUTCOME_CREATED)
-            result = await self.accounts.register(
+            if invitation_digest is not None:
+                if invitations is None:
+                    return VerificationUnavailable()
+                claimed = await invitations.consume(
+                    invitation_digest,
+                    now=occurred_at,
+                    event=lifecycle_event(self.event_ids, occurred_at, operation=REGISTRATION, outcome=OUTCOME_CREATED),
+                )
+                if not claimed:
+                    return InvalidInvitation()
+                invitation_claimed = True
+            outcome = await self.accounts.create_account(
                 RegistrationCommand(normalized_identifier=normalized_identifier, display_name=display_name),
-                password_hash,
-                invitation_digest=invitation_digest,
-                verification=verification,
+                verified=not self.registration.require_verification,
                 now=occurred_at,
-                event=event,
+                event=lifecycle_event(self.event_ids, occurred_at, operation=REGISTRATION, outcome=OUTCOME_CREATED),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
+            if invitation_claimed and invitations is not None and invitation_digest is not None:
+                await _shielded_release_invitation(invitations, invitation_digest)
             return VerificationUnavailable()
-        if result.status is RegistrationStatus.INVALID_INVITATION:
+        if outcome.status is RegistrationStatus.DUPLICATE:
+            if invitation_claimed and invitations is not None and invitation_digest is not None:
+                await _shielded_release_invitation(invitations, invitation_digest)
+            return LifecycleAccepted()
+        if outcome.status is RegistrationStatus.INVALID_INVITATION:
+            if invitation_claimed and invitations is not None and invitation_digest is not None:
+                await _shielded_release_invitation(invitations, invitation_digest)
             return InvalidInvitation()
+        account = outcome.account
+        if account is None:
+            return VerificationUnavailable()
+        try:
+            created = await self.credentials.create(
+                build_password_credential(account.account_id, password_hash, occurred_at),
+                event=lifecycle_event(
+                    self.event_ids,
+                    occurred_at,
+                    operation=REGISTRATION,
+                    outcome=OUTCOME_CREATED,
+                    account_id=account.account_id,
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            return VerificationUnavailable()
+        if not created:
+            return VerificationUnavailable()
+        if self.registration.require_verification:
+            await self._issue_and_notify_verification(normalized_identifier, account.account_id, occurred_at)
         return LifecycleAccepted()
+
+    async def _issue_and_notify_verification(
+        self, normalized_identifier: str, account_id: str, occurred_at: datetime
+    ) -> None:
+        try:
+            verification = self._verification_plan(normalized_identifier, occurred_at)
+            if verification is None:
+                return
+            payload = encode_verification_record(verification.issue, account_id)
+            stored = await self._store.put(
+                _VERIFY_NAMESPACE, verification.issue.token_id, payload, ttl=self.verification_lifetime, overwrite=False
+            )
+            if stored:
+                await safe_notify(self.on_notify, verification.notification)
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Verification token request failed")  # noqa: TRY400
 
     async def _check_rate_limit(
         self, normalized_identifier: str, client_key: str | None
@@ -203,11 +289,12 @@ class RegistrationService(Generic[UserT]):
 
 @dataclass(frozen=True, slots=True)
 class VerificationTokenService(Generic[UserT]):
-    """Issue generic verification resends and atomically consume confirmations."""
+    """Issue generic verification resends and consume confirmations via a Litestar ``Store``."""
 
-    accounts: AccountLookup[UserT] = field(repr=False)
-    store: VerificationTokenStore = field(repr=False)
+    accounts: AccountStore[UserT] = field(repr=False)
+    store: Store | _SecurityStore = field(repr=False)
     tokens: PurposeTokenCodec = field(repr=False)
+    on_notify: NotifyCallback | None = field(default=None, repr=False)
     lifetime: timedelta = _VERIFICATION_TOKEN_LIFETIME
     maximum_attempts: int = DEFAULT_TOKEN_ATTEMPTS
     return_url: str | None = None
@@ -215,18 +302,20 @@ class VerificationTokenService(Generic[UserT]):
     normalizer: "Callable[[str], str]" = field(default=normalize_identifier, repr=False, compare=False)
     event_ids: "Callable[[], str]" = field(default=new_event_id, repr=False, compare=False)
     rate_limits: RateLimitGuard | None = field(default=None, repr=False, compare=False)
+    _store: _SecurityStore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate lookup, atomic token store, and deterministic hooks."""
+        """Validate account store, security store, token codec, callback, and hooks."""
         validate_rate_limits(self.rate_limits, name="Verification token service")
-        if not isinstance(object.__getattribute__(self, "accounts"), AccountLookup):
-            msg = "Verification token accounts must implement AccountLookup"
-            raise ImproperlyConfiguredException(detail=msg)
-        if not isinstance(object.__getattribute__(self, "store"), VerificationTokenStore):
-            msg = "Verification token store must implement VerificationTokenStore"
+        if not isinstance(object.__getattribute__(self, "accounts"), AccountStore):
+            msg = "Verification token accounts must implement AccountStore"
             raise ImproperlyConfiguredException(detail=msg)
         if object.__getattribute__(self, "tokens").__class__ is not PurposeTokenCodec:
             msg = "Verification token codec must be PurposeTokenCodec"
+            raise ImproperlyConfiguredException(detail=msg)
+        on_notify_value: object = object.__getattribute__(self, "on_notify")
+        if on_notify_value is not None and not is_async_callback(on_notify_value):
+            msg = "Verification token on_notify must be an async callback"
             raise ImproperlyConfiguredException(detail=msg)
         validate_lifecycle_configuration(
             lifetime=self.lifetime,
@@ -237,21 +326,17 @@ class VerificationTokenService(Generic[UserT]):
             event_ids=self.event_ids,
             name="Verification token service",
         )
+        object.__setattr__(self, "_store", coerce_store(self.store, clock=self.clock, label="Verification token store"))
 
     async def resend(
         self, identifier: str, *, now: datetime | None = None, client_key: str | None = None
     ) -> LifecycleAccepted | RateLimited | VerificationUnavailable:
         """Always return the shared response after one token-HMAC work class.
 
-        Denial is safe to report here even though every other outcome is
-        deliberately identical: the budget is consumed for unknown identifiers
-        too, so being limited reveals nothing about whether an account exists.
-
-        Every request pays one durable store round trip: an eligible account
-        commits through :meth:`VerificationTokenStore.issue`, any other
-        identifier probes through :meth:`VerificationTokenStore.issue_absent`,
-        so a present account is not measurably slower to probe than an absent
-        one.
+        Eligible accounts store a short-lived ``"verify"`` entry in
+        :attr:`store` and invoke :attr:`on_notify`. Absent or ineligible
+        identifiers issue a matching ``store.get`` probe without mutating
+        state or sending notifications.
 
         Args:
             identifier: The submitted identifier.
@@ -260,7 +345,7 @@ class VerificationTokenService(Generic[UserT]):
 
         Returns:
             The same acceptance for every identifier, ``RateLimited`` when the
-            budget is spent, or ``VerificationUnavailable`` when a dependency failed.
+            budget is spent, or ``VerificationUnavailable`` when rate limiting failed.
         """
         limited = await check_identifier_rate_limit(
             self.rate_limits,
@@ -286,27 +371,22 @@ class VerificationTokenService(Generic[UserT]):
             account = await self.accounts.find_for_login(normalized_identifier) if normalized_identifier else None
             if account is not None and account.active and not account.verified:
                 issue, notification = issued.bind(account.account_id)
-                await self.store.issue(
-                    issue,
-                    notification,
-                    event=lifecycle_event(
-                        self.event_ids,
-                        occurred_at,
-                        operation=VERIFICATION_ISSUE,
-                        outcome=OUTCOME_ISSUED,
-                        account_id=account.account_id,
-                    ),
+                payload = encode_verification_record(issue, account.account_id)
+                stored = await self._store.put(
+                    _VERIFY_NAMESPACE, issue.token_id, payload, ttl=self.lifetime, overwrite=False
                 )
+                if stored:
+                    await safe_notify(self.on_notify, notification)
             else:
-                await self.store.issue_absent()
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
-            _LOGGER.error("Verification token request failed")  # noqa: TRY400 - omit untrusted exception details
+                await self._store.get(_VERIFY_NAMESPACE, issued.issue.token_id)
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Verification token request failed")  # noqa: TRY400
         return LifecycleAccepted()
 
     async def consume(
         self, token: object, *, now: datetime | None = None, client_key: str | None = None
     ) -> "VerificationOutcome | RateLimited | VerificationUnavailable":
-        """Verify purpose locally and delegate single-use mutation atomically.
+        """Verify purpose locally, pop the ``"verify"`` entry, and mark verified.
 
         The budget is keyed on the client bucket only: the route consumes a
         token, and digesting tokens into a subject bucket would turn the limiter
@@ -319,8 +399,8 @@ class VerificationTokenService(Generic[UserT]):
 
         Returns:
             The consumption outcome, ``RateLimited`` when the budget is spent, or
-            ``VerificationUnavailable`` when the store failed. An expired, used,
-            and unknown token are not distinguished.
+            ``VerificationUnavailable`` when a dependency failed. Expired, used,
+            and unknown tokens are not distinguished.
         """
         rate_limits = self.rate_limits
         if rate_limits is not None:
@@ -332,13 +412,35 @@ class VerificationTokenService(Generic[UserT]):
             return VerificationOutcome(VerificationStatus.INVALID)
         try:
             occurred_at = aware_utc_time(self.clock() if now is None else now)
-            return await self.store.consume_and_verify(
-                proof.token_id,
-                proof.digest,
+            record = await consume_store_token(
+                self._store,
+                namespace=_VERIFY_NAMESPACE,
+                proof=proof,
+                record_type=VerificationTokenRecord,
+                occurred_at=occurred_at,
+            )
+            if record is None:
+                return VerificationOutcome(VerificationStatus.INVALID)
+            return await self.accounts.mark_verified(
+                record.account_id,
                 now=occurred_at,
                 event=lifecycle_event(
-                    self.event_ids, occurred_at, operation=VERIFICATION_CONSUME, outcome=OUTCOME_VERIFIED
+                    self.event_ids,
+                    occurred_at,
+                    operation=VERIFICATION_CONSUME,
+                    outcome=OUTCOME_VERIFIED,
+                    account_id=record.account_id,
                 ),
             )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
+
+
+async def _shielded_release_invitation(invitations: InvitationStore, invitation_digest: bytes) -> None:
+    async def _release() -> None:
+        try:
+            await invitations.release(invitation_digest)
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Invitation release failed")  # noqa: TRY400
+
+    await run_shielded(_release())

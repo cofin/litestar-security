@@ -8,11 +8,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
-from inspect import iscoroutinefunction
 from typing import Protocol, cast, runtime_checkable
 
-from litestar_security.providers._internal import JSONValue, raise_config
-from litestar_security.providers.jwt._workers import metric_sink, run_worker
+from litestar_security.providers._internal import JSONValue, WorkerBridge, prepare_sync_bridge, raise_config
 from litestar_security.workers import SecurityMetrics, WorkerLimits
 
 __all__ = ("SyncTokenSigner", "TokenSigner", "normalize_signer")
@@ -84,33 +82,35 @@ def normalize_signer(
     Returns:
         An async signer.
     """
-    sign_method = getattr(signer, "sign", None)
-    if not callable(sign_method):
-        raise_config("Token signer must define sign")
     workers = WorkerLimits() if worker_limits is None else worker_limits
-    if not isinstance(workers, WorkerLimits):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+    if not isinstance(workers, WorkerLimits):
         raise_config("Token signer worker limits must be WorkerLimits")
-    sink = metric_sink(metrics)
-    if iscoroutinefunction(sign_method):
+    prepared = prepare_sync_bridge(
+        signer,
+        method_name="sign",
+        missing_method_message="Token signer must define sign",
+        limiter=workers.crypto_limiter,
+        timeout=workers.timeout,
+        timeout_message="JWT worker timeout must be finite and positive",
+        metrics=metrics,
+        metrics_message="JWT metrics must implement SecurityMetrics",
+        limiter_message="JWT worker limiter must have finite bounded capacity",
+        operation_metric="security.jwt.sign_duration",
+    )
+    if prepared is None:
         return cast("TokenSigner", signer)
-    return _WorkerTokenSigner(sign_sync=cast("Callable[..., str]", sign_method), workers=workers, metrics=sink)
+    sign_method, bridge = prepared
+    return _WorkerTokenSigner(sign_sync=cast("Callable[..., str]", sign_method), bridge=bridge)
 
 
 @dataclass(frozen=True, slots=True)
 class _WorkerTokenSigner:
     sign_sync: Callable[..., str] = field(repr=False)
-    workers: WorkerLimits = field(repr=False)
-    metrics: SecurityMetrics = field(repr=False)
+    bridge: WorkerBridge = field(repr=False)
 
     async def sign(self, claims: Mapping[str, JSONValue], *, now: datetime) -> str:
         try:
-            return await run_worker(
-                partial(self.sign_sync, claims, now=now),
-                limiter=self.workers.crypto_limiter,
-                worker_timeout=self.workers.timeout,
-                metrics=self.metrics,
-                operation_metric="security.jwt.sign_duration",
-            )
-        except Exception:  # noqa: BLE001 - application-supplied code may raise anything; fail closed
+            return await self.bridge.run(partial(self.sign_sync, claims, now=now))
+        except Exception:  # noqa: BLE001
             message = "Token signing unavailable"
             raise RuntimeError(message) from None

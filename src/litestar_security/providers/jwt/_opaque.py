@@ -10,14 +10,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from inspect import iscoroutinefunction
 from typing import Protocol, cast, runtime_checkable
-
-from anyio import fail_after, to_thread
 
 from litestar_security._internal import FrozenDict, exact_bool
 from litestar_security.authentication import AuthenticationOutcome, InvalidCredentials, VerificationUnavailable
-from litestar_security.providers._internal import JSONValue, raise_config
+from litestar_security.providers._internal import JSONValue, WorkerBridge, prepare_sync_bridge, raise_config
 from litestar_security.providers.jwt._claims import normalize_audiences
 from litestar_security.providers.jwt._internal import (
     freeze_json,
@@ -26,7 +23,6 @@ from litestar_security.providers.jwt._internal import (
     optional_identifier,
     strict_identifier,
 )
-from litestar_security.providers.jwt._workers import metric_sink, run_worker
 from litestar_security.workers import SecurityMetrics, WorkerLimits
 
 __all__ = (
@@ -102,14 +98,10 @@ class OpaqueTokenValidationConfig:
             raise_config("Opaque token subject requirement must be boolean")
         if self.allow_missing_expiry.__class__ is not bool:
             raise_config("Opaque token missing expiry opt-in must be boolean")
-        if (
-            not isinstance(self.clock_skew, timedelta)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            or self.clock_skew < timedelta(0)
-        ):
+        if not isinstance(self.clock_skew, timedelta) or self.clock_skew < timedelta(0):
             raise_config("Opaque token clock skew must not be negative")
         if self.maximum_lifetime is not None and (
-            not isinstance(self.maximum_lifetime, timedelta)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            or self.maximum_lifetime <= timedelta(0)
+            not isinstance(self.maximum_lifetime, timedelta) or self.maximum_lifetime <= timedelta(0)
         ):
             raise_config("Opaque token maximum lifetime must be positive")
         object.__setattr__(self, "issuer", issuer)
@@ -177,27 +169,33 @@ def normalize_opaque_verifier(
     Returns:
         An async :class:`OpaqueTokenVerifier`.
     """
-    verify_method = getattr(verifier, "verify", None)
-    if not callable(verify_method):
-        raise_config("Opaque token verifier must define verify")
     workers = WorkerLimits() if worker_limits is None else worker_limits
-    if not isinstance(workers, WorkerLimits):  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+    if not isinstance(workers, WorkerLimits):
         raise_config("Opaque token verifier worker limits must be WorkerLimits")
-    sink = metric_sink(metrics)
-    if iscoroutinefunction(verify_method):
+    prepared = prepare_sync_bridge(
+        verifier,
+        method_name="verify",
+        missing_method_message="Opaque token verifier must define verify",
+        limiter=workers.network_limiter,
+        timeout=workers.timeout,
+        timeout_message="JWT worker timeout must be finite and positive",
+        metrics=metrics,
+        metrics_message="JWT metrics must implement SecurityMetrics",
+        limiter_message="JWT worker limiter must have finite bounded capacity",
+        operation_metric="security.opaque.verify_duration",
+    )
+    if prepared is None:
         return cast("OpaqueTokenVerifier", verifier)
+    verify_method, bridge = prepared
     return _WorkerOpaqueTokenVerifier(
-        verify_sync=cast("Callable[..., AuthenticationOutcome[OpaqueTokenClaims]]", verify_method),
-        workers=workers,
-        metrics=sink,
-        source=verifier,
+        verify_sync=cast("Callable[..., AuthenticationOutcome[OpaqueTokenClaims]]", verify_method), bridge=bridge
     )
 
 
 def is_valid_opaque_token(token: str, *, maximum_token_bytes: int = _DEFAULT_MAXIMUM_TOKEN_BYTES) -> bool:
     """Return whether ``token`` is a bounded, printable non-whitespace ASCII credential."""
     return (
-        isinstance(token, str)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+        isinstance(token, str)
         and bool(token)
         and maximum_token_bytes >= 1
         and len(token) <= maximum_token_bytes
@@ -205,7 +203,7 @@ def is_valid_opaque_token(token: str, *, maximum_token_bytes: int = _DEFAULT_MAX
     )
 
 
-def normalize_opaque_claims(  # noqa: C901, PLR0911, PLR0912 - explicit fail-closed returns per claim boundary
+def normalize_opaque_claims(  # noqa: C901, PLR0911, PLR0912
     payload: Mapping[str, JSONValue],
     config: OpaqueTokenValidationConfig,
     *,
@@ -306,28 +304,17 @@ def normalize_opaque_claims(  # noqa: C901, PLR0911, PLR0912 - explicit fail-clo
 @dataclass(frozen=True, slots=True)
 class _WorkerOpaqueTokenVerifier:
     verify_sync: Callable[..., AuthenticationOutcome[OpaqueTokenClaims]] = field(repr=False)
-    workers: WorkerLimits = field(repr=False)
-    metrics: SecurityMetrics = field(repr=False)
-    source: object = field(repr=False)
+    bridge: WorkerBridge = field(repr=False)
 
     async def verify(self, token: str, *, now: datetime) -> AuthenticationOutcome[OpaqueTokenClaims]:
         try:
-            return await run_worker(
-                partial(self.verify_sync, token, now=now),
-                limiter=self.workers.network_limiter,
-                worker_timeout=self.workers.timeout,
-                metrics=self.metrics,
-                operation_metric="security.opaque.verify_duration",
-            )
-        except Exception:  # noqa: BLE001 - application port failures become one sanitized outcome
+            return await self.bridge.run(partial(self.verify_sync, token, now=now))
+        except Exception:  # noqa: BLE001
             return VerificationUnavailable()
 
     async def aclose(self) -> None:
         """Close a blocking verifier when it exposes a synchronous ``close`` method."""
-        close = getattr(self.source, "close", None)
-        if callable(close):
-            with fail_after(self.workers.timeout):
-                await to_thread.run_sync(close, abandon_on_cancel=True, limiter=self.workers.network_limiter)
+        await self.bridge.aclose()
 
 
 def _validate_timestamps(

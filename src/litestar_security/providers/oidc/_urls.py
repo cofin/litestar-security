@@ -1,19 +1,11 @@
-"""Issuer URL normalization and public-address enforcement.
-
-URL handling is isolated because it decides whether a discovery request may leave
-the host at all: resolved addresses are checked before any request is issued.
-"""
+"""Issuer URL normalization built on the shared provider HTTP URL parser."""
 
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
-import httpx2
+from litestar_security.providers._http import parse_http_url
 
 __all__ = ("NormalizedURL", "normalize_url", "optional_url_value")
-
-
-_DEFAULT_HTTPS_PORT = 443
-_DEFAULT_HTTP_PORT = 80
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,44 +19,21 @@ class NormalizedURL:
 def normalize_url(
     value: str, *, require_https: bool, allowed_ports: frozenset[int], allow_origin_only: bool
 ) -> NormalizedURL:
+    parsed = parse_http_url(value, allow_query=False)
+    decoded_path = unquote(parsed.raw_path)
     if (
-        not isinstance(value, str)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-        or not value
-        or value != value.strip()
-    ):
-        raise ValueError
-    split = urlsplit(value)
-    decoded_path = unquote(split.path)
-    if (
-        not split.scheme
-        or not split.netloc
-        or split.username is not None
-        or split.password is not None
-        or split.query
-        or split.fragment
+        (require_https and parsed.scheme != "https")
+        or parsed.port not in allowed_ports
         or any(segment in {".", ".."} for segment in decoded_path.split("/"))
-        or "%2f" in split.path.lower()
-        or "%5c" in split.path.lower()
-        or (split.path not in {"", "/"} and split.path.endswith("/"))
+        or "%2f" in parsed.raw_path.lower()
+        or "%5c" in parsed.raw_path.lower()
+        or (parsed.raw_path not in {"", "/"} and parsed.raw_path.endswith("/"))
     ):
         raise ValueError
-    url = httpx2.URL(value)
-    scheme = url.scheme.lower()
-    if scheme not in {"http", "https"} or (require_https and scheme != "https"):
-        raise ValueError
-    default_port = _DEFAULT_HTTPS_PORT if scheme == "https" else _DEFAULT_HTTP_PORT
-    port = url.port or default_port
-    if port not in allowed_ports:
-        raise ValueError
-    host = url.raw_host.decode("ascii")
-    authority_host = f"[{host}]" if ":" in host else host
-    authority = authority_host if port == default_port else f"{authority_host}:{port}"
-    origin = f"{scheme}://{authority}"
-    raw_path = url.raw_path.decode("ascii")
-    path = "" if raw_path == "/" else raw_path
+    path = "" if parsed.path == "/" else parsed.path
     if allow_origin_only and path:
         raise ValueError
-    return NormalizedURL(value=f"{origin}{path}", origin=origin, host=host, port=port)
+    return NormalizedURL(value=f"{parsed.origin}{path}", origin=parsed.origin, host=parsed.host, port=parsed.port)
 
 
 def optional_url_value(value: NormalizedURL | None) -> str | None:

@@ -1,7 +1,6 @@
 """JWKS provider behavior.."""
 
 import asyncio
-import json
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -9,12 +8,11 @@ from typing import Any, cast
 
 import jwt
 import pytest
-from anyio import CancelScope, CapacityLimiter, Event, create_task_group, fail_after, get_cancelled_exc_class
+from anyio import CancelScope, Event, create_task_group, fail_after, get_cancelled_exc_class
 from anyio.lowlevel import checkpoint
 from litestar.exceptions import ImproperlyConfiguredException
 
 from litestar_security.authentication import Authenticated, InvalidCredentials, VerificationUnavailable
-from litestar_security.config import WorkerLimits
 from litestar_security.providers.jwks import (
     AsyncJWKSFetcher,
     CachedJWKSProvider,
@@ -27,7 +25,8 @@ from litestar_security.providers.jwks import (
     normalize_fetcher,
 )
 from litestar_security.providers.jwt import JWTValidationConfig, JWTVerifier, VerificationKey
-from tests.fixtures.collaborators import RecordingJWKSFetcher
+from litestar_security.workers import WorkerLimiter, WorkerLimits
+from tests.fixtures.collaborators import RecordingJWKSFetcher, build_jwks_response, build_jwks_source
 
 _JWT_NOW = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
 
@@ -36,7 +35,7 @@ _JWT_ISSUER = "https://issuer.example"
 _JWKS_URI = f"{_JWT_ISSUER}/.well-known/jwks.json"
 
 
-def _RecordingJWKSFetcher(  # noqa: N802 - constructor-shaped adapter over the shared collaborator
+def _RecordingJWKSFetcher(  # noqa: N802
     *responses: JWKSFetchOutcome | Exception | Callable[[JWKSFetchTarget], JWKSFetchOutcome],
 ) -> RecordingJWKSFetcher:
     return RecordingJWKSFetcher(list(responses))
@@ -92,31 +91,6 @@ def _verification_jwk(
 ) -> dict[str, object]:
     key = VerificationKey(key_id=key_id, algorithm=algorithm, key=jwt_key_material[algorithm][1])  # type: ignore[arg-type]
     return dict(cast("Mapping[str, object]", key.public_jwk))
-
-
-def _jwks_body(*keys: Mapping[str, object]) -> bytes:
-    return json.dumps({"keys": [dict(key) for key in keys]}, separators=(",", ":")).encode()
-
-
-def _jwks_response(
-    *keys: Mapping[str, object],
-    status_code: int = 200,
-    body: bytes | None = None,
-    cache_control: str | None = None,
-    etag: str | None = None,
-) -> JWKSFetchOutcome:
-    headers: dict[str, str] = {"content-type": "application/json"}
-    if cache_control is not None:
-        headers["cache-control"] = cache_control
-    if etag is not None:
-        headers["etag"] = etag
-    return JWKSFetchOutcome(status_code=status_code, body=_jwks_body(*keys) if body is None else body, headers=headers)
-
-
-def _jwks_entry(
-    issuer: str = _JWT_ISSUER, jwks_uri: str = _JWKS_URI, algorithms: frozenset[str] = frozenset({"EdDSA"})
-) -> JWKSSource:
-    return JWKSSource(issuer=issuer, jwks_uri=jwks_uri, algorithms=algorithms)
 
 
 def test_jwks_public_cache_defaults_and_fetcher_contract() -> None:
@@ -223,13 +197,13 @@ def test_jwks_fetch_response_rejects_invalid_transport_values(kwargs: dict[str, 
         lambda: JWKSSource(issuer=_JWT_ISSUER, jwks_uri=_JWKS_URI, algorithms=frozenset()),
         lambda: JWKSSource(issuer=_JWT_ISSUER, jwks_uri=_JWKS_URI, algorithms=frozenset({"none"})),
         lambda: CachedJWKSProvider(entries=(), fetcher=_RecordingJWKSFetcher()),
-        lambda: CachedJWKSProvider(entries=(_jwks_entry(), _jwks_entry()), fetcher=_RecordingJWKSFetcher()),
+        lambda: CachedJWKSProvider(entries=(build_jwks_source(), build_jwks_source()), fetcher=_RecordingJWKSFetcher()),
         lambda: CachedJWKSProvider(
             entries=(object(),),  # type: ignore[arg-type]
             fetcher=_RecordingJWKSFetcher(),
         ),
         lambda: CachedJWKSProvider(
-            entries=(_jwks_entry(),),
+            entries=(build_jwks_source(),),
             fetcher=object(),  # type: ignore[arg-type]
         ),
     ],
@@ -254,9 +228,10 @@ async def test_jwks_cold_load_uses_default_ttl_and_fresh_hit_does_no_fetch(
 ) -> None:
     jwk = _verification_jwk(jwt_key_material)
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(jwk, etag='"generation-1"'), _jwks_response(jwk, etag='"generation-2"')
+        build_jwks_response(jwk, headers={"etag": '"generation-1"'}),
+        build_jwks_response(jwk, headers={"etag": '"generation-2"'}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     cold = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
     fresh = await provider.select_key(
@@ -279,11 +254,11 @@ async def test_jwks_concurrent_callers_share_one_refresh(
 ) -> None:
     expired = cache_state == "expired"
     jwk = _verification_jwk(jwt_key_material)
-    response = _jwks_response(jwk, cache_control="max-age=30", etag='"generation-1"')
+    response = build_jwks_response(jwk, headers={"cache-control": "max-age=30", "etag": '"generation-1"'})
     fetcher = _BlockingJWKSFetcher(
         response, response, immediate_calls=1 if expired else 0, maximum_calls=2 if expired else 1
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
     now = _JWT_NOW
     if expired:
         assert isinstance(await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=now), VerificationKey)
@@ -309,8 +284,10 @@ async def test_jwks_concurrent_callers_share_one_refresh(
 async def test_jwks_cancelling_one_waiter_preserves_shared_refresh(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    fetcher = _BlockingJWKSFetcher(_jwks_response(_verification_jwk(jwt_key_material), cache_control="max-age=60"))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    fetcher = _BlockingJWKSFetcher(
+        build_jwks_response(_verification_jwk(jwt_key_material), headers={"cache-control": "max-age=60"})
+    )
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
     cancelled_scope: list[CancelScope] = []
     cancelled_outcomes: list[object] = []
     survivor_outcomes: list[object] = []
@@ -358,11 +335,17 @@ async def test_jwks_independent_issuer_refreshes_proceed_concurrently(
     second = _verification_jwk(jwt_key_material, "ES256", "second")
 
     def respond(request: JWKSFetchTarget) -> JWKSFetchOutcome:
-        return _jwks_response(first if request.issuer == _JWT_ISSUER else second, cache_control="max-age=60")
+        return build_jwks_response(
+            first if request.issuer == _JWT_ISSUER else second, headers={"cache-control": "max-age=60"}
+        )
 
     fetcher = _BlockingJWKSFetcher(respond, respond, maximum_calls=2, issuers=(_JWT_ISSUER, second_issuer))
     provider = CachedJWKSProvider(
-        entries=(_jwks_entry(), _jwks_entry(second_issuer, second_uri, frozenset({"ES256"}))), fetcher=fetcher
+        entries=(
+            build_jwks_source(),
+            build_jwks_source(issuer=second_issuer, jwks_uri=second_uri, algorithms=frozenset({"ES256"})),
+        ),
+        fetcher=fetcher,
     )
     outcomes: list[object] = []
 
@@ -386,8 +369,12 @@ async def test_jwks_fresh_issuer_path_is_lock_and_fetch_free(
 ) -> None:
     second_issuer = "https://fresh.example"
     second_uri = f"{second_issuer}/jwks"
-    first = _jwks_response(_verification_jwk(jwt_key_material, key_id="first"), cache_control="max-age=30")
-    second = _jwks_response(_verification_jwk(jwt_key_material, key_id="second"), cache_control="max-age=300")
+    first = build_jwks_response(
+        _verification_jwk(jwt_key_material, key_id="first"), headers={"cache-control": "max-age=30"}
+    )
+    second = build_jwks_response(
+        _verification_jwk(jwt_key_material, key_id="second"), headers={"cache-control": "max-age=300"}
+    )
     fetcher = _BlockingJWKSFetcher(first, second, first, immediate_calls=2, maximum_calls=3)
 
     class FailingLock:
@@ -398,7 +385,9 @@ async def test_jwks_fresh_issuer_path_is_lock_and_fetch_free(
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-    provider = CachedJWKSProvider(entries=(_jwks_entry(), _jwks_entry(second_issuer, second_uri)), fetcher=fetcher)
+    provider = CachedJWKSProvider(
+        entries=(build_jwks_source(), build_jwks_source(issuer=second_issuer, jwks_uri=second_uri)), fetcher=fetcher
+    )
     await provider.select_key(_JWT_ISSUER, _JWKS_URI, "first", "EdDSA", now=_JWT_NOW)
     await provider.select_key(second_issuer, second_uri, "second", "EdDSA", now=_JWT_NOW)
     state = cast("Any", provider)._entries[(second_issuer, second_uri)]  # noqa: SLF001
@@ -425,9 +414,9 @@ async def test_jwks_fresh_issuer_path_is_lock_and_fetch_free(
 
 async def test_jwks_single_flight_and_cache_bounds(jwt_key_material: Mapping[str, tuple[bytes, bytes]]) -> None:
     keys = tuple(_verification_jwk(jwt_key_material, key_id=f"known-{index}") for index in range(4))
-    response = _jwks_response(*keys, cache_control="max-age=60")
+    response = build_jwks_response(*keys, headers={"cache-control": "max-age=60"})
     blocking_fetcher = _BlockingJWKSFetcher(response)
-    cold_provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=blocking_fetcher)
+    cold_provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=blocking_fetcher)
     cold_results: list[object | None] = [None] * 100
 
     async def select_cold(index: int) -> None:
@@ -443,7 +432,7 @@ async def test_jwks_single_flight_and_cache_bounds(jwt_key_material: Mapping[str
     policy = JWKSCachePolicy(maximum_keys=4, maximum_unknown_keys=64)
     not_modified = JWKSFetchOutcome(status_code=304, headers={"cache-control": "max-age=60"})
     bounded_fetcher = _RecordingJWKSFetcher(response, not_modified)
-    bounded_provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=bounded_fetcher, policy=policy)
+    bounded_provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=bounded_fetcher, policy=policy)
     await bounded_provider.select_key(_JWT_ISSUER, _JWKS_URI, "known-0", "EdDSA", now=_JWT_NOW)
     for _ in range(1_000):
         await bounded_provider.select_key(
@@ -471,10 +460,10 @@ async def test_jwks_fresh_unknown_key_forces_one_refresh_and_retries(
     known = _verification_jwk(jwt_key_material, key_id="known")
     rotated = _verification_jwk(jwt_key_material, key_id="rotated")
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=60", etag='"generation-1"'),
-        _jwks_response(known, rotated, cache_control="max-age=60", etag='"generation-2"'),
+        build_jwks_response(known, headers={"cache-control": "max-age=60", "etag": '"generation-1"'}),
+        build_jwks_response(known, rotated, headers={"cache-control": "max-age=60", "etag": '"generation-2"'}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     assert isinstance(
         await provider.select_key(_JWT_ISSUER, _JWKS_URI, "known", "EdDSA", now=_JWT_NOW), VerificationKey
@@ -492,13 +481,15 @@ async def test_cache_shared_providers_collapse_forced_unknown_key_refresh(
     known = _verification_jwk(jwt_key_material, key_id="known")
     rotated = _verification_jwk(jwt_key_material, key_id="rotated")
     fetcher = _BlockingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=60", etag='"generation-1"'),
-        _jwks_response(known, rotated, cache_control="max-age=60", etag='"generation-2"'),
+        build_jwks_response(known, headers={"cache-control": "max-age=60", "etag": '"generation-1"'}),
+        build_jwks_response(known, rotated, headers={"cache-control": "max-age=60", "etag": '"generation-2"'}),
         immediate_calls=1,
         maximum_calls=2,
     )
     cache = InMemoryJWKSCache()
-    providers = tuple(CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, cache=cache) for _ in range(2))
+    providers = tuple(
+        CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, cache=cache) for _ in range(2)
+    )
     assert isinstance(
         await providers[0].select_key(_JWT_ISSUER, _JWKS_URI, "known", "EdDSA", now=_JWT_NOW), VerificationKey
     )
@@ -522,10 +513,12 @@ async def test_jwks_unknown_selection_negative_cache_is_per_generation_tuple(
 ) -> None:
     known = _verification_jwk(jwt_key_material, key_id="shared")
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=60", etag='"generation-1"'),
+        build_jwks_response(known, headers={"cache-control": "max-age=60", "etag": '"generation-1"'}),
         JWKSFetchOutcome(status_code=304, headers={"cache-control": "max-age=60"}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(algorithms=frozenset({"EdDSA", "ES256"})),), fetcher=fetcher)
+    provider = CachedJWKSProvider(
+        entries=(build_jwks_source(algorithms=frozenset({"EdDSA", "ES256"})),), fetcher=fetcher
+    )
 
     assert isinstance(
         await provider.select_key(_JWT_ISSUER, _JWKS_URI, "shared", "EdDSA", now=_JWT_NOW), VerificationKey
@@ -547,10 +540,10 @@ async def test_jwks_expired_unknown_selection_is_cached_after_refresh(
 ) -> None:
     known = _verification_jwk(jwt_key_material, key_id="known")
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=30", etag='"generation-1"'),
+        build_jwks_response(known, headers={"cache-control": "max-age=30", "etag": '"generation-1"'}),
         JWKSFetchOutcome(status_code=304, headers={"cache-control": "max-age=60"}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     assert isinstance(
         await provider.select_key(_JWT_ISSUER, _JWKS_URI, "known", "EdDSA", now=_JWT_NOW), VerificationKey
@@ -572,9 +565,10 @@ async def test_jwks_failed_forced_refresh_is_generation_limited_and_prunes_expir
 ) -> None:
     known = _verification_jwk(jwt_key_material, key_id="known")
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=60", etag='"generation-1"'), OSError("temporary")
+        build_jwks_response(known, headers={"cache-control": "max-age=60", "etag": '"generation-1"'}),
+        OSError("temporary"),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     assert isinstance(
         await provider.select_key(_JWT_ISSUER, _JWKS_URI, "known", "EdDSA", now=_JWT_NOW), VerificationKey
@@ -600,12 +594,14 @@ async def test_jwks_generation_replacement_invalidates_unknown_key_negatives(
     replacement = _verification_jwk(jwt_key_material, key_id="replacement")
     formerly_unknown = _verification_jwk(jwt_key_material, key_id="absent")
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=30", etag='"generation-1"'),
+        build_jwks_response(known, headers={"cache-control": "max-age=30", "etag": '"generation-1"'}),
         JWKSFetchOutcome(status_code=304, headers={"cache-control": "max-age=30"}),
-        _jwks_response(replacement, cache_control="max-age=30", etag='"generation-2"'),
-        _jwks_response(replacement, formerly_unknown, cache_control="max-age=30", etag='"generation-3"'),
+        build_jwks_response(replacement, headers={"cache-control": "max-age=30", "etag": '"generation-2"'}),
+        build_jwks_response(
+            replacement, formerly_unknown, headers={"cache-control": "max-age=30", "etag": '"generation-3"'}
+        ),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     assert isinstance(
         await provider.select_key(_JWT_ISSUER, _JWKS_URI, "known", "EdDSA", now=_JWT_NOW), VerificationKey
@@ -630,10 +626,11 @@ async def test_jwks_unknown_key_negative_cache_is_bounded_lru(
     known = _verification_jwk(jwt_key_material, key_id="known")
     not_modified = JWKSFetchOutcome(status_code=304, headers={"cache-control": "max-age=60"})
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(known, cache_control="max-age=60", etag='"generation-1"'), *(not_modified for _ in range(5))
+        build_jwks_response(known, headers={"cache-control": "max-age=60", "etag": '"generation-1"'}),
+        *(not_modified for _ in range(5)),
     )
     provider = CachedJWKSProvider(
-        entries=(_jwks_entry(),), fetcher=fetcher, policy=JWKSCachePolicy(maximum_unknown_keys=3)
+        entries=(build_jwks_source(),), fetcher=fetcher, policy=JWKSCachePolicy(maximum_unknown_keys=3)
     )
 
     assert isinstance(
@@ -665,7 +662,7 @@ async def test_jwks_shared_refresh_failure_is_consistent_for_all_waiters(
 ) -> None:
     del jwt_key_material
     fetcher = _BlockingJWKSFetcher(OSError("shared fetch detail"))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
     outcomes: list[object | None] = [None] * 100
 
     async def select(index: int) -> None:
@@ -684,7 +681,7 @@ async def test_jwks_shared_refresh_failure_is_consistent_for_all_waiters(
 
 
 async def test_jwks_pending_refresh_cancellation_is_sanitized() -> None:
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=_RecordingJWKSFetcher())
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=_RecordingJWKSFetcher())
     cancelled_task = asyncio.create_task(checkpoint())
     cancelled_task.cancel()
     await checkpoint()
@@ -700,8 +697,8 @@ async def test_jwks_pending_refresh_cancellation_is_sanitized() -> None:
 async def test_jwks_close_cancels_and_awaits_live_refresh_tasks(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    fetcher = _BlockingJWKSFetcher(_jwks_response(_verification_jwk(jwt_key_material)))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    fetcher = _BlockingJWKSFetcher(build_jwks_response(_verification_jwk(jwt_key_material)))
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     async def select() -> None:
         await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
@@ -723,10 +720,10 @@ async def test_jwks_close_cancels_and_awaits_live_refresh_tasks(
 async def test_closing_one_provider_preserves_cache_shared_refresh(
     jwt_key_material: Mapping[str, tuple[bytes, bytes]],
 ) -> None:
-    fetcher = _BlockingJWKSFetcher(_jwks_response(_verification_jwk(jwt_key_material)))
+    fetcher = _BlockingJWKSFetcher(build_jwks_response(_verification_jwk(jwt_key_material)))
     cache = InMemoryJWKSCache()
-    first = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, cache=cache)
-    second = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, cache=cache)
+    first = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, cache=cache)
+    second = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, cache=cache)
     first_selection = asyncio.create_task(first.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW))
 
     await fetcher.started.wait()
@@ -761,9 +758,10 @@ async def test_jwks_cache_control_ttl_is_clamped_or_defaults(
     jwk = _verification_jwk(jwt_key_material)
     policy = JWKSCachePolicy(maximum_ttl=timedelta(hours=1))
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(jwk, cache_control=cache_control), _jwks_response(jwk, cache_control=cache_control)
+        build_jwks_response(jwk, headers={"cache-control": cache_control}),
+        build_jwks_response(jwk, headers={"cache-control": cache_control}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, policy=policy)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, policy=policy)
 
     await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
     await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW + fresh_offset)
@@ -779,10 +777,10 @@ async def test_jwks_no_cache_and_no_store_revalidate_immediately(
 ) -> None:
     jwk = _verification_jwk(jwt_key_material)
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(jwk, cache_control=directive, etag='"generation-1"'),
-        _jwks_response(jwk, cache_control="max-age=60", etag='"generation-2"'),
+        build_jwks_response(jwk, headers={"cache-control": directive, "etag": '"generation-1"'}),
+        build_jwks_response(jwk, headers={"cache-control": "max-age=60", "etag": '"generation-2"'}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     first = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
     second = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
@@ -798,10 +796,10 @@ async def test_jwks_conditional_304_retains_snapshot_and_recomputes_freshness(
 ) -> None:
     jwk = _verification_jwk(jwt_key_material)
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(jwk, cache_control="max-age=30", etag='"generation-1"'),
+        build_jwks_response(jwk, headers={"cache-control": "max-age=30", "etag": '"generation-1"'}),
         JWKSFetchOutcome(status_code=304, body=b"", headers={"cache-control": "max-age=60"}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     original = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
     retained = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW + timedelta(seconds=30))
@@ -815,7 +813,7 @@ async def test_jwks_conditional_304_retains_snapshot_and_recomputes_freshness(
 
 async def test_jwks_304_without_a_live_snapshot_is_unavailable() -> None:
     fetcher = _RecordingJWKSFetcher(JWKSFetchOutcome(status_code=304, body=b"", headers={}))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher)
 
     outcome = await provider.select_key(_JWT_ISSUER, _JWKS_URI, "key-1", "EdDSA", now=_JWT_NOW)
 
@@ -828,7 +826,7 @@ async def test_jwks_fetcher_returning_wrong_response_type_is_unavailable() -> No
             return object()
 
     provider = CachedJWKSProvider(
-        entries=(_jwks_entry(),),
+        entries=(build_jwks_source(),),
         fetcher=_WrongResponseFetcher(),  # type: ignore[arg-type]
     )
 
@@ -850,8 +848,10 @@ async def test_jwks_metrics_are_vendor_neutral_and_redacted(
             records.append((name, value, dict(attributes)))
 
     known = _verification_jwk(jwt_key_material, key_id="known")
-    fetcher = _RecordingJWKSFetcher(_jwks_response(known, cache_control="max-age=60"), OSError("operational-detail"))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, metrics=Metrics())
+    fetcher = _RecordingJWKSFetcher(
+        build_jwks_response(known, headers={"cache-control": "max-age=60"}), OSError("operational-detail")
+    )
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, metrics=Metrics())
 
     await provider.select_key(_JWT_ISSUER, _JWKS_URI, "known", "EdDSA", now=_JWT_NOW)
     await provider.select_key(_JWT_ISSUER, _JWKS_URI, "attacker-kid", "EdDSA", now=_JWT_NOW)
@@ -875,7 +875,7 @@ async def test_jwks_metrics_are_vendor_neutral_and_redacted(
 def test_jwks_provider_rejects_invalid_runtime_configuration(kwargs: dict[str, object], match: str) -> None:
     with pytest.raises(ImproperlyConfiguredException, match=match):
         CachedJWKSProvider(
-            entries=(_jwks_entry(),),
+            entries=(build_jwks_source(),),
             fetcher=_RecordingJWKSFetcher(),
             **kwargs,  # type: ignore[arg-type]
         )
@@ -890,13 +890,13 @@ async def test_jwks_provider_closes_only_owned_fetchers(
             self.closes = 0
 
         async def fetch(self, _request: JWKSFetchTarget) -> JWKSFetchOutcome:
-            return _jwks_response(_verification_jwk(jwt_key_material))
+            return build_jwks_response(_verification_jwk(jwt_key_material))
 
         async def aclose(self) -> None:
             self.closes += 1
 
     fetcher = Fetcher()
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, fetcher_owned=fetcher_owned)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, fetcher_owned=fetcher_owned)
 
     await provider.aclose()
     await provider.aclose()
@@ -916,8 +916,8 @@ async def test_jwks_provider_closes_owned_sync_fetcher_in_worker() -> None:
             self.closes += 1
 
     source = SyncFetcher()
-    normalized = normalize_fetcher(source, limiter=CapacityLimiter(1))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=normalized, fetcher_owned=True)
+    normalized = normalize_fetcher(source, limiter=WorkerLimiter(1))
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=normalized, fetcher_owned=True)
 
     await provider.aclose()
 
@@ -930,8 +930,8 @@ async def test_jwks_provider_accepts_owned_sync_fetcher_without_close() -> None:
             return JWKSFetchOutcome(status_code=200, body=b'{"keys":[]}')
 
     provider = CachedJWKSProvider(
-        entries=(_jwks_entry(),),
-        fetcher=normalize_fetcher(SyncFetcher(), limiter=CapacityLimiter(1)),
+        entries=(build_jwks_source(),),
+        fetcher=normalize_fetcher(SyncFetcher(), limiter=WorkerLimiter(1)),
         fetcher_owned=True,
     )
 
@@ -940,18 +940,23 @@ async def test_jwks_provider_accepts_owned_sync_fetcher_without_close() -> None:
 
 @pytest.mark.parametrize("close_mode", ["absent", "sync"])
 async def test_jwks_provider_accepts_owned_fetchers_without_async_close(close_mode: str) -> None:
+    closes: list[str] = []
+
     class Fetcher:
         async def fetch(self, _request: JWKSFetchTarget) -> JWKSFetchOutcome:
             return JWKSFetchOutcome(status_code=200, body=b'{"keys":[]}')
 
     class SyncCloseFetcher(Fetcher):
         def aclose(self) -> None:
-            return None
+            closes.append("sync")
 
     fetcher = Fetcher() if close_mode == "absent" else SyncCloseFetcher()
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=fetcher, fetcher_owned=True)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=fetcher, fetcher_owned=True)
 
     await provider.aclose()
+    await provider.aclose()
+
+    assert closes == ([] if close_mode == "absent" else [close_mode])
 
 
 def _signed_jwks_token(
@@ -974,8 +979,10 @@ async def test_jwks_jwt_verifier_verifies_and_caches_per_kid_and_alg(
 ) -> None:
     private_key, _public_key = jwt_key_material[algorithm]
     jwk = _verification_jwk(jwt_key_material, algorithm=algorithm, key_id=f"{algorithm.lower()}-1")
-    fetcher = _RecordingJWKSFetcher(_jwks_response(jwk, cache_control="max-age=60"))
-    provider = CachedJWKSProvider(entries=(_jwks_entry(algorithms=frozenset({"RS256", "ES256"})),), fetcher=fetcher)
+    fetcher = _RecordingJWKSFetcher(build_jwks_response(jwk, headers={"cache-control": "max-age=60"}))
+    provider = CachedJWKSProvider(
+        entries=(build_jwks_source(algorithms=frozenset({"RS256", "ES256"})),), fetcher=fetcher
+    )
     verifier = JWKSJWTVerifier(
         config=JWTValidationConfig(
             issuer=_JWT_ISSUER,
@@ -998,8 +1005,6 @@ async def test_jwks_jwt_verifier_verifies_and_caches_per_kid_and_alg(
     assert first.evidence.mechanism == "jwt"
     assert first.evidence.slot == "jwks"
     assert isinstance(second, Authenticated)
-    cache = cast("Any", verifier)._verifiers  # noqa: SLF001
-    assert len(cache) == 1
     assert len(fetcher.requests) == 1
     await provider.aclose()
 
@@ -1011,10 +1016,10 @@ async def test_jwks_jwt_verifier_rejects_bad_signature_unknown_kid_and_disallowe
     rs_private, _ = jwt_key_material["RS256"]
     jwk = _verification_jwk(jwt_key_material, algorithm="ES256", key_id="es-1")
     fetcher = _RecordingJWKSFetcher(
-        _jwks_response(jwk, cache_control="max-age=60"),
+        build_jwks_response(jwk, headers={"cache-control": "max-age=60"}),
         JWKSFetchOutcome(status_code=304, headers={"cache-control": "max-age=60"}),
     )
-    provider = CachedJWKSProvider(entries=(_jwks_entry(algorithms=frozenset({"ES256"})),), fetcher=fetcher)
+    provider = CachedJWKSProvider(entries=(build_jwks_source(algorithms=frozenset({"ES256"})),), fetcher=fetcher)
     verifier = JWKSJWTVerifier(
         config=JWTValidationConfig(
             issuer=_JWT_ISSUER,
@@ -1043,7 +1048,7 @@ async def test_jwks_jwt_verifier_propagates_verification_unavailable(
 ) -> None:
     es_private, _ = jwt_key_material["ES256"]
     provider = CachedJWKSProvider(
-        entries=(_jwks_entry(algorithms=frozenset({"ES256"})),), fetcher=_RecordingJWKSFetcher(OSError("down"))
+        entries=(build_jwks_source(algorithms=frozenset({"ES256"})),), fetcher=_RecordingJWKSFetcher(OSError("down"))
     )
     verifier = JWKSJWTVerifier(
         config=JWTValidationConfig(
@@ -1092,7 +1097,7 @@ async def test_jwks_jwt_verifier_propagates_verification_unavailable(
     ],
 )
 def test_jwks_jwt_verifier_rejects_invalid_constructor_arguments(overrides: dict[str, object]) -> None:
-    provider = CachedJWKSProvider(entries=(_jwks_entry(),), fetcher=_RecordingJWKSFetcher())
+    provider = CachedJWKSProvider(entries=(build_jwks_source(),), fetcher=_RecordingJWKSFetcher())
     kwargs: dict[str, object] = {
         "config": JWTValidationConfig(
             issuer=_JWT_ISSUER,
@@ -1115,7 +1120,8 @@ async def test_jwks_jwt_verifier_accepts_untyped_access_token_only_when_opted_in
     rs_private, _ = jwt_key_material["RS256"]
     jwk = _verification_jwk(jwt_key_material, algorithm="RS256", key_id="workos-1")
     provider = CachedJWKSProvider(
-        entries=(_jwks_entry(algorithms=frozenset({"RS256"})),), fetcher=_RecordingJWKSFetcher(_jwks_response(jwk))
+        entries=(build_jwks_source(algorithms=frozenset({"RS256"})),),
+        fetcher=_RecordingJWKSFetcher(build_jwks_response(jwk)),
     )
     claims = {
         "iss": _JWT_ISSUER,

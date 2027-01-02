@@ -77,7 +77,7 @@ def test_refresh_value_contracts_redact_secrets(secret_name: str) -> None:
 def test_refresh_receipts_bind_all_context_and_support_key_rotation(field: str, replacement: object) -> None:
     codec = accounts_module.RefreshTokenCodec(pepper=b"p" * 32, entropy=RefreshEntropy())
     response = accounts_module.TokenPair(
-        access_token="e30.e30.YQ",  # noqa: S106 - compact public test JWT
+        access_token="e30.e30.YQ",  # noqa: S106
         refresh_token=codec.issue().refresh_token,
         expires_in=600,
     )
@@ -302,6 +302,7 @@ def test_refresh_codec_rejects_invalid_configuration(kwargs: dict[str, object]) 
         lambda _length: b"short",
         lambda length: bytearray(b"x" * length),
         lambda length: b"x" * (16 if length == 16 else 31),
+        lambda _length: (_ for _ in ()).throw(OSError("entropy boom")),
     ],
 )
 def test_refresh_codec_rejects_invalid_entropy_material(entropy: object) -> None:
@@ -415,7 +416,7 @@ def test_refresh_receipt_sealer_rejects_invalid_nonce_material(nonce: object) ->
 @pytest.mark.parametrize(
     "expiry",
     [
-        datetime(2026, 7, 27),  # noqa: DTZ001 - explicit rejection fixture
+        datetime(2026, 7, 27),  # noqa: DTZ001
         datetime(1969, 12, 31, tzinfo=timezone.utc),
         object(),
     ],

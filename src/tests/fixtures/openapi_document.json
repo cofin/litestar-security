@@ -573,16 +573,6 @@
           },
           "response": {
             "type": "string"
-          },
-          "transport": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "required": [
@@ -698,16 +688,6 @@
           },
           "method": {
             "type": "string"
-          },
-          "method_id": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "required": [
@@ -1835,12 +1815,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {},
-                    {
-                      "$ref": "#/components/schemas/OAuthOperationSummary"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OAuthOperationSummary"
                 }
               }
             },
@@ -2726,7 +2701,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LocalAccount"
+                }
               }
             },
             "description": "The established local transport.",
@@ -2816,7 +2793,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/TokenPair"
+                }
               }
             },
             "description": "The established local transport.",

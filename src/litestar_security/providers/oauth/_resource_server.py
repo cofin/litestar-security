@@ -154,20 +154,21 @@ class ProtectedResourceConfig:
             raise_config("Protected resource route registration must be boolean")
         if (
             isinstance(self.cache_max_age, bool)
-            or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-                self.cache_max_age, int
-            )
+            or not isinstance(self.cache_max_age, int)
             or not 0 <= self.cache_max_age <= _MAXIMUM_CACHE_AGE
         ):
             raise_config(f"Protected resource cache_max_age must be between 0 and {_MAXIMUM_CACHE_AGE}")
 
         document: dict[str, JSONValue] = {"resource": resource}
         if authorization_servers:
-            document["authorization_servers"] = list(authorization_servers)
+            servers: list[JSONValue] = list(authorization_servers)
+            document["authorization_servers"] = servers
         if scopes_supported:
-            document["scopes_supported"] = list(scopes_supported)
+            scopes: list[JSONValue] = list(scopes_supported)
+            document["scopes_supported"] = scopes
         if bearer_methods_supported:
-            document["bearer_methods_supported"] = list(bearer_methods_supported)
+            methods: list[JSONValue] = list(bearer_methods_supported)
+            document["bearer_methods_supported"] = methods
         if documentation is not None:
             document["resource_documentation"] = documentation
         canonical_bytes, etag = canonical_json_etag(document)

@@ -12,8 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol, TypeAlias, runtime_checkable
 
-from anyio import Lock
-
+from litestar_security._store import _ProcessAsyncLock
 from litestar_security.providers._internal import raise_config
 from litestar_security.providers.jwks._internal import strict_value
 from litestar_security.providers.jwt import VerificationKey
@@ -108,15 +107,10 @@ class JWKSCachePolicy:
             self.unknown_kid_cooldown,
             self.stale_if_error,
         )
-        if any(
-            not isinstance(value, timedelta)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-            for value in durations
-        ):
+        if any(not isinstance(value, timedelta) for value in durations):
             raise_config("JWKS cache durations must be timedeltas")
         if (
-            not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
-                self.warm_on_startup, bool
-            )
+            not isinstance(self.warm_on_startup, bool)
             or self.minimum_ttl <= timedelta(0)
             or self.maximum_ttl < self.minimum_ttl
             or not self.minimum_ttl <= self.default_ttl <= self.maximum_ttl
@@ -126,13 +120,13 @@ class JWKSCachePolicy:
             raise_config("JWKS cache durations must be positive, ordered, and bounded")
         if (
             isinstance(self.maximum_document_bytes, bool)
-            or not isinstance(self.maximum_document_bytes, int)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+            or not isinstance(self.maximum_document_bytes, int)
             or not 1 <= self.maximum_document_bytes <= _MAXIMUM_DOCUMENT_BYTES
             or isinstance(self.maximum_keys, bool)
-            or not isinstance(self.maximum_keys, int)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+            or not isinstance(self.maximum_keys, int)
             or not 1 <= self.maximum_keys <= _MAXIMUM_KEYS
             or isinstance(self.maximum_unknown_keys, bool)
-            or not isinstance(self.maximum_unknown_keys, int)  # pyright: ignore[reportUnnecessaryIsInstance] - defend runtime port boundary
+            or not isinstance(self.maximum_unknown_keys, int)
             or not 1 <= self.maximum_unknown_keys <= _MAXIMUM_UNKNOWN_KEYS
         ):
             raise_config("JWKS cache limits must be positive and bounded")
@@ -179,7 +173,7 @@ class JWKSCacheCoordinator:
         users: Number of providers attached to this coordination state.
     """
 
-    lock: Lock = field(default_factory=Lock)
+    lock: _ProcessAsyncLock = field(default_factory=_ProcessAsyncLock)
     refresh: object | None = None
     forced_generation: int | None = None
     negative: OrderedDict[tuple[int, str, str], datetime] = field(

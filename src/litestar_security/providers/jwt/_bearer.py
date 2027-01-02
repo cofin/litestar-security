@@ -7,15 +7,16 @@ access tokens behind the single ``authorization.bearer`` slot.
 """
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from inspect import iscoroutinefunction
-from typing import Any, Generic, TypeVar, cast, overload
+from typing import Any, Generic, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 
 from litestar.connection import ASGIConnection
 from litestar.openapi.spec import SecurityScheme
 
+from litestar_security._internal import FrozenDict
 from litestar_security.authentication import (
     Authenticated,
     AuthenticationMechanism,
@@ -28,6 +29,7 @@ from litestar_security.authentication import (
     NoCredentials,
     PresentedCredential,
 )
+from litestar_security.context import Principal
 from litestar_security.providers._internal import raise_config
 from litestar_security.providers.jwt._claims import (
     JWTClaims,
@@ -41,10 +43,12 @@ from litestar_security.providers.jwt._verification import JWTVerifier, Unverifie
 
 __all__ = (
     "BearerSlotSelector",
+    "BearerSource",
+    "BearerSourceItem",
     "BearerTokenSlot",
     "CompositeBearerConfig",
     "OpaqueTokenSlot",
-    "extend_composite_bearer",
+    "compose_bearer_sources",
 )
 
 
@@ -56,6 +60,11 @@ _JOSE_HEADER_KEYS = frozenset({"alg", "crit", "enc", "kid", "typ"})
 _ASCII_CONTROL_LIMIT = 32
 _ASCII_DELETE = 127
 _BEARER_PREFIX_LENGTH = len(b"Bearer ")
+_BEARER_SOURCE_TUPLE_LENGTH = 2
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,9 +99,10 @@ class BearerTokenSlot:
     name: str
     selector: BearerSlotSelector
     verifier: JWTVerifier[JWTClaims] = field(repr=False)
+    resolver: IdentityResolver[JWTClaims, Any] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        """Validate logical naming and verifier trust compatibility."""
+        """Validate logical naming, verifier trust compatibility, and optional resolver."""
         name = strict_identifier(self.name)
         verifier_config = getattr(self.verifier, "config", None)
         if not isinstance(verifier_config, JWTValidationConfig):
@@ -105,6 +115,8 @@ class BearerTokenSlot:
             or (selector.allow_missing_token_type and not verifier_config.allow_missing_token_type)
         ):
             raise_config(f"Bearer slot {name} selector does not match verifier validation config")
+        if self.resolver is not None and not callable(getattr(self.resolver, "resolve", None)):
+            raise_config(f"Bearer slot {name} resolver must define resolve")
         object.__setattr__(self, "name", name)
 
 
@@ -115,9 +127,10 @@ class OpaqueTokenSlot:
     name: str
     verifier: OpaqueTokenVerifier = field(repr=False)
     prefixes: tuple[str, ...] = ()
+    resolver: IdentityResolver[OpaqueTokenClaims, Any] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        """Validate logical naming, async verifier boundary, and non-overlapping prefixes."""
+        """Validate logical naming, async verifier boundary, prefixes, and optional resolver."""
         name = strict_identifier(self.name)
         verify_method = getattr(self.verifier, "verify", None)
         if not callable(verify_method):
@@ -137,75 +150,119 @@ class OpaqueTokenSlot:
                 if candidate.startswith(existing) or existing.startswith(candidate):
                     raise_config(f"Opaque bearer slot {name} contains overlapping prefixes")
             normalized_prefixes.append(candidate)
+        if self.resolver is not None and not callable(getattr(self.resolver, "resolve", None)):
+            raise_config(f"Opaque bearer slot {name} resolver must define resolve")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "prefixes", tuple(normalized_prefixes))
 
 
-@overload
-def extend_composite_bearer(
-    mechanism: AuthenticationMechanism[str, Any, UserT],
-    slot: BearerTokenSlot,
-    resolver: IdentityResolver[JWTClaims, UserT],
-) -> AuthenticationMechanism[str, Any, UserT]: ...
+@runtime_checkable
+class _BearerSlotSource(Protocol):
+    def build_slot_and_resolver(self) -> tuple[BearerTokenSlot, IdentityResolver[JWTClaims, Any]]: ...
 
 
-@overload
-def extend_composite_bearer(
-    mechanism: AuthenticationMechanism[str, Any, UserT],
-    slot: OpaqueTokenSlot,
-    resolver: IdentityResolver[OpaqueTokenClaims, UserT],
-) -> AuthenticationMechanism[str, Any, UserT]: ...
+BearerSourceItem: TypeAlias = (
+    _BearerSlotSource | BearerTokenSlot | OpaqueTokenSlot | JWTVerifier[JWTClaims] | OpaqueTokenVerifier
+)
+BearerSource: TypeAlias = BearerSourceItem | tuple[BearerSourceItem, IdentityResolver[Any, Any]]
 
 
-def extend_composite_bearer(
-    mechanism: AuthenticationMechanism[str, Any, UserT],
-    slot: BearerTokenSlot | OpaqueTokenSlot,
-    resolver: IdentityResolver[Any, UserT],
-) -> AuthenticationMechanism[str, Any, UserT]:
-    """Extend one library-built composite while preserving one physical bearer owner.
-
-    Only one mechanism may own the physical bearer slot, so an additional JWT
-    issuer or opaque verifier extends the existing composite rather than
-    registering a second reader.
+def compose_bearer_sources(
+    sources: Sequence[BearerSource],
+    *,
+    mechanism_name: str = "bearer",
+    clock: Callable[[], datetime] = _utc_now,
+    maximum_token_bytes: int = 16_384,
+    participates_by_default: bool = True,
+    scheme_name: str | None = None,
+) -> tuple[CredentialSlot[str], AuthenticationMechanism[str, Any, Any]]:
+    """Compose heterogeneous bearer sources under one ``authorization.bearer`` owner.
 
     Args:
-        mechanism: The mechanism built by :class:`CompositeBearerConfig`.
-        slot: The additional JWT or opaque slot to accept.
-        resolver: The identity resolver for that slot's claims.
+        sources: Sequence of bearer slots, slot sources, verifiers, or ``(source, resolver)`` pairs.
+        mechanism_name: Logical mechanism name owning the composite bearer slot.
+        clock: Time source used for expiry checks.
+        maximum_token_bytes: Maximum accepted bearer token length in bytes.
+        participates_by_default: Include this mechanism in implicit ``required()``.
+        scheme_name: Optional OpenAPI security scheme name override.
 
     Returns:
-        The extended mechanism, still owning exactly one bearer slot.
+        The physical bearer credential slot paired with its composite mechanism.
     """
-    authenticator = mechanism.authenticator
-    if not isinstance(authenticator, _CompositeBearerAuthenticator):
-        raise_config("Existing bearer mechanism was not built by CompositeBearerConfig")
-    if not isinstance(cast("object", slot), (BearerTokenSlot, OpaqueTokenSlot)):
-        raise_config("Composite bearer extension slot must be BearerTokenSlot or OpaqueTokenSlot")
-    if not callable(getattr(resolver, "resolve", None)):
-        raise_config("Composite bearer extension resolver must define resolve")
+    slots: list[BearerTokenSlot | OpaqueTokenSlot] = []
+    resolvers_by_name: dict[str, IdentityResolver[Any, Any]] = {}
+    jwt_index = 0
+    opaque_index = 0
+    for entry in sources:
+        raw_entry = cast("object", entry)
+        if isinstance(raw_entry, tuple):
+            source_pair = cast("tuple[object, ...]", raw_entry)
+            if len(source_pair) != _BEARER_SOURCE_TUPLE_LENGTH:
+                raise_config("Bearer source tuple must be (source, resolver)")
+            inner, custom_resolver = source_pair
+            if not callable(getattr(custom_resolver, "resolve", None)):
+                raise_config("Bearer source resolver must define resolve")
+            slot, _, jwt_index, opaque_index = _normalize_bearer_source_item(
+                inner, jwt_index=jwt_index, opaque_index=opaque_index
+            )
+            resolver = cast("IdentityResolver[Any, Any]", custom_resolver)
+        else:
+            slot, resolver, jwt_index, opaque_index = _normalize_bearer_source_item(
+                raw_entry, jwt_index=jwt_index, opaque_index=opaque_index
+            )
+        slots.append(slot)
+        resolvers_by_name[slot.name] = resolver
     config = CompositeBearerConfig(
-        mechanism_name=authenticator.config.mechanism_name,
-        slots=(*authenticator.config.slots, slot),
-        maximum_token_bytes=authenticator.config.maximum_token_bytes,
+        mechanism_name=mechanism_name, slots=tuple(slots), maximum_token_bytes=maximum_token_bytes
     )
-    security_scheme = mechanism.security_scheme
-    if (
-        isinstance(slot, OpaqueTokenSlot)
-        and security_scheme is not None
-        and security_scheme.type == "http"
-        and security_scheme.scheme == "bearer"
-        and security_scheme.bearer_format == "JWT"
-    ):
-        security_scheme = SecurityScheme(type="http", scheme="bearer")
-    return AuthenticationMechanism(
-        authenticator=_CompositeBearerAuthenticator(
-            config=config, clock=authenticator.clock, participates_by_default=authenticator.participates_by_default
-        ),
-        resolver=_SelectedBearerResolver(selected_slot=slot.name, selected=resolver, fallback=mechanism.resolver),
-        scheme_name=mechanism.scheme_name,
-        security_scheme=security_scheme,
-        session_capable=mechanism.session_capable,
-        header_credential=mechanism.header_credential,
+    return _build_composite(
+        config,
+        resolver=_PerSlotBearerResolver(FrozenDict(resolvers_by_name)),
+        clock=clock,
+        participates_by_default=participates_by_default,
+        scheme_name=scheme_name,
+    )
+
+
+def _normalize_bearer_source_item(
+    entry: object, *, jwt_index: int, opaque_index: int
+) -> tuple[BearerTokenSlot | OpaqueTokenSlot, IdentityResolver[Any, Any], int, int]:
+    if isinstance(entry, _BearerSlotSource):
+        slot, default_resolver = entry.build_slot_and_resolver()
+        return slot, default_resolver, jwt_index, opaque_index
+    if isinstance(entry, BearerTokenSlot):
+        resolver: IdentityResolver[Any, Any] = (
+            entry.resolver if entry.resolver is not None else _DefaultJWTIdentityResolver()
+        )
+        return entry, resolver, jwt_index, opaque_index
+    if isinstance(entry, OpaqueTokenSlot):
+        opaque_resolver: IdentityResolver[Any, Any] = (
+            entry.resolver if entry.resolver is not None else _DefaultOpaqueIdentityResolver()
+        )
+        return entry, opaque_resolver, jwt_index, opaque_index
+    config = getattr(entry, "config", None)
+    if isinstance(config, JWTValidationConfig) and isinstance(entry, JWTVerifier):
+        next_jwt = jwt_index + 1
+        selector = BearerSlotSelector(
+            issuers=frozenset({config.issuer}),
+            audiences=config.audiences,
+            token_types=config.token_types,
+            allow_missing_token_type=config.allow_missing_token_type,
+        )
+        return (
+            BearerTokenSlot(name=f"jwt-{next_jwt}", selector=selector, verifier=cast("JWTVerifier[JWTClaims]", entry)),
+            _DefaultJWTIdentityResolver(),
+            next_jwt,
+            opaque_index,
+        )
+    if not isinstance(entry, OpaqueTokenVerifier):
+        raise_config("Unsupported bearer source")
+    next_opaque = opaque_index + 1
+    return (
+        OpaqueTokenSlot(name=f"opaque-{next_opaque}", verifier=entry),
+        _DefaultOpaqueIdentityResolver(),
+        jwt_index,
+        next_opaque,
     )
 
 
@@ -244,9 +301,7 @@ class CompositeBearerConfig:
         object.__setattr__(self, "mechanism_name", mechanism_name)
         object.__setattr__(self, "slots", slots)
 
-    @staticmethod
-    def _utc_now() -> datetime:
-        return datetime.now(timezone.utc)
+    _utc_now = staticmethod(_utc_now)
 
     @overload
     def build(
@@ -312,23 +367,13 @@ class CompositeBearerConfig:
         mechanism_resolver = self._select_resolver(
             has_jwt=has_jwt, has_opaque=has_opaque, resolver=resolver, opaque_resolver=opaque_resolver
         )
-        credential_slot = _BearerCredentialSlot(maximum_token_bytes=self.maximum_token_bytes)
-        authenticator = _CompositeBearerAuthenticator(
-            config=self, clock=clock, participates_by_default=participates_by_default
-        )
-        security_scheme = (
-            SecurityScheme(type="http", scheme="bearer")
-            if has_opaque
-            else SecurityScheme(type="http", scheme="bearer", bearer_format="JWT")
-        )
-        mechanism: AuthenticationMechanism[str, Any, UserT] = AuthenticationMechanism(
-            authenticator=authenticator,
+        return _build_composite(
+            self,
             resolver=mechanism_resolver,
-            scheme_name=self.mechanism_name if scheme_name is None else scheme_name,
-            security_scheme=security_scheme,
-            header_credential=True,
+            clock=clock,
+            participates_by_default=participates_by_default,
+            scheme_name=scheme_name,
         )
-        return credential_slot, mechanism
 
     @staticmethod
     def _select_resolver(
@@ -394,14 +439,61 @@ class CompositeBearerConfig:
                 registered_prefixes.append((slot.name, prefix))
 
 
+def _build_composite(
+    config: CompositeBearerConfig,
+    *,
+    resolver: IdentityResolver[Any, UserT],
+    clock: Callable[[], datetime],
+    participates_by_default: bool,
+    scheme_name: str | None,
+) -> tuple[CredentialSlot[str], AuthenticationMechanism[str, Any, UserT]]:
+    if not callable(clock):
+        raise_config("Composite bearer clock must be callable")
+    has_opaque = any(isinstance(slot, OpaqueTokenSlot) for slot in config.slots)
+    credential_slot = _BearerCredentialSlot(maximum_token_bytes=config.maximum_token_bytes)
+    authenticator = _CompositeBearerAuthenticator(
+        config=config, clock=clock, participates_by_default=participates_by_default
+    )
+    security_scheme = (
+        SecurityScheme(type="http", scheme="bearer")
+        if has_opaque
+        else SecurityScheme(type="http", scheme="bearer", bearer_format="JWT")
+    )
+    mechanism: AuthenticationMechanism[str, Any, UserT] = AuthenticationMechanism(
+        authenticator=authenticator,
+        resolver=resolver,
+        scheme_name=config.mechanism_name if scheme_name is None else scheme_name,
+        security_scheme=security_scheme,
+        header_credential=True,
+    )
+    return credential_slot, mechanism
+
+
 @dataclass(frozen=True, slots=True)
-class _SelectedBearerResolver(Generic[UserT]):
-    selected_slot: str
-    selected: IdentityResolver[Any, UserT] = field(repr=False)
-    fallback: IdentityResolver[Any, UserT] = field(repr=False)
+class _DefaultJWTIdentityResolver:
+    async def resolve(self, claims: JWTClaims) -> IdentityResolution[object]:
+        if not claims.subject:
+            return InvalidCredentials()
+        return Principal(id=claims.subject, display_name=claims.client_id or claims.subject, user=None)
+
+
+@dataclass(frozen=True, slots=True)
+class _DefaultOpaqueIdentityResolver:
+    async def resolve(self, claims: OpaqueTokenClaims) -> IdentityResolution[object]:
+        principal_id = claims.subject or claims.client_id
+        if not principal_id:
+            return InvalidCredentials()
+        return Principal(id=principal_id, display_name=claims.email or principal_id, user=None)
+
+
+@dataclass(frozen=True, slots=True)
+class _PerSlotBearerResolver(Generic[UserT]):
+    resolvers: Mapping[str, IdentityResolver[Any, UserT]] = field(repr=False)
 
     async def resolve(self, claims: JWTClaims | OpaqueTokenClaims) -> IdentityResolution[UserT]:
-        resolver = self.selected if claims.bearer_slot == self.selected_slot else self.fallback
+        resolver = self.resolvers.get(claims.bearer_slot) if claims.bearer_slot is not None else None
+        if resolver is None:
+            return InvalidCredentials()
         return await resolver.resolve(claims)
 
 
@@ -422,7 +514,7 @@ class _BearerCredentialSlot:
     excluded_prefixes: tuple[str, ...] = ()
     name: str = field(default="authorization.bearer", init=False)
 
-    def extract(  # noqa: PLR0911 - preserve explicit sanitized outcomes at each security boundary
+    def extract(  # noqa: PLR0911
         self, connection: ASGIConnection[Any, Any, Any, Any]
     ) -> CredentialExtraction[str]:
         """Extract one exact bearer credential from raw ASGI headers."""
@@ -506,7 +598,7 @@ class _CompositeBearerAuthenticator:
             if isinstance(result, BaseException):
                 raise result
 
-    async def authenticate(  # noqa: PLR0911 - preserve explicit fail-closed returns per routing branch
+    async def authenticate(  # noqa: PLR0911
         self, credential: str, connection: ASGIConnection[Any, Any, Any, Any]
     ) -> AuthenticationOutcome[Any]:
         """Select one JWT or opaque slot, verify once, and preserve structured failure."""

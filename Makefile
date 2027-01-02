@@ -72,7 +72,7 @@ destroy:                                            ## Destroy virtual environme
 .PHONY: clean
 clean:                                              ## Cleanup temporary build artifacts
 	@echo "${INFO} Cleaning working directory... 🧹"
-	@rm -rf .pytest_cache .ruff_cache build/ dist/ .eggs/ .coverage coverage.xml coverage.json htmlcov/ src/tests/.pytest_cache src/tests/**/.pytest_cache .mypy_cache >/dev/null 2>&1
+	@rm -rf .pytest_cache .ruff_cache build/ dist/ .eggs/ .coverage coverage.xml coverage.json htmlcov/ src/tests/.pytest_cache src/tests/**/.pytest_cache .mypy_cache .zuban_cache >/dev/null 2>&1
 	@find . -name '*.egg-info' -exec rm -rf {} + >/dev/null 2>&1
 	@find . -type f -name '*.egg' -exec rm -f {} + >/dev/null 2>&1
 	@find . -name '*.pyc' -exec rm -f {} + >/dev/null 2>&1
@@ -188,7 +188,7 @@ examples:                                           ## Run the runnable example 
 .PHONY: benchmark
 benchmark:                                          ## Run local performance benchmarks
 	@echo "${INFO} Running performance benchmarks... 📊"
-	@uv run pytest -n 0 --benchmark-enable -m performance
+	@uv run pytest -n 0 -m performance
 	@echo "${OK} Performance benchmarks completed 📊"
 
 .PHONY: performance
@@ -233,14 +233,14 @@ mypy:                                               ## Run mypy
 	@uv run mypy
 	@echo "${OK} Mypy checks passed ✨"
 
-.PHONY: pyright
-pyright:                                            ## Run pyright
-	@echo "${INFO} Running pyright... 🔍"
-	@uv run pyright
-	@echo "${OK} Pyright checks passed ✨"
+.PHONY: zuban
+zuban:                                              ## Run zuban
+	@echo "${INFO} Running zuban... 🔍"
+	@uv run zuban check
+	@echo "${OK} Zuban checks passed ✨"
 
 .PHONY: type-check
-type-check: mypy pyright                            ## Run all static type checks
+type-check: mypy zuban                              ## Run all static type checks
 
 # -----------------------------------------------------------------------------
 # Linting and Formatting
@@ -267,7 +267,7 @@ prek:                                               ## Run prek hooks
 zizmor:                                             ## Run zizmor workflow security scanner
 	@echo "${INFO} Running zizmor workflow security checks... 🛡️"
 	@if [ -d ".github/workflows" ]; then \
-		uvx zizmor .github/workflows; \
+		uv run zizmor --strict-collection .github/workflows; \
 	else \
 		echo "${WARN} No .github/workflows directory found"; \
 	fi

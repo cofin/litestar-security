@@ -4,17 +4,20 @@ import asyncio
 import base64
 import gzip
 import json
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypeAlias, cast
 from urllib.parse import parse_qs, urlsplit
 
-import httpx2
+import httpx
 import pytest
 from litestar.exceptions import ImproperlyConfiguredException
 
+from litestar_security._typing import HTTPX2_INSTALLED, MissingDependencyError
+from litestar_security.providers._http import HTTPOutcome, HTTPPolicy
 from litestar_security.providers.oauth import (
+    GitHubOAuthProvider,
     InvalidProviderGrantError,
     OAuthClientAuth,
     OAuthEndpointConfig,
@@ -30,15 +33,16 @@ from litestar_security.providers.oauth import (
     ProviderTokenSet,
     SecretStr,
 )
+from litestar_security.providers.oauth._provider import OAuth2Provider
 
 Handler: TypeAlias = (
-    Callable[[httpx2.Request], httpx2.Response] | Callable[[httpx2.Request], Coroutine[Any, Any, httpx2.Response]]
+    Callable[[httpx.Request], httpx.Response] | Callable[[httpx.Request], Coroutine[Any, Any, httpx.Response]]
 )
 
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
 _AUTHORIZATION_ENDPOINT = "https://issuer.example/oauth/authorize"
-_TOKEN_ENDPOINT = "https://issuer.example/oauth/token"  # noqa: S105 - endpoint path, not a credential
+_TOKEN_ENDPOINT = "https://issuer.example/oauth/token"  # noqa: S105
 _REVOCATION_ENDPOINT = "https://issuer.example/oauth/revoke"
 _CLIENT_SECRET = SecretStr("client-secret")
 _PUBLIC_IP = "93.184.216.34"
@@ -95,8 +99,8 @@ def _config(
     )
 
 
-def _json_response(request: httpx2.Request, payload: dict[str, object], *, status_code: int = 200) -> httpx2.Response:
-    return httpx2.Response(
+def _json_response(request: httpx.Request, payload: dict[str, object], *, status_code: int = 200) -> httpx.Response:
+    return httpx.Response(
         status_code, headers={"content-type": "application/json"}, content=json.dumps(payload).encode(), request=request
     )
 
@@ -107,7 +111,7 @@ def _client(
     return OAuthProviderClient(
         config or _config(),
         policy=policy or OAuthHTTPPolicy(),
-        transport=httpx2.MockTransport(handler),
+        transport=httpx.MockTransport(handler),
         resolver=_public_resolver,
     )
 
@@ -143,7 +147,7 @@ def test_provider_protocol_uses_redacted_typed_contracts() -> None:
 
 
 def test_authorization_url_is_code_pkce_and_transaction_bound() -> None:
-    client = _client(lambda request: httpx2.Response(500, request=request))
+    client = _client(lambda request: httpx.Response(500, request=request))
 
     url = client.build_authorization_url(_start())
     split = urlsplit(url)
@@ -164,7 +168,7 @@ def test_authorization_url_is_code_pkce_and_transaction_bound() -> None:
 
 
 def test_authorization_url_without_oidc_nonce_omits_nonce() -> None:
-    client = _client(lambda request: httpx2.Response(500, request=request))
+    client = _client(lambda request: httpx.Response(500, request=request))
     start = replace(_start(), nonce=None, transaction=replace(_transaction(), nonce=None))
 
     query = parse_qs(urlsplit(client.build_authorization_url(start)).query)
@@ -181,7 +185,7 @@ def test_authorization_url_without_oidc_nonce_omits_nonce() -> None:
     ],
 )
 def test_authorization_url_rejects_provider_or_scope_mismatch(transaction: OAuthTransaction) -> None:
-    client = _client(lambda request: httpx2.Response(500, request=request))
+    client = _client(lambda request: httpx.Response(500, request=request))
     start = replace(_start(), transaction=transaction)
 
     with pytest.raises(OAuthProviderError, match="failed"):
@@ -189,9 +193,9 @@ def test_authorization_url_rejects_provider_or_scope_mismatch(transaction: OAuth
 
 
 async def test_exchange_uses_basic_auth_exact_redirect_and_pkce() -> None:
-    seen: list[httpx2.Request] = []
+    seen: list[httpx.Request] = []
 
-    async def handler(request: httpx2.Request) -> httpx2.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         return _json_response(
             request,
@@ -230,8 +234,8 @@ async def test_exchange_uses_basic_auth_exact_redirect_and_pkce() -> None:
 
 
 async def test_exchange_accepts_form_response_and_omitted_unchanged_scope() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
             200,
             headers={"content-type": "application/x-www-form-urlencoded"},
             content=b"access_token=access-token&token_type=bearer&expires_in=60",
@@ -252,8 +256,8 @@ async def test_exchange_accepts_form_response_and_omitted_unchanged_scope() -> N
     ],
 )
 async def test_exchange_without_expires_in_yields_non_expiring_tokens(content_type: str, body: bytes) -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, headers={"content-type": content_type}, content=body, request=request)
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": content_type}, content=body, request=request)
 
     async with _client(handler) as client:
         tokens = await client.exchange_code(code=SecretStr("authorization-code"), transaction=_transaction(), now=_NOW)
@@ -265,7 +269,7 @@ async def test_exchange_without_expires_in_yields_non_expiring_tokens(content_ty
 async def test_post_client_auth_and_refresh_rotation() -> None:
     seen: list[dict[str, list[str]]] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen.append(parse_qs(request.content.decode()))
         return _json_response(
             request,
@@ -295,7 +299,7 @@ async def test_post_client_auth_and_refresh_rotation() -> None:
 
 
 async def test_refresh_preserves_omitted_scope_and_refresh_token() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         return _json_response(request, {"access_token": "new-access", "token_type": "Bearer", "expires_in": 120})
 
     async with _client(handler) as client:
@@ -310,9 +314,9 @@ async def test_refresh_preserves_omitted_scope_and_refresh_token() -> None:
 
 @pytest.mark.parametrize("content_type", ["application/json", "application/x-www-form-urlencoded"])
 async def test_refresh_classifies_invalid_grant(content_type: str) -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         body = b'{"error":"invalid_grant"}' if content_type == "application/json" else b"error=invalid_grant"
-        return httpx2.Response(400, headers={"content-type": content_type}, content=body, request=request)
+        return httpx.Response(400, headers={"content-type": content_type}, content=body, request=request)
 
     async with _client(handler) as client:
         with pytest.raises(InvalidProviderGrantError):
@@ -322,7 +326,7 @@ async def test_refresh_classifies_invalid_grant(content_type: str) -> None:
 async def test_public_client_sends_client_id_without_secret() -> None:
     seen: list[dict[str, list[str]]] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen.append(parse_qs(request.content.decode()))
         return _json_response(
             request, {"access_token": "access", "token_type": "Bearer", "expires_in": 60, "scope": "openid"}
@@ -336,16 +340,16 @@ async def test_public_client_sends_client_id_without_secret() -> None:
 
 
 async def test_revoke_uses_fixed_endpoint_and_hint() -> None:
-    seen: list[httpx2.Request] = []
+    seen: list[httpx.Request] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx2.Response(200, request=request)
+        return httpx.Response(200, request=request)
 
     async with _client(handler) as client:
         await client.revoke(
             SecretStr("refresh-token"),
-            token_type_hint="refresh_token",  # noqa: S106 - standardized OAuth token type hint
+            token_type_hint="refresh_token",  # noqa: S106
         )
 
     form = parse_qs(seen[0].content.decode())
@@ -357,24 +361,24 @@ async def test_revoke_uses_fixed_endpoint_and_hint() -> None:
 
 
 async def test_revoke_without_hint_and_provider_failures_are_sanitized() -> None:
-    requests: list[httpx2.Request] = []
+    requests: list[httpx.Request] = []
 
-    def success(request: httpx2.Request) -> httpx2.Response:
+    def success(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx2.Response(200, request=request)
+        return httpx.Response(200, request=request)
 
     async with _client(success) as client:
         await client.revoke(SecretStr("access-token"), token_type_hint=None)
     assert "token_type_hint" not in parse_qs(requests[0].content.decode())
 
-    def rejected(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(400, content=b"provider detail", request=request)
+    def rejected(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, content=b"provider detail", request=request)
 
     async with _client(rejected) as client:
         with pytest.raises(OAuthProviderError, match="failed"):
             await client.revoke(SecretStr("token"), token_type_hint=None)
 
-    def unavailable(request: httpx2.Request) -> httpx2.Response:
+    def unavailable(request: httpx.Request) -> httpx.Response:
         del request
         message = "transport detail"
         raise RuntimeError(message)
@@ -396,7 +400,7 @@ async def test_revoke_without_hint_and_provider_failures_are_sanitized() -> None
 async def test_revoke_rejects_unsupported_or_malformed_input(
     config: OAuthEndpointConfig, token: Any, hint: str | None
 ) -> None:
-    async with _client(lambda request: httpx2.Response(200, request=request), config=config) as client:
+    async with _client(lambda request: httpx.Response(200, request=request), config=config) as client:
         with pytest.raises(OAuthProviderError, match="failed"):
             await client.revoke(token, token_type_hint=hint)
 
@@ -423,31 +427,31 @@ async def test_revoke_rejects_unsupported_or_malformed_input(
         "bad-refresh",
     ],
 )
-async def test_exchange_maps_malformed_or_rejected_responses_to_one_secret_free_error(  # noqa: C901 - matrix branches
+async def test_exchange_maps_malformed_or_rejected_responses_to_one_secret_free_error(  # noqa: C901
     case: str,
 ) -> None:
-    def response(  # noqa: PLR0911 - explicit response-shape matrix keeps each malformed case visible
-        request: httpx2.Request,
-    ) -> httpx2.Response:
+    def response(  # noqa: PLR0911
+        request: httpx.Request,
+    ) -> httpx.Response:
         if case == "redirect":
-            return httpx2.Response(302, headers={"location": "https://evil.example"}, request=request)
+            return httpx.Response(302, headers={"location": "https://evil.example"}, request=request)
         if case == "status":
-            return httpx2.Response(500, content=b"provider secret detail", request=request)
+            return httpx.Response(500, content=b"provider secret detail", request=request)
         if case == "content-type":
-            return httpx2.Response(200, headers={"content-type": "text/html"}, content=b"<secret>", request=request)
+            return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<secret>", request=request)
         if case == "json":
-            return httpx2.Response(200, headers={"content-type": "application/json"}, content=b"{", request=request)
+            return httpx.Response(200, headers={"content-type": "application/json"}, content=b"{", request=request)
         if case == "json-list":
-            return httpx2.Response(200, headers={"content-type": "application/json"}, content=b"[]", request=request)
+            return httpx.Response(200, headers={"content-type": "application/json"}, content=b"[]", request=request)
         if case == "duplicate":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 headers={"content-type": "application/json"},
                 content=b'{"access_token":"one","access_token":"two"}',
                 request=request,
             )
         if case == "form-duplicate":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 headers={"content-type": "application/x-www-form-urlencoded"},
                 content=b"access_token=one&access_token=two&token_type=Bearer&expires_in=60",
@@ -488,8 +492,8 @@ async def test_exchange_maps_malformed_or_rejected_responses_to_one_secret_free_
 async def test_response_body_is_bounded_while_streaming() -> None:
     body = json.dumps({"access_token": "x" * 500, "token_type": "Bearer", "expires_in": 60, "scope": "openid"}).encode()
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
             200,
             headers={"content-type": "application/json", "content-length": str(len(body))},
             content=body,
@@ -505,8 +509,8 @@ async def test_response_body_is_bounded_while_streaming() -> None:
 async def test_response_rejects_compressed_content_before_reading() -> None:
     body = gzip.compress(json.dumps({"access_token": "token"}).encode())
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
             200, headers={"content-type": "application/json", "content-encoding": "gzip"}, content=body, request=request
         )
 
@@ -522,12 +526,12 @@ async def test_secret_bearing_request_rejects_empty_or_non_public_dns_answers(an
     async def resolver(_host: str, _port: int) -> tuple[str, ...]:
         return answers
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         nonlocal called
         called = True
         return _json_response(request, {})
 
-    async with OAuthProviderClient(_config(), transport=httpx2.MockTransport(handler), resolver=resolver) as client:
+    async with OAuthProviderClient(_config(), transport=httpx.MockTransport(handler), resolver=resolver) as client:
         with pytest.raises(OAuthProviderError, match="failed"):
             await client.refresh(SecretStr("refresh"), now=_NOW)
 
@@ -542,7 +546,7 @@ async def test_literal_public_ip_endpoint_does_not_require_dns_resolution() -> N
         resolver_called = True
         return ()
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == _PUBLIC_IP
         assert request.headers["host"] == _PUBLIC_IP
         return _json_response(
@@ -550,7 +554,7 @@ async def test_literal_public_ip_endpoint_does_not_require_dns_resolution() -> N
         )
 
     config = replace(_config(), token_endpoint=f"https://{_PUBLIC_IP}/oauth/token")
-    async with OAuthProviderClient(config, transport=httpx2.MockTransport(handler), resolver=resolver) as client:
+    async with OAuthProviderClient(config, transport=httpx.MockTransport(handler), resolver=resolver) as client:
         tokens = await client.refresh(SecretStr("refresh-token"), now=_NOW)
 
     assert tokens.access_token == SecretStr("access-token")
@@ -575,40 +579,38 @@ async def test_stream_pinned_rejects_non_https_missing_host_and_userinfo(endpoin
         resolver_called = True
         return (_PUBLIC_IP,)
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         nonlocal transport_called
         transport_called = True
-        return httpx2.Response(200, request=request)
+        return httpx.Response(200, request=request)
 
-    async with OAuthProviderClient(_config(), transport=httpx2.MockTransport(handler), resolver=resolver) as client:
-
-        async def open_pinned() -> None:
-            async with client.stream_pinned("GET", endpoint):
-                return
-
+    async with OAuthProviderClient(_config(), transport=httpx.MockTransport(handler), resolver=resolver) as client:
         with pytest.raises(OAuthProviderError, match="OAuth provider request failed"):
-            await open_pinned()
+            await client.exchange_pinned("GET", endpoint)
 
     assert resolver_called is False
     assert transport_called is False
 
 
 async def test_stream_pinned_overrides_host_header_case_insensitively_and_pins_sni() -> None:
-    seen: list[httpx2.Request] = []
+    seen: list[httpx.Request] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         return _json_response(request, {"ok": True})
 
     endpoint = "https://issuer.example:8443/oauth/token"
-    headers = {"host": "attacker.example", "Accept": "application/json"}
-    async with _client(handler) as client, client.stream_pinned("POST", endpoint, headers=headers) as response:
-        assert response.status_code == 200
+    headers = {"host": "attacker.example", "Accept": "application/json", "accept-encoding": "gzip"}
+    async with _client(handler) as client:
+        outcome = await client.exchange_pinned("POST", endpoint, headers=headers)
 
+    assert outcome.status_code == 200
+    assert json.loads(outcome.body) == {"ok": True}
     request = seen[0]
     assert request.url == f"https://{_PUBLIC_IP}:8443/oauth/token"
     assert request.headers.get_list("host") == ["issuer.example:8443"]
     assert request.headers["accept"] == "application/json"
+    assert request.headers["accept-encoding"] == "identity"
     assert request.extensions["sni_hostname"] == "issuer.example"
 
 
@@ -616,12 +618,12 @@ async def test_stream_pinned_overrides_host_header_case_insensitively_and_pins_s
 async def test_response_stream_rejects_invalid_length_and_incremental_overflow(case: str) -> None:
     body = json.dumps({"access_token": "x" * 500, "token_type": "Bearer", "expires_in": 60, "scope": "openid"}).encode()
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         headers = {"content-type": "application/json"}
         if case == "invalid-length":
             headers["content-length"] = "invalid"
-            return httpx2.Response(200, headers=headers, content=body, request=request)
-        return httpx2.Response(200, headers=headers, stream=httpx2.ByteStream(body), request=request)
+            return httpx.Response(200, headers=headers, content=body, request=request)
+        return httpx.Response(200, headers=headers, stream=httpx.ByteStream(body), request=request)
 
     async with _client(handler, policy=OAuthHTTPPolicy(maximum_response_bytes=128)) as client:
         with pytest.raises(OAuthProviderError, match="failed"):
@@ -629,16 +631,16 @@ async def test_response_stream_rejects_invalid_length_and_incremental_overflow(c
 
 
 async def test_network_failure_is_generic_and_cancellation_propagates() -> None:
-    def network_failure(request: httpx2.Request) -> httpx2.Response:
+    def network_failure(request: httpx.Request) -> httpx.Response:
         message = "network detail"
-        raise httpx2.ConnectTimeout(message, request=request)
+        raise httpx.ConnectTimeout(message, request=request)
 
     async with _client(network_failure) as client:
         with pytest.raises(OAuthProviderError, match="failed") as exc_info:
             await client.refresh(SecretStr("refresh"), now=_NOW)
     assert "network detail" not in repr(exc_info.value)
 
-    async def cancelled(request: httpx2.Request) -> httpx2.Response:
+    async def cancelled(request: httpx.Request) -> httpx.Response:
         del request
         raise asyncio.CancelledError
 
@@ -648,7 +650,7 @@ async def test_network_failure_is_generic_and_cancellation_propagates() -> None:
 
 
 async def test_close_is_idempotent_and_closed_client_rejects_use() -> None:
-    client = _client(lambda request: httpx2.Response(200, request=request))
+    client = _client(lambda request: httpx.Response(200, request=request))
 
     await client.aclose()
     await client.aclose()
@@ -669,13 +671,13 @@ def test_provider_client_requires_normalized_configuration(config: Any, policy: 
     [(cast("Any", "code"), _transaction()), (SecretStr("code"), replace(_transaction(), provider="other"))],
 )
 async def test_exchange_rejects_malformed_code_or_provider(code: Any, transaction: OAuthTransaction) -> None:
-    async with _client(lambda request: httpx2.Response(200, request=request)) as client:
+    async with _client(lambda request: httpx.Response(200, request=request)) as client:
         with pytest.raises(OAuthProviderError, match="failed"):
             await client.exchange_code(code=code, transaction=transaction, now=_NOW)
 
 
 async def test_refresh_rejects_malformed_token_and_naive_time() -> None:
-    async with _client(lambda request: httpx2.Response(200, request=request)) as client:
+    async with _client(lambda request: httpx.Response(200, request=request)) as client:
         with pytest.raises(OAuthProviderError, match="failed"):
             await client.refresh(cast("Any", "refresh"), now=_NOW)
         with pytest.raises(OAuthProviderError, match="failed"):
@@ -805,7 +807,7 @@ def test_provider_identity_allows_optional_profile_values_and_freezes_claims() -
 def _tokens() -> ProviderTokenSet:
     return ProviderTokenSet(
         access_token=SecretStr("access-token"),
-        token_type="Bearer",  # noqa: S106 - standardized OAuth token type, not a credential
+        token_type="Bearer",  # noqa: S106
         scopes=frozenset({"openid"}),
         expires_at=_NOW + timedelta(hours=1),
         refresh_token=SecretStr("refresh-token"),
@@ -849,7 +851,7 @@ def test_endpoint_config_supports_form_post_and_optional_pkce_disabling() -> Non
         response_mode="form_post",
         use_pkce=False,
     )
-    client = _client(lambda request: httpx2.Response(500, request=request), config=config)
+    client = _client(lambda request: httpx.Response(500, request=request), config=config)
 
     url = client.build_authorization_url(_start())
     split = urlsplit(url)
@@ -916,7 +918,7 @@ async def test_callable_client_secret_is_invoked_per_request_and_sanitized_on_fa
         counter += 1
         return SecretStr(f"dynamic-secret-{counter}")
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         form = parse_qs(request.content.decode())
         seen_secrets.append(form["client_secret"][0])
         return _json_response(
@@ -946,7 +948,7 @@ async def test_callable_client_secret_is_invoked_per_request_and_sanitized_on_fa
         )
         await client.revoke(
             SecretStr("access-token"),
-            token_type_hint="access_token",  # noqa: S106 - RFC 7009 token type hint
+            token_type_hint="access_token",  # noqa: S106
         )
 
     assert seen_secrets == ["dynamic-secret-1", "bundle-secret", "dynamic-secret-2"]
@@ -974,7 +976,7 @@ async def test_callable_client_secret_sanitizes_factory_failures(mode: str) -> N
         required_scopes=frozenset(),
         use_pkce=False,
     )
-    async with _client(lambda req: httpx2.Response(200, request=req), config=config) as failing_client:
+    async with _client(lambda req: httpx.Response(200, request=req), config=config) as failing_client:
         with pytest.raises(OAuthProviderError) as exc_info:
             await failing_client.exchange_code(code=SecretStr("code-1"), transaction=_transaction(), now=_NOW)
     assert "key material" not in str(exc_info.value)
@@ -997,10 +999,10 @@ async def test_basic_client_auth_form_encodes_credentials_per_rfc6749(
 ) -> None:
     seen_headers: list[str] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         seen_headers.append(request.headers["authorization"])
         if request.url.path == "/oauth/revoke":
-            return httpx2.Response(200, request=request)
+            return httpx.Response(200, request=request)
         return _json_response(
             request, {"access_token": "access-token", "token_type": "Bearer", "expires_in": 60, "scope": "openid"}
         )
@@ -1010,8 +1012,216 @@ async def test_basic_client_auth_form_encodes_credentials_per_rfc6749(
         await client.exchange_code(code=SecretStr("code-1"), transaction=_transaction(), now=_NOW)
         await client.revoke(
             SecretStr("access-token"),
-            token_type_hint="access_token",  # noqa: S106 - RFC 7009 token type hint
+            token_type_hint="access_token",  # noqa: S106
         )
 
     expected = f"Basic {base64.b64encode(expected_pair.encode('ascii')).decode('ascii')}"
     assert seen_headers == [expected, expected]
+
+
+class _RecordingProviderTransport:
+    def __init__(self, outcome: HTTPOutcome) -> None:
+        self.outcome = outcome
+        self.calls: list[tuple[str, str, Mapping[str, str], str | None, int]] = []
+        self.closed = False
+
+    async def send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        data: Mapping[str, str] | None = None,
+        json_body: object | None = None,
+        sni_hostname: str | None = None,
+        maximum_bytes: int,
+    ) -> HTTPOutcome:
+        del data, json_body
+        self.calls.append((method, url, headers, sni_hostname, maximum_bytes))
+        return self.outcome
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_oauth_http_policy_aliases_provider_http_policy() -> None:
+    assert OAuthHTTPPolicy is HTTPPolicy
+
+
+@pytest.mark.parametrize("content_length", ["-1", "\u0661\u0660"])
+async def test_response_rejects_negative_and_non_ascii_content_length(content_length: str) -> None:
+    outcome = HTTPOutcome(
+        status_code=200,
+        headers={"content-type": "application/json", "content-length": content_length},
+        body=b'{"access_token":"access-token","token_type":"Bearer","expires_in":60,"scope":"openid"}',
+    )
+    transport = _RecordingProviderTransport(outcome)
+    async with OAuthProviderClient(_config(), transport=transport, resolver=_public_resolver) as client:
+        with pytest.raises(OAuthProviderError, match="failed"):
+            await client.exchange_code(code=SecretStr("code"), transaction=_transaction(), now=_NOW)
+
+
+async def test_response_accepts_empty_content_encoding() -> None:
+    outcome = HTTPOutcome(
+        status_code=200,
+        headers={"content-type": "application/json", "content-encoding": ""},
+        body=b'{"access_token":"access-token","token_type":"Bearer","expires_in":60,"scope":"openid"}',
+    )
+    transport = _RecordingProviderTransport(outcome)
+    async with OAuthProviderClient(_config(), transport=transport, resolver=_public_resolver) as client:
+        tokens = await client.exchange_code(code=SecretStr("code"), transaction=_transaction(), now=_NOW)
+
+    assert tokens.access_token.get_secret_value() == "access-token"
+
+
+async def test_provider_client_accepts_custom_transport_and_httpx2_backend() -> None:
+    transport = _RecordingProviderTransport(
+        HTTPOutcome(status_code=200, headers={"content-type": "application/json"}, body=b'{"ok":true}')
+    )
+    async with OAuthProviderClient(_config(), transport=transport, resolver=_public_resolver) as client:
+        outcome = await client.exchange_pinned("GET", _TOKEN_ENDPOINT)
+    assert outcome.status_code == 200
+    assert transport.calls[0][1] == f"https://{_PUBLIC_IP}/oauth/token"
+    assert transport.calls[0][3] == "issuer.example"
+    assert transport.closed is True
+
+    if HTTPX2_INSTALLED:
+        async with OAuthProviderClient(_config(), resolver=_public_resolver, http_backend="httpx2") as httpx2_client:
+            assert httpx2_client.closed is False
+        assert httpx2_client.closed is True
+    else:
+        with pytest.raises(MissingDependencyError, match=r"litestar-security\[httpx2\]"):
+            OAuthProviderClient(_config(), resolver=_public_resolver, http_backend="httpx2")
+
+
+async def test_provider_client_aopen_reopens_after_aclose() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _json_response(request, {"ok": True})
+
+    client = _client(handler)
+    await client.aclose()
+    assert client.closed is True
+
+    with pytest.raises(OAuthProviderError, match="closed"):
+        client.build_authorization_url(_start())
+    with pytest.raises(OAuthProviderError, match="closed"):
+        await client.exchange_code(code=SecretStr("code"), transaction=_transaction(), now=_NOW)
+    with pytest.raises(OAuthProviderError, match="closed"):
+        await client.exchange_authorization_code(code=SecretStr("code"), now=_NOW)
+    with pytest.raises(OAuthProviderError, match="closed"):
+        await client.refresh(SecretStr("refresh"), now=_NOW)
+    with pytest.raises(OAuthProviderError, match="closed"):
+        await client.revoke(SecretStr("token"), token_type_hint=None)
+    with pytest.raises(OAuthProviderError, match="closed"):
+        await client.exchange_pinned("GET", _TOKEN_ENDPOINT)
+    with pytest.raises(OAuthProviderError, match="closed"):
+        await client.__aenter__()
+
+    await client.aopen()
+    assert client.closed is False
+    outcome = await client.exchange_pinned("GET", _TOKEN_ENDPOINT)
+    assert outcome.status_code == 200
+    await client.aclose()
+
+
+async def test_custom_oauth2_provider_one_method_subclass_lifecycle() -> None:
+    class CustomOAuth2Provider(OAuth2Provider):
+        __slots__ = ()
+
+        async def fetch_identity(self, http: OAuthProviderClient, tokens: ProviderTokenSet) -> ProviderIdentity:
+            outcome = await http.exchange_pinned(
+                "GET",
+                "https://issuer.example/userinfo",
+                headers={"Authorization": f"Bearer {tokens.access_token.get_secret_value()}"},
+            )
+            payload = json.loads(outcome.body)
+            return ProviderIdentity(
+                provider=self.name,
+                issuer="https://issuer.example",
+                subject=payload["sub"],
+                display_name=payload["name"],
+                email=payload["email"],
+                email_verified=True,
+                raw_claims=payload,
+            )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth/token":
+            return _json_response(
+                request,
+                {
+                    "access_token": "access-token",
+                    "refresh_token": "refresh-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "openid profile",
+                },
+            )
+        if request.url.path == "/userinfo":
+            assert request.headers["authorization"] == "Bearer access-token"
+            return _json_response(request, {"sub": "user-42", "name": "Alex", "email": "alex@example.com"})
+        return httpx.Response(200, request=request)
+
+    provider = CustomOAuth2Provider(
+        _config(),
+        expected_issuer="https://issuer.example",
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+    )
+    assert isinstance(provider, OAuthProvider)
+    assert provider.name == "example"
+    url = provider.build_authorization_url(_start())
+    assert url.startswith(f"{_AUTHORIZATION_ENDPOINT}?")
+    tokens = await provider.exchange_code(code=SecretStr("auth-code"), transaction=_transaction(), now=_NOW)
+    identity = await provider.resolve_identity(tokens, transaction=_transaction(), now=_NOW)
+    assert identity.subject == "user-42"
+    assert identity.email == "alex@example.com"
+    refreshed = await provider.refresh(SecretStr("refresh-token"), now=_NOW)
+    assert refreshed.access_token.get_secret_value() == "access-token"
+    await provider.revoke(
+        SecretStr("access-token"),
+        token_type_hint="access_token",  # noqa: S106
+    )
+    await provider.aclose()
+
+
+async def test_oauth2_provider_base_requires_fetch_identity_and_validates_issuer_and_bindings() -> None:
+    with pytest.raises(ImproperlyConfiguredException, match="expected issuer"):
+        OAuth2Provider(_config(), expected_issuer="   ", resolver=_public_resolver)
+
+    provider = OAuth2Provider(
+        _config(),
+        expected_issuer="https://issuer.example",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req)),
+        resolver=_public_resolver,
+    )
+    try:
+        with pytest.raises(NotImplementedError, match="fetch_identity"):
+            await provider.resolve_identity(_tokens(), transaction=_transaction(), now=_NOW)
+
+        with pytest.raises(OAuthProviderError):
+            await provider.resolve_identity(_tokens(), transaction=_transaction(), now=_NOW.replace(tzinfo=None))
+        with pytest.raises(OAuthProviderError):
+            await provider.resolve_identity(cast("Any", "tokens"), transaction=_transaction(), now=_NOW)
+        with pytest.raises(OAuthProviderError):
+            await provider.resolve_identity(_tokens(), transaction=cast("Any", "tx"), now=_NOW)
+        with pytest.raises(OAuthProviderError):
+            await provider.resolve_identity(_tokens(), transaction=replace(_transaction(), provider="other"), now=_NOW)
+        with pytest.raises(OAuthProviderError):
+            await provider.resolve_identity(
+                _tokens(), transaction=replace(_transaction(), expected_issuer="https://other.example"), now=_NOW
+            )
+        with pytest.raises(OAuthProviderError):
+            await provider.resolve_identity(
+                replace(_tokens(), scopes=frozenset({"profile"})), transaction=_transaction(), now=_NOW
+            )
+    finally:
+        await provider.aclose()
+
+
+def test_github_oauth_provider_subclasses_oauth2_provider() -> None:
+    github = GitHubOAuthProvider(client_id="client-id", client_secret=_CLIENT_SECRET, resolver=_public_resolver)
+
+    assert isinstance(github, OAuth2Provider)
+    assert isinstance(github, OAuthProvider)
+    assert github.name == "github"

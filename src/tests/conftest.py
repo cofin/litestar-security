@@ -8,6 +8,7 @@ default-constructed test backends agree on ``now``.
 import os
 import random
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from types import MappingProxyType
 
 import pytest
@@ -15,16 +16,15 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from litestar_security.testing import FakeClock
-from tests.fixtures import collaborators
 
-FIXED_NOW = collaborators.FIXED_NOW
+FIXED_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Shuffle collection reproducibly when the release-order probe opts in."""
     seed = os.getenv("LITESTAR_SECURITY_TEST_SHUFFLE_SEED")
     if seed is not None:
-        random.Random(seed).shuffle(items)  # noqa: S311 - deterministic test ordering, not security
+        random.Random(seed).shuffle(items)  # noqa: S311
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ def jwt_key_material() -> Mapping[str, tuple[bytes, bytes]]:
         "HS256": (b"test-only-hs256-secret-material-32-bytes", b"test-only-hs256-secret-material-32-bytes"),
         "ES384": _pem_pair(ec.generate_private_key(ec.SECP384R1())),
         "RS1024": _pem_pair(
-            rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505 - rejection fixture
+            rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505
         ),
     })
 
